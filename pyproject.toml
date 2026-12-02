@@ -1,0 +1,19 @@
+[build-system]
+requires = ["uv_build==0.13.8"]
+build-backend = "uv_build"
+
+[project]
+name = "homecare-ai"
+version = "0.1.0"
+requires-python = "==3.12.16"
+dependencies = ["fastapi", "uvicorn"]
+
+[dependency-groups]
+dev = ["httpx", "pyright", "pytest", "ruff"]
+
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

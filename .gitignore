@@ -1,0 +1,75 @@
+.gradle
+build/
+!gradle/wrapper/gradle-wrapper.jar
+!**/src/main/**/build/
+!**/src/test/**/build/
+
+# Local and Docker environment files
+.env
+.env.*
+!.env.example
+!.env.docker.example
+!.env.local.example
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.docker.example
+!**/.env.local.example
+
+### STS ###
+.apt_generated
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+bin/
+!**/src/main/**/bin/
+!**/src/test/**/bin/
+
+### IntelliJ IDEA ###
+.idea
+*.iws
+*.iml
+*.ipr
+out/
+!**/src/main/**/out/
+!**/src/test/**/out/
+
+### NetBeans ###
+/nbproject/private/
+/nbbuild/
+/dist/
+/nbdist/
+/.nb-gradle/
+
+### VS Code ###
+.vscode/
+!.vscode/
+.vscode/*
+!.vscode/settings.json
+
+# Firebase Service Account Credentials
+*service-account*.json
+secrets/
+
+* text=auto
+
+*.sh  text eol=lf
+gradlew text eol=lf
+
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+
+# Python project environment and caches
+.venv/
+.cache/pycache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Spec Kit
+/.specify/

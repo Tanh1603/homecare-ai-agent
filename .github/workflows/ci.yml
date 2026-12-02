@@ -1,0 +1,38 @@
+name: CI
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12.16"
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+        with:
+          version: "0.13.8"
+          enable-cache: false
+      - name: Verify the locked environment and run checks
+        shell: bash
+        env:
+          PYTHONPYCACHEPREFIX: ${{ github.workspace }}/.cache/pycache
+        run: |
+          uv --version
+          node --version
+          npm --version
+          uv --no-python-downloads python find --system 3.12.16
+          uv lock --check --python 3.12.16 --no-python-downloads
+          uv sync --locked --python 3.12.16 --no-python-downloads
+          uv run --no-sync python -c "import sys; print(sys.version); raise SystemExit(sys.version_info[:3] != (3, 12, 16))"
+          uv run --no-sync ruff check src tests
+          uv run --no-sync ruff format --check src tests
+          uv run --no-sync pyright src tests
+          uv run --no-sync pytest -q
+          git diff --exit-code HEAD -- uv.lock
