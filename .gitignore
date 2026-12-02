@@ -72,4 +72,7 @@ __pycache__/
 .ruff_cache/
 
 # Spec Kit
-/.specify/
+/.specify/*
+!/.specify/memory/
+/.specify/memory/*
+!/.specify/memory/constitution.md
