@@ -1,6 +1,6 @@
 # HomeCare AI MVP scope
 
-**Phase 01 draft for owner review.** Scope constraints come from the current phase request and [v1.4 phase prompt](../../promt/HomeCare_AI_Phase_Prompts_EN.md). Items marked **PROPOSED** need product or research owner approval.
+**Phase 01 draft for owner review.** Scope constraints come from the current phase request and [research protocol](../research/research-protocol.md). Items marked **PROPOSED** need product or research owner approval.
 
 ## Delivery boundary
 
