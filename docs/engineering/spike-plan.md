@@ -1,5 +1,7 @@
 # Phase 03 technical validation plan
 
+**2026-12-05 lifecycle update:** S1–S3 results that still apply are retained. S4–S8 must validate per-operation identity, owning-service action replay, multiple customer decisions and external actor refresh. S9 must prove reproducible isolated reset and the complete Manual paid-repair journey through review and care readback. No prior request-only spike establishes lifecycle acceptance.
+
 All spikes are planned. Each owner is a proposed role. Obtain approval before running spikes. Controlled engineering tests may use synthetic fixtures and disposable or isolated test targets to gather readiness evidence while study write routes remain disabled. Actual research writes require formal D-10 reconciliation and the full readiness gate. [Research readiness](../planning/core-readiness.md).
 
 | ID and owner | Uncertainty and smallest test | Expected evidence | Blocking dependency |

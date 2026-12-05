@@ -1,6 +1,6 @@
 # HomeCare AI customer journeys
 
-**Phase 01 draft for owner review.** Evaluate B/C/D using actual HomeCare APIs and resettable isolated records. Study B exercises equivalent tasks in the Android app across A/B/D. Sandbox fixtures support unit tests and controlled failures. Existing Java capabilities below are source mappings from the [Phase 00 matrix](../discovery/api-capability-matrix.md). Any live use is subject to the [readiness gate](../planning/core-readiness.md).
+**Approved lifecycle direction, 2026-12-05.** J1–J6 below preserve the intake and recovery history; J5's `AWAITING_PROVIDER` outcome is an intermediate milestone. The complete journey continues through J7–J12 below. Evaluate B/C/D on actual isolated HomeCare and A/B/D in the same Android app. [Lifecycle source audit](../discovery/lifecycle-scope-change-2026-12-05.md) · [Readiness](../planning/core-readiness.md).
 
 ## J1 — Device and care-history lookup
 
@@ -52,3 +52,27 @@
 | A definitive failure is recorded | The result is displayed | Show the failure and a safe next step. Offer a new proposal only when the old outcome is known and the inputs can be corrected. |
 | Response is lost or the result is ambiguous | The customer returns or asks to retry | Look up the same action. Show that the result is unknown while reconciliation is pending. Once resolved, report the recorded result and reference if available. Do not resubmit blindly or send the user through a duplicate Manual request. |
 | Chat is unavailable or the customer chooses Manual | Fallback opens | Open the existing Android Manual workflow and preserve the customer's symptom text where supported. While a prior action is pending or unknown, offer status lookup. Enable a new submission for that task only after Java establishes the prior action ended without a request. In the independent Manual acceptance case, disable AI, submit a fresh task through the existing form and verify the resulting request through Gateway. |
+
+## J7 — Organization response, survey and quotation
+
+The customer refreshes the authoritative request and quotation state while an independently authenticated Organization actor accepts, rejects, surveys and issues or revises terms. Show rejection, expiry and changed terms accurately. The AI never acts for the organization. `ServiceRequestController` exposes request and quotation reads and organization mutations; the first complete Manual run must confirm their state and side effects.
+
+## J8 — Customer quotation decision and linked booking
+
+Show canonical quotation amount, scope, validity and any survey/fee terms. Customer acceptance or rejection is a new explicit decision, separately bound to that quotation and authenticated directly in Java. Acceptance is successful only when Java reports the latest accepted quote and linked booking; stale, expired, superseded and foreign quotes cannot be treated as accepted.
+
+## J9 — Booking, technician execution and customer changes
+
+Show booking status, assignment and work evidence from authoritative Booking reads. Technician and Organization actions use their own test actors. The customer may request or confirm supported rescheduling, cancel, report no-show, and decide on extra costs or revised quotes through separate approvals. Missing actor/state/version evidence blocks a proposed mutation; do not synthesize progress.
+
+## J10 — Completion decision and payment status
+
+After the authenticated worker submits completion, the customer may accept or request revision under Booking's actual rules, with a distinct approved action. Show Booking payment summary as an organization-recorded ledger and only call a payment verified when an authoritative provider outcome supports it. Handoff to existing trusted payment UI where supported. Never expose the ledger record endpoint to customer AI.
+
+## J11 — Review and care after service
+
+Check Review eligibility for the completed booking, obtain the customer's separate approval for review submission, and read back the persisted review. Refresh Household care history and schedules; say when automatic care updates are absent or unknown. The customer can continue a later service episode with new, independent action approvals.
+
+## J12 — Secondary branches and recovery
+
+After the quote-required paid-repair path works, cover fixed-price and warranty booking/claim, cancellation, expiry, provider rejection, revised quotations, revision requests, disputes where supported, and timeout/restart recovery. Score each branch from actual Java state and independent actor evidence. A successful earlier action never authorizes a later decision.

@@ -1,5 +1,7 @@
 # Application and domain contracts
 
+**2026-12-05 lifecycle delta:** Keep the Gateway and Java domain boundary. The Booking request action is the first implementation; subsequent customer mutations use the same typed proposal/decision/result contract in their owning Java service, each with operation-specific scope, resource/version and replay retention. Household, Booking, Review and applicable payment-status reads require verified customer scope. Organization and Technician commands remain under their own identities. The older request-specific matrices below are first-slice contracts.
+
 **Status.** Paths in the next table are PROPOSED, Gateway-relative under `/api/v1`. Reuse the existing API envelope and correlation conventions. The [verified capability matrix](../discovery/api-capability-matrix.md) identifies the existing domain routes and their limitations.
 
 | Caller → authority | Proposed operation | Contract |

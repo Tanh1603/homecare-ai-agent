@@ -1,6 +1,6 @@
 # Phase 02 system architecture
 
-**Status.** The owner approved Phase 01 and the customer-authorized, agent-triggered, Java-executed direction. The designs below are PROPOSED. Formal D-10 reconciliation and the research readiness checks are BLOCKERS for enabling writes. Production is deferred. [Product scope](../product/mvp-scope.md) · [Readiness evidence](../planning/core-readiness.md).
+**Status.** The owner approved the full lifecycle design direction on 2026-12-05. The J1–J6 request-intake architecture below describes the first vertical slice. Extend the one-service AI runtime across Household, Provider, Booking, Review and applicable Commerce capabilities; each owning Java service executes its own authorized transaction and durable outcome. Organization and Technician changes come only from authenticated external actors. D-10 and runtime readiness remain blockers for research writes. [Product scope](../product/mvp-scope.md) · [Lifecycle audit](../discovery/lifecycle-scope-change-2026-12-05.md).
 
 ## Context and deployment
 

@@ -1,5 +1,7 @@
 # Phase 07 traceability matrix
 
+**2026-12-05 lifecycle trace:** Extend every applicable chain as journey → business operation → Java API/DTO/owner → typed tool or trusted UI handoff → F02–F10 slice → acceptance check → research metric → authoritative evidence. J7–J12 in [customer journeys](../product/user-journeys.md) add organization response, quote decision, booking/work, completion/payment, review/care and exceptions. The older J1–J6 rows below remain the first-slice trace, not full lifecycle coverage.
+
 Acceptance checks below are planned. Existing source evidence is documented in the audit. Scope stays under the ratified constitution and the approved study protocol. [Feature catalog](feature-catalog.md) · [Evaluation definitions](../research/evaluation-metrics.md).
 
 ## Research questions to acceptance

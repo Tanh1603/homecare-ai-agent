@@ -1,5 +1,7 @@
 # HomeCare AI
 
+HomeCare AI is being expanded from request intake to the full customer service lifecycle. The [approved scope audit](docs/discovery/lifecycle-scope-change-2026-12-05.md) maps existing Java and Manual operations; [F02](specs/002-isolated-homecare-research/spec.md) now requires a complete isolated Manual journey before acceptance. F01 foundation remains historical accepted work. Research writes remain gated.
+
 This service exposes a process liveness endpoint. Its health response makes no claim about HomeCare, model or storage availability.
 
 ## Start from a clean checkout

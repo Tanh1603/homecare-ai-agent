@@ -1,5 +1,7 @@
 # Phase 04 agent contracts
 
+**2026-12-05 lifecycle direction:** B/C/D receive equivalent read and eligible action contracts. C/D differ only in worker role instructions; grants, schemas, runtime, context, budgets and policies stay identical. The primary alone proposes/resumes customer actions and workers remain read-only. Intake-only examples below are the first slice.
+
 The following are proposed type sketches. Validate them at the runtime boundary using native Pydantic types. Exact domain tool inputs, DTO mapping and Java action contracts follow in Phase 05. [Integration contracts](integration-contracts.md).
 
 | Type | Fields and authority |

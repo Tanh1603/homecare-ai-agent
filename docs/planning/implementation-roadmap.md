@@ -1,5 +1,7 @@
 # Phase 07 implementation roadmap
 
+**2026-12-05 lifecycle rebaseline:** F01 remains accepted. Execute F02's complete Manual paid-repair journey first, then F03 scoped identity, F04 lifecycle reads, F05 controlled orchestration, F06 domain-owned customer actions, F07 multi-stage recovery, F08 Android journey, F09 evidence and F10 runner/scorer in dependency order. Earlier intake-only exits and fixed research counts below are historical planning estimates. Use pilots to revise them before G3. Scope approval permits autonomous feature work; G1/G2 still gate research writes.
+
 **Owner-approved roadmap.** Project preparation is closed. F01 has entered requirements review. The pilot and protocol freeze remain pending. [F01 specification](../../specs/001-python-service-foundation/spec.md) · [Feature catalog](feature-catalog.md) · [Dependency map](dependency-map.md) · [Traceability matrix](traceability-matrix.md).
 
 ## Delivery and gates

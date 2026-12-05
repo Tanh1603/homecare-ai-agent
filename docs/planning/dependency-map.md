@@ -1,5 +1,7 @@
 # Phase 07 cross-repository dependencies
 
+**2026-12-05 lifecycle delta:** F02/S9 now require a complete Manual journey through review and care readback. F06 requires operation-specific ledgers in each owning Java service. F07 and F08 require multiple distinct customer decisions and external actor refresh. F09/F10 must capture milestone and wait-time evidence. The graph below retains stable feature IDs but its older Booking-only labels denote the first vertical slice, not the final exit.
+
 Arrows show delivery prerequisites. Boxes marked S group already-defined validation spikes. The critical path is a proposed integration sequence. Measured duration and owner availability determine which converging branch finishes last. [Catalog](feature-catalog.md) · [Spike plan](../engineering/spike-plan.md).
 
 ```mermaid

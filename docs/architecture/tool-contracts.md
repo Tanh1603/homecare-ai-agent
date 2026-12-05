@@ -1,6 +1,10 @@
 # Phase 05 business tool contracts
 
-**Verified** routes below are relative to `/api/v1` and return Java `ApiResponse<T>`. **Proposed** signatures describe the shared model-facing projection. Java source references resolve in the API checkout at the [audited ref](../discovery/core-audit.md). The [capability matrix](../discovery/api-capability-matrix.md) identifies controllers, ownership checks and existing tests. Runtime integration remains conditional on the [readiness gate](../planning/core-readiness.md).
+**Approved lifecycle direction, 2026-12-05.** The six reads and request proposal below form the first vertical slice, not a registry cap. Java routes are relative to `/api/v1` and return `ApiResponse<T>`. Model-facing signatures remain proposed until typed contract and actor verification. [Lifecycle source matrix](../discovery/lifecycle-scope-change-2026-12-05.md) · [Readiness gate](../planning/core-readiness.md).
+
+## Lifecycle registry expansion
+
+Derive new typed reads from verified customer operations: device lifecycle, schedules, service/provider detail and coverage, request/quotation state, booking and work progress, payment summary, review eligibility/result and post-service care. A read must distinguish empty, denied, missing and unavailable evidence. Mutation candidates are request creation/cancellation, quotation decisions, supported booking and warranty operations, rescheduling, extra-cost and revised-quote decisions, completion acceptance/revision and review submission. Admit each only after its owning Java service supplies immutable terms, personal approval, execution-time authorization, durable outcome and reconciliation. The primary agent alone proposes/resumes; workers stay read-only. Organization, Technician and payment-ledger writes are excluded from customer AI grants. B/C/D use one shared registry and policy. See [action execution](action-execution.md).
 
 ## Common read contract
 

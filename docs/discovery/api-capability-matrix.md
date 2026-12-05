@@ -1,5 +1,7 @@
 # Phase 00 API capability matrix
 
+**2026-12-05 lifecycle extension:** The seven rows below are historical intake capabilities, not the final customer tool registry. Candidate later reads and actions, owner routes, Manual support and evidence gaps are in the [lifecycle source matrix](lifecycle-scope-change-2026-12-05.md). No additional mutation is AI-admitted until its owning Java service supplies direct approval and durable execution/reconciliation.
+
 IMPLEMENTED means the Java source exposes the mapped capability. PARTIAL means a narrower capability exists. MISSING means the required interface was not found in the inspected routes and contracts. UNKNOWN means evidence remains insufficient. These labels describe source, with live integration tracked in the [readiness gate](../planning/core-readiness.md). REST paths below use `/api/v1` and wrap data in `ApiResponse`. All cited tests were inspected only.
 
 | MVP tool | Owner, endpoint and DTO | Permissions, eligibility and errors | Source and test evidence / remaining check |
