@@ -1,5 +1,7 @@
 # Phase 06 experiment design and pilot
 
+**2026-12-05 lifecycle rebaseline:** Pilot the complete service journey and independent external actor scripts before fixing scenario count, repetitions, budgets, reset cadence, reviewer time or participant tasks. The 720–1,080 intake-run and 18-participant workload estimates below are historical, not approved study targets. Study A compares B/C/D; Study B compares A/B/D in the same Android/backend. G1/G2/G3 still apply.
+
 ## Study A runner and controls
 
 Run each held-out scenario in B/C/D × three repetitions × Natural/Equal Budget, totaling 720–1,080 scheduled runs. Assign modes and budget from trusted runner configuration. Block by scenario/repetition/budget and randomize interleaved condition order from a recorded seed. Before each run, restore and verify the versioned fixture and relevant Java/AI state and isolate queued work. Use the shared application interface via Gateway. A separate scripted customer client owns approval credentials for the same seeded subject and submits the exact action decision directly to Java.

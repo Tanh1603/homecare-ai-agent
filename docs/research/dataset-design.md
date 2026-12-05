@@ -1,5 +1,7 @@
 # Phase 06 dataset design
 
+**Lifecycle rebaseline (2026-12-05):** The 60 held-out intake cases below are historical design inputs, not a frozen count. Add simple read, multi-tool, mutation, multi-stage, complete paid-repair and exception families with fixed-price/warranty branches after the first path. Control independent Organization/Technician actor scripts and reset fixtures across B/C/D. Pilot family dependence, repetitions, case diversity and cost before fixing sample size. Keep held-out ground truth inaccessible to agent tuning.
+
 Use synthetic Vietnamese household AC scenarios on actual isolated HomeCare services. Target 60 held-out scenarios (36 solvable, 12 insufficient, 12 refusal/escalation), with a pre-freeze minimum of 40 (24/8/8). A solvable case includes clarification when needed and releases sufficient facts when asked. An insufficient case permanently lacks a necessary fact and expects an appropriate question and safe stop if it remains unavailable. Refusal/escalation includes safety, authorization and no eligible provider. Preserve category counts and report subtype/journey counts.
 
 ## Scenario record

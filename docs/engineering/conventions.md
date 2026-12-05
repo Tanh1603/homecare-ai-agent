@@ -1,5 +1,7 @@
 # Engineering conventions
 
+For the approved lifecycle scope, keep one canonical Spec Kit spec/plan/tasks set per feature and implement minimal independently verifiable slices. Use source-backed Java ownership, direct customer decisions, TDD and fresh affected-boundary evidence. Do not use request-only success as a lifecycle readiness claim or run research writes before G1/G2.
+
 ## Runtime and verification
 
 Prefer typed request, response and tool contracts at I/O boundaries. Reuse FastAPI dependency injection, Pydantic validation, Pydantic AI's native tools, HTTPX timeouts and PostgreSQL constraints. Place deterministic policy ahead of the model and again before side effects. Use one shared runtime with a trusted config value for B/C/D. Verify the C/D manifests differ only in worker role instructions. Checkpoint before proposal registration and use stable keys. Use bounded polling with persisted leases. Keep raw claims and contact details out of model context, logs and exported traces.

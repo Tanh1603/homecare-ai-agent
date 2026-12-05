@@ -1,5 +1,7 @@
 # Phase 04 conversation design
 
+**2026-12-05 lifecycle direction:** One conversation can span multiple independently approved customer decisions and externally driven state changes. Persist action references and authoritative refresh results per step. A prior successful action cannot authorize a later quotation, cost, completion or review decision. Preserve UNKNOWN until owning Java reconciliation and use existing notifications/refresh without a new autonomous event system.
+
 **Proposed.** A conversation is an authenticated, versioned thread. A turn records one accepted customer message or selection and its reply. A run executes agent work for that turn and may wait for a Java decision. The same task budget survives clarification turns and resumed runs. AI owns conversation state. Booking owns recorded action and domain outcomes. [Data ownership](data-ownership.md).
 
 ```mermaid

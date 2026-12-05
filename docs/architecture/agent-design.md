@@ -1,5 +1,7 @@
 # Phase 04 agent design
 
+**2026-12-05 lifecycle direction:** B/C/D share the complete approved customer business capability set. Evaluate Device/Care, Diagnostic/Safety, Recommendation, Lifecycle and Commerce/Review worker responsibilities, using the smallest structure supported by pilot evidence. Workers remain read-only; primary agents propose and resume each distinct customer-approved action. The Device/Diagnostic/Recommendation rows below document the first intake slice, not a cap on lifecycle responsibilities.
+
 **Proposed for owner approval.** One Pydantic AI runtime serves B, C and D in the existing architecture. The ratified constitution governs tool autonomy, credential verification and research write enablement. [Constitution](../../.specify/memory/constitution.md) · [System design](system-design.md).
 
 ## Responsibilities

@@ -1,5 +1,7 @@
 # Phase 06 evaluation metrics
 
+**Lifecycle rebaseline (2026-12-05):** Score customer actions and each authoritative request, quotation, booking, completion, payment-status, review and care milestone separately. Measure customer active time, agent processing, Java execution/verification and external Organization/Technician waiting independently. Retain no-write, duplicate, authorization, UNKNOWN and recovery outcomes for each action. A request in `AWAITING_PROVIDER` is not full-journey completion.
+
 Report the numerator, denominator and applicable counts. Record task disposition (completed attempt, timeout, participant abandonment or withdrawal, or task never started) separately from outcome evidence (verified success, verified failure or missing/insufficient evidence). A participant may abandon a task that already committed successfully. Keep all scheduled solvable runs in the Study A primary denominator, including exhausted runs. Unverified completion contributes zero to that verified-completion measure and is reported separately from verified failure. [Missing-outcome analysis](analysis-plan.md).
 
 | Metric and study | Formula, unit and evidence |

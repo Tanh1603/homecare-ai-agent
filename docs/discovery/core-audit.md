@@ -1,5 +1,7 @@
 # Phase 00 core audit
 
+**2026-12-05 lifecycle extension:** This source audit remains the request/quotation detail. The [approved lifecycle impact audit](lifecycle-scope-change-2026-12-05.md) maps later Booking, Household, Review and payment operations, actor separation and missing AI action readiness. Runtime evidence remains unverified.
+
 ## Workspace and evidence
 
 Source was inspected in the local worktrees. References use paths relative to the workspace root or unique source filenames, with source line numbers. VERIFIED means observed in the checkout. Test references describe inspected coverage. No runtime or deployed behavior was verified.

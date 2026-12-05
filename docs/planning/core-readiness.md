@@ -1,5 +1,7 @@
 # Phase 00 readiness gate
 
+**2026-12-05 scope note:** Phase 00's seven-tool PASS is historical intake discovery only. Lifecycle design is approved, but F02 complete Manual E2E, per-operation Java action authority, identity issuance/refresh and G1/G2 remain open. A request in `AWAITING_PROVIDER` is an intermediate result, not lifecycle acceptance. [Lifecycle audit](../discovery/lifecycle-scope-change-2026-12-05.md).
+
 **Phase 00 audit gate — PASS, approved for discovery and sandbox planning.** All seven MVP tools have an owner, source evidence and a gap or verification step. The verdict applies to discovery. The integration and Manual evidence gates below still carry conditions.
 
 ## Readiness by track

@@ -1,6 +1,6 @@
 # Phase 05 approval and execution contract
 
-**Proposed change, blocked for research writes.** `create_service_request` is the sole model-selectable mutation in B/C/D. It represents one deferred invocation. Registration prepares a proposal. After direct authenticated customer approval, the primary runtime autonomously resumes the same invocation by Java action ID. Workers stay read-only. The client supplies selections and customer decisions. Java owns the execution result. [Verified intake](../discovery/api-capability-matrix.md) · [Approved authority boundary](integration-contracts.md).
+**Approved lifecycle contract, blocked for research writes.** `create_service_request` is the first model-selectable mutation in B/C/D. Later supported customer decisions receive separate immutable proposals, direct authenticated approval and owning-service durable execution; this Booking-specific protocol is the first concrete case. Registration prepares a proposal. After direct authenticated customer approval, the primary runtime autonomously resumes the same invocation by Java action ID. Workers stay read-only. The client supplies selections and customer decisions. Java owns the execution result. [Lifecycle audit](../discovery/lifecycle-scope-change-2026-12-05.md) · [Approved authority boundary](integration-contracts.md).
 
 ## Immutable proposal
 

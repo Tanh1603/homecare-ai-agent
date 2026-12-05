@@ -1,5 +1,7 @@
 # Phase 03 project setup
 
+**Lifecycle rebaseline:** Keep the existing one-service Python foundation and add modules only when a verified F02–F10 slice needs them. The isolated environment must support independent Organization/Technician test actors, complete Manual paid repair, fixture reset and evidence export. Render Compose configuration through the F02 preflight without exposing expanded credentials.
+
 **Existing checkout.** The independent AI repository contains documentation, the phase prompt and a working Spec Kit 1.4.3 Codex skills installation with the PowerShell resolver. Application bootstrap and dependency locking are pending. Local CLI discovery found `specify`, `uv` and a Python 3.15 executable on PATH. Verify Python 3.12 availability before bootstrap.
 
 ## Minimal stack and layout

@@ -1,8 +1,27 @@
 # Phase 07 feature catalog
 
+**2026-12-05 lifecycle rebaseline:** F01 is accepted historical work. F02 must verify the complete Manual service lifecycle. F03–F10 retain their IDs but expand to scoped identity, full customer reads, shared orchestration, domain-owned actions, multi-stage recovery, Android lifecycle, correlated evidence and scenario scoring. The intake-only descriptions below are superseded where narrower; use the [approved impact audit](../discovery/lifecycle-scope-change-2026-12-05.md) and [F02 specification](../../specs/002-isolated-homecare-research/spec.md). Historical study counts are not frozen.
+
 **Proposed for roadmap approval.** IDs identify delivery slices. Every feature listed is mandatory for the approved research scope or its prerequisites. Priorities identify sequencing. Relative effort (S/M/L) describes expected integration surface, not duration or staffing commitment. Owners are proposed roles. All readiness labels describe planning status. Apply Constitution IX–XI to every slice (TDD/evidence, minimal scope, privacy/safety) in addition to the listed principles. [Constitution](../../.specify/memory/constitution.md).
 
-## Implementation features
+## Approved lifecycle feature outcomes
+
+| ID | Required outcome and acceptance boundary |
+| --- | --- |
+| F01 | Existing Python service foundation; retain its accepted commit and verification evidence. |
+| F02 | Isolated actual HomeCare stack, synthetic actors/fixtures, repeatable reset and complete AI-off Manual paid-repair journey through review and care readback. S9 supplies acceptance evidence. |
+| F03 | Scoped identity across every admitted customer read/action, with signature, issuer, audience, expiry, actor, resource and operation checks. Issuance/refresh remain runtime contracts. |
+| F04 | Persisted Single Agent conversation and complete approved lifecycle read registry, with safe typed references and authoritative state. |
+| F05 | One shared orchestrator for C/D and the smallest justified worker set; B/C/D business parity and C/D role-instruction-only delta. |
+| F06 | Owning Java services register, authorize, execute and durably reconcile each supported customer mutation. Prioritize request, quotation, booking, completion and review decisions; then supported secondary branches. |
+| F07 | Deferred primary-agent execution across multiple separate customer approvals, external transitions, expiry, UNKNOWN, restart and replay. |
+| F08 | Existing Android app hosts the complete assistant with typed cards, customer-direct approvals, status refresh, trusted payment handoff and independent Manual flow. |
+| F09 | Correlated sanitized Android/AI/Gateway/Java evidence for milestones, actor waits, policy, usage, outcomes and missingness. |
+| F10 | Versioned lifecycle fixtures, controlled independent actor scripts, scenario runner and deterministic scorer for Study A B/C/D and Study B A/B/D. |
+
+The quote-required paid-repair journey is the first integrated vertical path. Fixed-price, warranty and supported exception branches follow. No feature is accepted from mock-only evidence where actual HomeCare is required. [Dependency map](dependency-map.md) · [Readiness](core-readiness.md) · [Lifecycle audit](../discovery/lifecycle-scope-change-2026-12-05.md).
+
+## Historical intake feature descriptions
 
 | ID and outcome | Scope, exclusions and proposed owner | Dependencies, priority, effort, readiness | Acceptance evidence and coverage |
 | --- | --- | --- | --- |
