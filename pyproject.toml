@@ -10,7 +10,6 @@ dependencies = [
     "fastapi",
     "uvicorn",
     "httpx",
-    "pydantic-ai>=2.79.0",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
     "pydantic-ai-slim[openai]>=2.79.0",
@@ -34,3 +33,4 @@ venv = ".venv"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
