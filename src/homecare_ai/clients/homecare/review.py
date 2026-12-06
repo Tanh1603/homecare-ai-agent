@@ -28,6 +28,7 @@ class ReviewClient:
     ) -> GatewayResult[dict[str, Any]]:
         return parse_object(
             await self._transport.get(
-                f"/api/v1/service-reviews/by-booking/{booking_id}"
+                f"/api/v1/service-reviews/by-booking/{booking_id}",
+                allow_missing=True,
             )
         )

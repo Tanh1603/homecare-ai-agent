@@ -1,71 +1,148 @@
 """FastAPI application entry point."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request, Response, status
-from sqlalchemy import inspect
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic_ai.models import Model
+from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.base import RequestResponseEndpoint
 
 from homecare_ai.agents.model import create_model
-from homecare_ai.config import get_settings
+from homecare_ai.auth import SupabaseJwtVerifier
+from homecare_ai.config import Settings, get_settings
+from homecare_ai.conversation.api import envelope_response
+from homecare_ai.conversation.api import router as conversation_router
 from homecare_ai.conversation.repository import ConversationStore
 from homecare_ai.conversation.service import ConversationService
 from homecare_ai.database import create_session_factory
 from homecare_ai.observability import correlation_scope
 
-settings = get_settings()
+_HTTP_ERROR_CODES = {
+    401: "UNAUTHENTICATED",
+    403: "ACCESS_DENIED",
+    404: "NOT_FOUND",
+    409: "CONFLICT",
+    422: "VALIDATION_FAILED",
+    503: "SERVICE_UNAVAILABLE",
+}
 
 
-@asynccontextmanager
-async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-    engine, sessions = create_session_factory(settings)
-    application.state.engine = engine
-    application.state.conversation_service = ConversationService(
-        settings,
-        create_model(settings),
-        ConversationStore(sessions),
-    )
-    try:
-        yield
-    finally:
-        engine.dispose()
+def _check_db_ready(engine: Engine) -> bool:
+    with engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
+    schema = inspect(engine)
+    return schema.has_table("ai_conversations") and schema.has_table("ai_turns")
 
 
-app = FastAPI(title=settings.app_name, lifespan=lifespan)
-
-
-@app.middleware("http")
-async def add_correlation_id(
-    request: Request, call_next: RequestResponseEndpoint
-) -> Response:
-    with correlation_scope() as correlation_id:
-        response = await call_next(request)
-        response.headers["X-Correlation-ID"] = correlation_id
-        return response
-
-
-@app.get("/health", include_in_schema=False)
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
-
-
-@app.get("/ready", include_in_schema=False)
-async def ready(request: Request) -> dict[str, str]:
-    engine = getattr(request.app.state, "engine", None)
-    if engine is None:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "not ready")
-    try:
-        schema = inspect(engine)
-        if not schema.has_table("ai_conversations") or not schema.has_table("ai_turns"):
-            raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE, "database schema missing"
+def create_app(
+    settings: Settings | None = None,
+    *,
+    model: Model | None = None,
+    jwt_verifier: SupabaseJwtVerifier | None = None,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        active = settings or get_settings()
+        engine, sessions = create_session_factory(active)
+        auth_http = httpx.AsyncClient(timeout=active.ai_gateway_timeout_seconds)
+        gateway_http = httpx.AsyncClient(
+            base_url=str(active.ai_gateway_url).rstrip("/"),
+            timeout=active.ai_gateway_timeout_seconds,
+        )
+        verifier = jwt_verifier
+        if verifier is None and active.has_jwt_verification_config:
+            assert active.ai_jwt_issuer is not None and active.ai_jwks_url is not None
+            verifier = SupabaseJwtVerifier(
+                issuer=active.ai_jwt_issuer,
+                audience=active.ai_jwt_audience,
+                jwks_url=str(active.ai_jwks_url),
+                client=auth_http,
             )
-    except HTTPException:
-        raise
-    except SQLAlchemyError as exc:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, "database unavailable"
-        ) from exc
-    return {"status": "ready"}
+        application.state.settings = active
+        application.state.engine = engine
+        application.state.gateway_http = gateway_http
+        application.state.jwt_verifier = verifier
+        application.state.conversation_service = ConversationService(
+            active,
+            model or create_model(active),
+            ConversationStore(sessions),
+        )
+        try:
+            yield
+        finally:
+            await gateway_http.aclose()
+            await auth_http.aclose()
+            engine.dispose()
+
+    application = FastAPI(title="homecare-ai", lifespan=lifespan)
+
+    @application.middleware("http")
+    async def add_correlation_id(
+        request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
+        with correlation_scope(request.headers.get("X-Correlation-Id")) as cid:
+            response = await call_next(request)
+            response.headers["X-Correlation-Id"] = cid
+            return response
+
+    @application.exception_handler(HTTPException)
+    async def http_exception_handler(
+        request: Request, exc: HTTPException
+    ) -> JSONResponse:
+        if request.url.path.startswith("/api/v1/ai"):
+            error_code = _HTTP_ERROR_CODES.get(exc.status_code, "REQUEST_ERROR")
+            return envelope_response(
+                exc.status_code, str(exc.detail), None, error_code=error_code
+            )
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        if request.url.path.startswith("/api/v1/ai"):
+            return envelope_response(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                "Validation failed",
+                None,
+                error_code="VALIDATION_FAILED",
+            )
+        return JSONResponse(
+            {"detail": exc.errors()},
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    @application.get("/health", include_in_schema=False)
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @application.get("/ready", include_in_schema=False)
+    async def ready(request: Request) -> dict[str, str]:
+        engine = getattr(request.app.state, "engine", None)
+        if engine is None:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "not ready")
+        try:
+            has_tables = await asyncio.to_thread(_check_db_ready, engine)
+            if not has_tables:
+                raise HTTPException(
+                    status.HTTP_503_SERVICE_UNAVAILABLE, "database schema missing"
+                )
+        except HTTPException:
+            raise
+        except SQLAlchemyError as exc:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "database unavailable"
+            ) from exc
+        return {"status": "ready"}
+
+    application.include_router(conversation_router)
+    return application
+
+
+app = create_app()

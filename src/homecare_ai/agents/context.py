@@ -15,7 +15,10 @@ class HomeCareContext:
     clients: HomeCareClients
     refs: ReferenceRegistry
     confirmed_area: ConfirmedArea | None = None
+    prior_usage: dict[str, int] = field(default_factory=dict)
     evidence: dict[str, ReadResult] = field(default_factory=dict)
+    tool_events: list[dict[str, Any]] = field(default_factory=list)
+    delegations: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def calls(self) -> int:
@@ -33,8 +36,22 @@ class HomeCareContext:
             result.total_pages,
             result.trace_id,
             truncated,
+            result.retries,
+            result.latency_ms,
         )
         self.evidence[evidence_ref] = bounded
+        if len(self.tool_events) < 50:
+            self.tool_events.append(
+                {
+                    "operation": bounded.operation,
+                    "status": bounded.status.value,
+                    "item_count": len(bounded.items),
+                    "retries": bounded.retries,
+                    "latency_ms": bounded.latency_ms,
+                    "trace_id": bounded.trace_id,
+                    "truncated": bounded.truncated,
+                }
+            )
         return json.dumps(
             {
                 "evidence_ref": evidence_ref,
@@ -47,6 +64,10 @@ class HomeCareContext:
             },
             ensure_ascii=False,
         )
+
+    def record_delegation(self, step: str, status: str, usable: bool) -> None:
+        if len(self.delegations) < 30:
+            self.delegations.append({"step": step, "status": status, "usable": usable})
 
 
 def _bound(value: Any) -> Any:

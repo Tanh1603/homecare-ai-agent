@@ -5,14 +5,33 @@ from pydantic import BaseModel, ConfigDict, Field
 from homecare_ai.tools.evidence import ReadResult
 
 Mode = Literal["B", "C", "D"]
-FieldName = Literal["device", "symptoms", "service", "booking", "request"]
+FieldName = Literal[
+    "device",
+    "symptoms",
+    "service",
+    "provider",
+    "saved_address",
+    "preferred_window",
+    "booking",
+    "request",
+]
+ReplyKind = Literal[
+    "answer",
+    "clarification",
+    "selection",
+    "safety_escalation",
+    "no_match",
+    "abstention",
+    "unavailable",
+]
 
 
 class ReplyPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    kind: Literal["answer", "clarification", "safety_escalation", "unavailable"]
+    kind: ReplyKind
     evidence_refs: list[str] = Field(default_factory=list, max_length=4)
     requested_field: FieldName | None = None
+    requested_fields: list[FieldName] = Field(default_factory=list, max_length=4)
 
 
 class Reply(BaseModel):
@@ -20,12 +39,34 @@ class Reply(BaseModel):
     text: str
     evidence_refs: list[str] = Field(default_factory=list)
     requested_field: FieldName | None = None
+    requested_fields: list[FieldName] = Field(default_factory=list)
 
 
-QUESTIONS = {
+class WorkerResult(BaseModel):
+    """Typed non-authoritative evidence summary returned by C/D read-only workers."""
+
+    model_config = ConfigDict(extra="forbid")
+    status: Literal[
+        "ok",
+        "empty",
+        "need_input",
+        "safety_escalation",
+        "inaccessible",
+        "unavailable",
+    ]
+    summary_vi: str = Field(min_length=1, max_length=1500)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=4)
+    unmet_fields: list[FieldName] = Field(default_factory=list, max_length=4)
+    uncertainty: str | None = Field(default=None, max_length=300)
+
+
+QUESTIONS: dict[FieldName, str] = {
     "device": "Bạn đang muốn kiểm tra thiết bị nào?",
     "symptoms": "Thiết bị có triệu chứng gì, xuất hiện từ khi nào?",
     "service": "Bạn muốn sử dụng dịch vụ nào?",
+    "provider": "Bạn muốn xem hoặc chọn đơn vị cung cấp nào?",
+    "saved_address": "Bạn muốn kiểm tra tại địa chỉ đã lưu nào?",
+    "preferred_window": "Bạn mong muốn khung thời gian phục vụ nào?",
     "booking": "Bạn muốn kiểm tra lịch hẹn nào?",
     "request": "Bạn muốn kiểm tra yêu cầu dịch vụ nào?",
 }
@@ -64,9 +105,11 @@ FIELDS = {
     "preferredStart": "Thời gian mong muốn từ",
     "preferredEnd": "Thời gian mong muốn đến",
     "priceType": "Kiểu giá",
+    "fixedPriceVnd": "Giá cố định",
     "agreedFixedPrice": "Giá cố định đã thống nhất",
     "inspectionFee": "Phí kiểm tra",
     "inspectionFeePolicy": "Chính sách phí kiểm tra",
+    "inspectionFeeWarning": "Lưu ý phí kiểm tra",
     "basePrice": "Giá cơ bản",
     "priceVersion": "Phiên bản giá",
     "quoteKind": "Loại báo giá",
@@ -90,8 +133,14 @@ FIELDS = {
     "reviewDeadlineAt": "Hạn đánh giá",
     "rating": "Điểm",
     "createdAt": "Ngày tạo",
+    "updatedAt": "Cập nhật lúc",
     "editableUntil": "Có thể sửa đến",
     "completionSummary": "Tóm tắt hoàn tất",
+    "technicianName": "Kỹ thuật viên",
+    "extraCost": "Phí phát sinh",
+    "extraCostStatus": "Trạng thái phí phát sinh",
+    "workUpdates": "Tiến độ công việc",
+    "existingReview": "Đánh giá hiện có",
     "quotedPrice": "Giá báo",
     "startsOn": "Bắt đầu",
     "endsOn": "Kết thúc",
@@ -102,6 +151,7 @@ FIELDS = {
 }
 ERRORS = {
     "EMPTY": "Trang này không có bản ghi.",
+    "NEED_INPUT": "Cần bổ sung lựa chọn (ví dụ địa chỉ đã lưu) trước khi tra cứu.",
     "INVALID": "Tham số hoặc lựa chọn không hợp lệ.",
     "INACCESSIBLE": "Không thể truy cập dữ liệu này.",
     "REAUTH_REQUIRED": "Phiên hết hiệu lực hoặc không hợp lệ; cần đăng nhập lại.",
@@ -113,15 +163,21 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
     refs = plan.evidence_refs
     if len(set(refs)) != len(refs) or any(ref not in evidence for ref in refs):
         raise ValueError("Invalid evidence references")
+    fields = list(dict.fromkeys(plan.requested_fields))
+    if plan.requested_field is not None and plan.requested_field not in fields:
+        fields.append(plan.requested_field)
     if plan.kind == "clarification":
-        if not plan.requested_field or refs:
-            raise ValueError("Clarification requires one field and no evidence")
+        if not fields or refs:
+            raise ValueError(
+                "Clarification requires requested field(s) and no evidence"
+            )
         return Reply(
             kind=plan.kind,
-            text=QUESTIONS[plan.requested_field],
-            requested_field=plan.requested_field,
+            text=" ".join(QUESTIONS[field] for field in fields),
+            requested_field=fields[0],
+            requested_fields=fields,
         )
-    if plan.requested_field is not None:
+    if fields:
         raise ValueError("Unexpected requested field")
     if plan.kind == "safety_escalation":
         if refs:
@@ -129,6 +185,13 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
         return Reply(
             kind=plan.kind,
             text="Nếu có khói, mùi khét hoặc dấu hiệu điện nguy hiểm, hãy tránh tiếp xúc thiết bị và liên hệ kỹ thuật viên; ngắt nguồn chỉ khi có thể làm an toàn.",
+        )
+    if plan.kind == "abstention":
+        if refs:
+            raise ValueError("Unexpected evidence")
+        return Reply(
+            kind=plan.kind,
+            text="Mình chưa đủ thông tin xác thực để kết luận hoặc tư vấn tiếp.",
         )
     if plan.kind == "unavailable":
         if refs:
@@ -138,7 +201,29 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
             text="Mình chưa đủ thông tin đáng tin cậy để trả lời hoặc thực hiện yêu cầu này.",
         )
     if not refs:
-        raise ValueError("An answer requires evidence")
+        raise ValueError(f"{plan.kind} requires evidence")
+    statuses = [evidence[ref].status for ref in refs]
+    if all(status in {"UNAVAILABLE", "REAUTH_REQUIRED"} for status in statuses):
+        return Reply(
+            kind="unavailable",
+            text="Mình chưa đủ thông tin đáng tin cậy để trả lời hoặc thực hiện yêu cầu này.",
+        )
+    if all(status == "NEED_INPUT" for status in statuses):
+        return Reply(
+            kind="clarification",
+            text=QUESTIONS["saved_address"],
+            requested_field="saved_address",
+            requested_fields=["saved_address"],
+        )
+    if all(status == "EMPTY" for status in statuses):
+        return Reply(
+            kind="no_match",
+            text="Không tìm thấy bản ghi hoặc đơn vị phù hợp với yêu cầu hiện tại.",
+            evidence_refs=refs,
+        )
+    if plan.kind == "no_match":
+        raise ValueError("no_match requires confirmed empty evidence")
+    effective_kind = plan.kind
     blocks = []
     for ref in refs:
         record = evidence[ref]
@@ -147,12 +232,9 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
             lines.append(ERRORS[record.status])
         else:
             for row in record.items:
-                lines.append(
-                    "• "
-                    + "; ".join(
-                        f"{FIELDS[k]}: {v}" for k, v in row.items() if k in FIELDS
-                    )
-                )
+                rendered = _format_fields(row)
+                if rendered:
+                    lines.append(f"• {rendered}")
         if record.page is not None:
             lines.append(f"Trang {record.page}; tổng số trang: {record.total_pages}.")
         if record.truncated:
@@ -162,4 +244,24 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
                 "Hồ sơ bảo hành không đồng nghĩa yêu cầu bảo hành đã được chấp nhận."
             )
         blocks.append("\n".join(lines))
-    return Reply(kind=plan.kind, text="\n\n".join(blocks), evidence_refs=refs)
+    return Reply(kind=effective_kind, text="\n\n".join(blocks), evidence_refs=refs)
+
+
+def _format_fields(row: dict[str, object]) -> str:
+    parts: list[str] = []
+    for k, v in row.items():
+        if k not in FIELDS or v is None:
+            continue
+        formatted = _format_value(v)
+        if formatted:
+            parts.append(f"{FIELDS[k]}: {formatted}")
+    return "; ".join(parts)
+
+
+def _format_value(value: object) -> str:
+    if isinstance(value, dict):
+        return _format_fields(value)
+    if isinstance(value, list):
+        nested = [_format_fields(item) for item in value if isinstance(item, dict)]
+        return " | ".join(part for part in nested if part)
+    return str(value)

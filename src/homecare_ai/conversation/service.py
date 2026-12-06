@@ -4,20 +4,35 @@ import asyncio
 from typing import Any, Literal, cast
 from uuid import UUID
 
+from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.models import Model
 
 from homecare_ai.agents.context import HomeCareContext
-from homecare_ai.agents.outputs import Mode, Reply
-from homecare_ai.agents.runtime import TurnResult, run_turn
+from homecare_ai.agents.outputs import Mode, Reply, ReplyPlan
+from homecare_ai.agents.runtime import TurnResult, build_agent, run_turn
 from homecare_ai.config import Settings
-from homecare_ai.conversation.repository import ClaimStatus, ConversationStore
+from homecare_ai.conversation.repository import (
+    ClaimStatus,
+    ConversationRow,
+    ConversationStore,
+    TurnRow,
+    bound_reply,
+    turn_fingerprint,
+)
 from homecare_ai.conversation.schemas import (
     Condition,
     ConversationView,
     TurnInput,
     TurnView,
 )
+from homecare_ai.tools.references import ResourceType
+
+_SELECTION_TYPES = {
+    "device": ResourceType.DEVICE,
+    "service": ResourceType.OFFERING,
+    "provider": ResourceType.PROVIDER,
+}
 
 
 class ConversationService:
@@ -27,12 +42,64 @@ class ConversationService:
         self._settings = settings
         self._model = model
         self._store = store
+        self._agents: dict[Mode, Agent[HomeCareContext, ReplyPlan]] = {}
+
+    def _agent_for(self, mode: Mode) -> Agent[HomeCareContext, ReplyPlan]:
+        cached = self._agents.get(mode)
+        if cached is None:
+            cached = build_agent(self._settings, self._model, mode)
+            self._agents[mode] = cached
+        return cached
 
     async def create(self, owner_id: str, condition: Condition) -> ConversationView:
         row = await asyncio.to_thread(self._store.create, owner_id, condition)
-        return ConversationView(
-            id=UUID(row.id), condition=condition, version=row.version, busy=row.busy
+        return _to_conversation_view(row)
+
+    async def list_conversations(
+        self, owner_id: str, limit: int = 20
+    ) -> list[ConversationView]:
+        rows = await asyncio.to_thread(self._store.list_by_owner, owner_id, limit)
+        return [_to_conversation_view(row) for row in rows]
+
+    async def get_conversation(
+        self, owner_id: str, conversation_id: UUID
+    ) -> ConversationView | None:
+        row = await asyncio.to_thread(self._store.get, owner_id, conversation_id)
+        return None if row is None else _to_conversation_view(row)
+
+    async def get_run(
+        self, owner_id: str, conversation_id: UUID, run_id: UUID
+    ) -> TurnView | None:
+        row = await asyncio.to_thread(
+            self._store.get_turn, owner_id, conversation_id, run_id
         )
+        return None if row is None else _to_turn_view(row)
+
+    async def preflight(
+        self, owner_id: str, conversation_id: UUID, turn: TurnInput
+    ) -> TurnView | None:
+        if not isinstance(turn.message, str) or not turn.message.strip():
+            raise ValueError("message is required")
+        prompt = turn.message.strip()
+        fp = _fingerprint(turn, prompt)
+        status, replay = await asyncio.to_thread(
+            self._store.preflight,
+            owner_id,
+            conversation_id,
+            turn.message_id,
+            turn.expected_version,
+            prompt,
+            turn.address_id,
+            fingerprint=fp,
+            new_task=turn.new_task,
+        )
+        if status is ClaimStatus.REPLAY and replay is not None:
+            return _to_turn_view(replay, replayed=True)
+        if status is ClaimStatus.INACCESSIBLE:
+            raise LookupError("conversation is inaccessible")
+        if status is not ClaimStatus.CLAIMED:
+            raise RuntimeError(status.value)
+        return None
 
     async def process_turn(
         self,
@@ -46,74 +113,199 @@ class ConversationService:
         )
         if conversation is None:
             raise LookupError("conversation is inaccessible")
+        if conversation.condition not in ("B", "C", "D"):
+            raise RuntimeError("stored conversation condition is invalid")
         if not isinstance(turn.message, str) or not turn.message.strip():
             raise ValueError("message is required")
-        history = await asyncio.to_thread(
-            self._store.history, owner_id, conversation_id, 8
-        )
+        prompt = turn.message.strip()
+        reads.refs.load_snapshot(conversation.issued_refs)
+        model_prompt = _validate_and_format_turn(turn, prompt, reads, owner_id)
+        fp = _fingerprint(turn, prompt)
+        mode = cast(Mode, conversation.condition)
+        lease_seconds = max(60, int(self._settings.agent_run_timeout_seconds) + 30)
         status, claimed = await asyncio.to_thread(
             self._store.claim,
             owner_id,
             conversation_id,
             turn.message_id,
             turn.expected_version,
-            turn.message.strip(),
+            prompt,
+            address_id=turn.address_id,
+            fingerprint=fp,
+            lease_seconds=lease_seconds,
+            new_task=turn.new_task,
         )
         if status is ClaimStatus.REPLAY and claimed is not None:
-            replay_status = cast(
-                Literal["RUNNING", "COMPLETED", "FAILED"], claimed.status
-            )
-            return TurnView(
-                message_id=UUID(claimed.message_id),
-                version=claimed.version,
-                reply=claimed.reply,
-                usage=_usage(claimed.usage),
-                status=replay_status,
-            )
+            return _to_turn_view(claimed, replayed=True)
+        if status is ClaimStatus.INACCESSIBLE:
+            raise LookupError("conversation is inaccessible")
         if status is not ClaimStatus.CLAIMED:
             raise RuntimeError(status.value)
         assert claimed is not None
-        if conversation.condition not in ("B", "C", "D"):
-            raise RuntimeError("stored conversation condition is invalid")
+        history = await asyncio.to_thread(
+            self._store.history, owner_id, conversation_id, 8
+        )
+        prior_usage = await asyncio.to_thread(
+            self._store.sum_usage, owner_id, conversation_id, claimed.task_id
+        )
+        reads.prior_usage = dict(prior_usage)
         try:
             result: TurnResult = await run_turn(
                 self._settings,
                 self._model,
-                cast(Mode, conversation.condition),
+                mode,
                 reads,
-                turn.message.strip(),
+                model_prompt,
                 ModelMessagesTypeAdapter.validate_python(history or []),
+                agent=self._agent_for(mode),
+                prior_usage=prior_usage,
             )
-        except Exception:  # noqa: BLE001 - release the persisted claim on any agent crash
-            # Always release the optimistic claim on unexpected agent failures.
+        except Exception as exc:  # noqa: BLE001 - release claim and keep partial telemetry
             result = TurnResult(
                 reply=Reply(
                     kind="unavailable",
                     text="Chưa thể hoàn thành lượt xử lý. Vui lòng thử lại sau.",
                 ),
-                usage={},
+                usage={
+                    "mode": mode,
+                    "http_reads": reads.calls,
+                    "error_type": type(exc).__name__,
+                },
                 failed=True,
                 message_history=None,
             )
+        except BaseException:
+            # Release busy lock cleanly on task cancellation/shutdown before propagating.
+            await asyncio.shield(
+                asyncio.to_thread(
+                    self._store.finish,
+                    owner_id,
+                    conversation_id,
+                    turn.message_id,
+                    "Chưa thể hoàn thành lượt xử lý. Vui lòng thử lại sau.",
+                    {
+                        "mode": mode,
+                        "http_reads": reads.calls,
+                        "error_type": "Cancelled",
+                    },
+                    True,
+                    None,
+                    {
+                        "kind": "unavailable",
+                        "requested_fields": [],
+                        "evidence_refs": [],
+                    },
+                )
+            )
+            raise
+        reply_meta: dict[str, Any] = {
+            "kind": result.reply.kind,
+            "requested_fields": list(result.reply.requested_fields),
+            "evidence_refs": list(result.reply.evidence_refs),
+        }
+        bounded_reply = bound_reply(result.reply.text)
         saved = await asyncio.to_thread(
             self._store.finish,
             owner_id,
             conversation_id,
             turn.message_id,
-            result.reply.text,
+            bounded_reply,
             result.usage,
             result.failed,
             result.message_history,
+            reply_meta,
+            reads.refs.export(),
         )
         if not saved:
             raise RuntimeError("turn result could not be persisted")
         return TurnView(
+            run_id=UUID(claimed.id),
             message_id=turn.message_id,
             version=claimed.version,
-            reply=result.reply.text,
+            reply=bounded_reply,
+            reply_kind=result.reply.kind,
+            requested_fields=list(result.reply.requested_fields),
+            evidence_refs=list(result.reply.evidence_refs),
             usage=_usage(result.usage),
             status="FAILED" if result.failed else "COMPLETED",
         )
+
+
+def _fingerprint(turn: TurnInput, prompt: str) -> str:
+    return turn_fingerprint(
+        prompt,
+        turn.address_id,
+        turn_type=turn.turn_type,
+        selection_kind=turn.selection_kind,
+        selected_ref=turn.selected_ref,
+        control_action=turn.control_action,
+    )
+
+
+def _validate_and_format_turn(
+    turn: TurnInput, prompt: str, reads: HomeCareContext, owner_id: str
+) -> str:
+    if turn.turn_type == "text":
+        return prompt
+    if turn.turn_type == "control":
+        if turn.control_action not in {"cancel", "edit"}:
+            raise ValueError("control_action must be cancel or edit")
+        return f"[control:{turn.control_action}] {prompt}"
+    if turn.selection_kind is None:
+        raise ValueError("selection_kind is required for selection turns")
+    if turn.selection_kind == "no_device":
+        return f"[selection:no_device] {prompt}"
+    if turn.selection_kind == "saved_address":
+        if turn.address_id is None:
+            raise ValueError("address_id is required for saved_address selection")
+        return f"[selection:saved_address] {prompt}"
+    rtype = _SELECTION_TYPES[turn.selection_kind]
+    if (
+        not turn.selected_ref
+        or reads.refs.resolve(turn.selected_ref, rtype, owner_id) is None
+    ):
+        raise ValueError("selected resource reference is invalid or expired")
+    return f"{prompt} [selected:{turn.selection_kind}={turn.selected_ref}]"
+
+
+def _to_turn_view(row: TurnRow, *, replayed: bool = False) -> TurnView:
+    meta = row.reply_meta if isinstance(row.reply_meta, dict) else {}
+    reply_kind = meta.get("kind") if isinstance(meta.get("kind"), str) else None
+    raw_fields = meta.get("requested_fields")
+    requested_fields = (
+        [f for f in raw_fields if isinstance(f, str)]
+        if isinstance(raw_fields, list)
+        else []
+    )
+    raw_refs = meta.get("evidence_refs")
+    evidence_refs = (
+        [r for r in raw_refs if isinstance(r, str)]
+        if isinstance(raw_refs, list)
+        else []
+    )
+    return TurnView(
+        run_id=UUID(row.id),
+        message_id=UUID(row.message_id),
+        version=row.version,
+        reply=row.reply,
+        reply_kind=reply_kind,
+        requested_fields=requested_fields,
+        evidence_refs=evidence_refs,
+        usage=_usage(row.usage),
+        status=cast(Literal["RUNNING", "COMPLETED", "FAILED"], row.status),
+        replayed=replayed,
+    )
+
+
+def _to_conversation_view(row: ConversationRow) -> ConversationView:
+    return ConversationView(
+        id=UUID(row.id),
+        condition=cast(Condition, row.condition),
+        version=row.version,
+        busy=row.busy,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
 
 
 def _usage(value: dict[str, Any]) -> dict[str, int | str]:
