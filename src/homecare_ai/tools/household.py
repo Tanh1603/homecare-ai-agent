@@ -13,6 +13,7 @@ from homecare_ai.tools.evidence import (
     project_one,
     project_page,
     text,
+    valid_page,
 )
 from homecare_ai.tools.references import ResourceType
 
@@ -35,7 +36,7 @@ async def get_my_devices(
     status: str | None = None,
 ) -> str:
     """List devices owned by the authenticated customer."""
-    if not _valid_page(page, size) or status not in {None, "ACTIVE", "ARCHIVED", "ALL"}:
+    if not valid_page(page, size) or status not in {None, "ACTIVE", "ARCHIVED", "ALL"}:
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "devices"))
     result = await ctx.deps.clients.household.list_devices(page, size, status)
     return ctx.deps.record(
@@ -100,7 +101,7 @@ async def _device_records(
     )
     if resource_id is None:
         return ctx.deps.record(ReadResult(ReadStatus.INACCESSIBLE, operation))
-    if not _valid_page(page, size):
+    if not valid_page(page, size):
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, operation))
     request = (
         ctx.deps.clients.household.list_warranties
@@ -133,17 +134,6 @@ async def _device_records(
         }
 
     return ctx.deps.record(project_page(result, operation, project))
-
-
-def _valid_page(page: int, size: int) -> bool:
-    return (
-        isinstance(page, int)
-        and not isinstance(page, bool)
-        and page >= 1
-        and isinstance(size, int)
-        and not isinstance(size, bool)
-        and 1 <= size <= 100
-    )
 
 
 DEVICE_TOOLS = [get_my_devices, get_device_details, get_care_history, check_warranty]

@@ -17,10 +17,18 @@ class ReadResult:
     total_pages: int | None = None
     trace_id: str | None = None
     truncated: bool = False
+    retries: int = 0
+    latency_ms: int = 0
 
 
 def failed(result: GatewayResult[Any], operation: str) -> ReadResult:
-    return ReadResult(result.status, operation, trace_id=result.trace_id)
+    return ReadResult(
+        result.status,
+        operation,
+        trace_id=result.trace_id,
+        retries=result.retries,
+        latency_ms=result.latency_ms,
+    )
 
 
 def project_page(
@@ -42,9 +50,17 @@ def project_page(
             data.pagination.page,
             data.pagination.totalPages,
             result.trace_id,
+            retries=result.retries,
+            latency_ms=result.latency_ms,
         )
     except (KeyError, TypeError, ValueError, AttributeError):
-        return ReadResult(ReadStatus.UNAVAILABLE, operation)
+        return ReadResult(
+            ReadStatus.UNAVAILABLE,
+            operation,
+            trace_id=result.trace_id,
+            retries=result.retries,
+            latency_ms=result.latency_ms,
+        )
 
 
 def project_list(
@@ -59,16 +75,22 @@ def project_list(
         if not isinstance(result.data, list) or len(result.data) > maximum:
             raise ValueError("invalid or oversized list")
         items = tuple(project(item) for item in result.data)
-        if not isinstance(result.data, dict):
-            raise TypeError("invalid object")
         return ReadResult(
             ReadStatus.OK if items else ReadStatus.EMPTY,
             operation,
             items,
             trace_id=result.trace_id,
+            retries=result.retries,
+            latency_ms=result.latency_ms,
         )
     except (KeyError, TypeError, ValueError, AttributeError):
-        return ReadResult(ReadStatus.UNAVAILABLE, operation)
+        return ReadResult(
+            ReadStatus.UNAVAILABLE,
+            operation,
+            trace_id=result.trace_id,
+            retries=result.retries,
+            latency_ms=result.latency_ms,
+        )
 
 
 def project_one(
@@ -84,9 +106,17 @@ def project_one(
             operation,
             (project(result.data),),
             trace_id=result.trace_id,
+            retries=result.retries,
+            latency_ms=result.latency_ms,
         )
     except (KeyError, TypeError, ValueError, AttributeError):
-        return ReadResult(ReadStatus.UNAVAILABLE, operation)
+        return ReadResult(
+            ReadStatus.UNAVAILABLE,
+            operation,
+            trace_id=result.trace_id,
+            retries=result.retries,
+            latency_ms=result.latency_ms,
+        )
 
 
 def text(value: Any) -> str:
@@ -103,6 +133,17 @@ def nonnegative_int(value: Any) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise ValueError("invalid number")
     return value
+
+
+def valid_page(page: int, size: int) -> bool:
+    return (
+        isinstance(page, int)
+        and not isinstance(page, bool)
+        and page >= 1
+        and isinstance(size, int)
+        and not isinstance(size, bool)
+        and 1 <= size <= 100
+    )
 
 
 def optional_int(value: Any) -> int | None:

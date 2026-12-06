@@ -10,9 +10,12 @@ from homecare_ai.tools.review import REVIEW_TOOLS
 
 
 def build_toolsets() -> dict[str, FunctionToolset[HomeCareContext]]:
-    """Build the shared registry and the two constrained worker registries."""
+    """Build the shared registry and constrained worker registries."""
     device_reads = FunctionToolset(
         DEVICE_TOOLS, id="homecare-device-reads", sequential=True
+    )
+    service_reads = FunctionToolset(
+        PROVIDER_TOOLS, id="homecare-service-reads", sequential=True
     )
     lifecycle_reads = FunctionToolset(
         [*BOOKING_TOOLS, *REVIEW_TOOLS],
@@ -27,5 +30,6 @@ def build_toolsets() -> dict[str, FunctionToolset[HomeCareContext]]:
     return {
         "all_reads": all_reads,
         "device_reads": device_reads,
+        "service_reads": service_reads,
         "lifecycle_reads": lifecycle_reads,
     }

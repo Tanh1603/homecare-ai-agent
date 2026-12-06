@@ -1,6 +1,8 @@
 """Owner-scoped, optimistic conversation storage for a supplied SQLAlchemy session factory."""
 
-from datetime import UTC, datetime
+import hashlib
+import json
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid4
@@ -13,10 +15,53 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    or_,
     select,
     update,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+DEFAULT_TURN_LEASE_SECONDS = 330
+
+
+MAX_REPLY_CHARS = 12000
+
+
+def bound_reply(text: str, limit: int = MAX_REPLY_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    cutoff = limit - 1
+    split_at = max(text.rfind("\n", 0, cutoff), text.rfind(" ", 0, cutoff))
+    if split_at >= limit // 2:
+        return text[:split_at].rstrip() + "…"
+    return text[:cutoff] + "…"
+
+
+def turn_fingerprint(
+    prompt: str,
+    address_id: UUID | None = None,
+    *,
+    turn_type: str = "text",
+    selection_kind: str | None = None,
+    selected_ref: str | None = None,
+    control_action: str | None = None,
+) -> str:
+    payload = {
+        "prompt": prompt,
+        "address_id": str(address_id) if address_id is not None else None,
+        "turn_type": turn_type,
+        "selection_kind": selection_kind,
+        "selected_ref": selected_ref,
+        "control_action": control_action,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 class Base(DeclarativeBase):
@@ -31,6 +76,13 @@ class ConversationRow(Base):
     condition: Mapped[str] = mapped_column(String(1))
     version: Mapped[int] = mapped_column(Integer, default=0)
     busy: Mapped[bool] = mapped_column(Boolean, default=False)
+    busy_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    active_task_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    issued_refs: Mapped[dict[str, dict[str, str]] | None] = mapped_column(
+        JSON, nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
@@ -46,10 +98,13 @@ class TurnRow(Base):
     conversation_id: Mapped[str] = mapped_column(
         ForeignKey("ai_conversations.id", ondelete="CASCADE"), index=True
     )
+    task_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     message_id: Mapped[str] = mapped_column(String(36))
     version: Mapped[int] = mapped_column(Integer)
     prompt: Mapped[str] = mapped_column(String(4000))
+    fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     reply: Mapped[str | None] = mapped_column(String(12000), nullable=True)
+    reply_meta: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     usage: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     message_history: Mapped[list[dict[str, Any]] | None] = mapped_column(
         JSON, nullable=True
@@ -79,6 +134,7 @@ class ConversationStore:
             condition=condition,
             version=0,
             busy=False,
+            active_task_id=str(uuid4()),
             created_at=now,
             updated_at=now,
         )
@@ -101,6 +157,94 @@ class ConversationStore:
             session.expunge(row)
             return row
 
+    def list_by_owner(self, owner_id: str, limit: int = 50) -> list[ConversationRow]:
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        with self._sessions() as session:
+            rows = list(
+                session.scalars(
+                    select(ConversationRow)
+                    .where(ConversationRow.owner_id == owner_id)
+                    .order_by(ConversationRow.updated_at.desc())
+                    .limit(limit)
+                ).all()
+            )
+            for row in rows:
+                session.expunge(row)
+            return rows
+
+    def get_turn(
+        self, owner_id: str, conversation_id: UUID, run_id: UUID
+    ) -> TurnRow | None:
+        with self._sessions() as session:
+            row = session.scalar(
+                select(TurnRow)
+                .join(ConversationRow, TurnRow.conversation_id == ConversationRow.id)
+                .where(
+                    ConversationRow.id == str(conversation_id),
+                    ConversationRow.owner_id == owner_id,
+                    TurnRow.id == str(run_id),
+                )
+            )
+            if row is None:
+                return None
+            session.expunge(row)
+            return row
+
+    def preflight(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        message_id: UUID,
+        expected_version: int,
+        prompt: str,
+        address_id: UUID | None = None,
+        *,
+        fingerprint: str | None = None,
+        new_task: bool = False,
+    ) -> tuple[ClaimStatus, TurnRow | None]:
+        """Inspect ownership, replay, or version conflict before upstream address reads."""
+        if not 0 <= expected_version or not 1 <= len(prompt.strip()) <= 4000:
+            return ClaimStatus.CONFLICT, None
+        conversation_key = str(conversation_id)
+        expected_fp = fingerprint or turn_fingerprint(prompt, address_id)
+        with self._sessions() as session:
+            conversation = session.scalar(
+                select(ConversationRow).where(
+                    ConversationRow.id == conversation_key,
+                    ConversationRow.owner_id == owner_id,
+                )
+            )
+            if conversation is None:
+                return ClaimStatus.INACCESSIBLE, None
+            if conversation.condition not in {"B", "C", "D"}:
+                return ClaimStatus.CONFLICT, None
+            replay = session.scalar(
+                select(TurnRow).where(
+                    TurnRow.conversation_id == conversation_key,
+                    TurnRow.message_id == str(message_id),
+                )
+            )
+            if replay is not None:
+                if not _matches_replay(replay, prompt, expected_fp, address_id):
+                    return ClaimStatus.CONFLICT, None
+                session.expunge(replay)
+                return ClaimStatus.REPLAY, replay
+            now = datetime.now(UTC)
+            lease_exp = _as_utc(conversation.busy_until)
+            lease_expired = (
+                conversation.busy and lease_exp is not None and lease_exp <= now
+            )
+            if (conversation.busy and not lease_expired) or (
+                conversation.version != expected_version
+            ):
+                return ClaimStatus.CONFLICT, None
+            if new_task and not _can_start_new_task(
+                session, conversation_key, lease_expired
+            ):
+                return ClaimStatus.CONFLICT, None
+            return ClaimStatus.CLAIMED, None
+
     def claim(
         self,
         owner_id: str,
@@ -108,11 +252,19 @@ class ConversationStore:
         message_id: UUID,
         expected_version: int,
         prompt: str,
+        *,
+        address_id: UUID | None = None,
+        fingerprint: str | None = None,
+        lease_seconds: int = DEFAULT_TURN_LEASE_SECONDS,
+        new_task: bool = False,
     ) -> tuple[ClaimStatus, TurnRow | None]:
         if not 0 <= expected_version or not 1 <= len(prompt.strip()) <= 4000:
             return ClaimStatus.CONFLICT, None
         conversation_key = str(conversation_id)
         message_key = str(message_id)
+        expected_fp = fingerprint or turn_fingerprint(prompt, address_id)
+        now = datetime.now(UTC)
+        lease_until = now + timedelta(seconds=max(1, lease_seconds))
         with self._sessions.begin() as session:
             conversation = session.scalar(
                 select(ConversationRow).where(
@@ -129,12 +281,25 @@ class ConversationStore:
                 )
             )
             if replay is not None:
-                if replay.prompt != prompt:
+                if not _matches_replay(replay, prompt, expected_fp, address_id):
                     return ClaimStatus.CONFLICT, None
                 session.expunge(replay)
                 return ClaimStatus.REPLAY, replay
-            if conversation.busy or conversation.version != expected_version:
+            lease_exp = _as_utc(conversation.busy_until)
+            lease_expired = (
+                conversation.busy and lease_exp is not None and lease_exp <= now
+            )
+            if (conversation.busy and not lease_expired) or (
+                conversation.version != expected_version
+            ):
                 return ClaimStatus.CONFLICT, None
+
+            task_id = conversation.active_task_id or conversation.id
+            if new_task:
+                if not _can_start_new_task(session, conversation_key, lease_expired):
+                    return ClaimStatus.CONFLICT, None
+                task_id = str(uuid4())
+
             next_version = expected_version + 1
             claimed_id = session.scalar(
                 update(ConversationRow)
@@ -142,26 +307,48 @@ class ConversationStore:
                     ConversationRow.id == conversation_key,
                     ConversationRow.owner_id == owner_id,
                     ConversationRow.version == expected_version,
-                    ConversationRow.busy.is_(False),
+                    or_(
+                        ConversationRow.busy.is_(False),
+                        ConversationRow.busy_until <= now,
+                    ),
                 )
                 .values(
                     version=next_version,
                     busy=True,
-                    updated_at=datetime.now(UTC),
+                    busy_until=lease_until,
+                    active_task_id=task_id,
+                    updated_at=now,
                 )
                 .returning(ConversationRow.id)
+                .execution_options(synchronize_session=False)
             )
             if claimed_id is None:
                 return ClaimStatus.CONFLICT, None
+            if lease_expired:
+                session.execute(
+                    update(TurnRow)
+                    .where(
+                        TurnRow.conversation_id == conversation_key,
+                        TurnRow.status == "RUNNING",
+                    )
+                    .values(
+                        status="FAILED",
+                        reply="Phiên xử lý trước đã hết thời gian chờ.",
+                        usage={"error_type": "StaleLeaseExpired"},
+                    )
+                    .execution_options(synchronize_session=False)
+                )
             turn = TurnRow(
                 id=str(uuid4()),
                 conversation_id=conversation_key,
+                task_id=task_id,
                 message_id=message_key,
                 version=next_version,
                 prompt=prompt,
+                fingerprint=expected_fp,
                 status="RUNNING",
                 usage={},
-                created_at=datetime.now(UTC),
+                created_at=now,
             )
             session.add(turn)
             session.flush()
@@ -177,6 +364,8 @@ class ConversationStore:
         usage: dict[str, Any],
         failed: bool = False,
         message_history: list[dict[str, Any]] | None = None,
+        reply_meta: dict[str, Any] | None = None,
+        issued_refs: dict[str, dict[str, str]] | None = None,
     ) -> bool:
         conversation_key = str(conversation_id)
         with self._sessions.begin() as session:
@@ -197,6 +386,13 @@ class ConversationStore:
             )
             if turn is None:
                 return False
+            values: dict[str, Any] = {
+                "busy": False,
+                "busy_until": None,
+                "updated_at": datetime.now(UTC),
+            }
+            if issued_refs is not None:
+                values["issued_refs"] = issued_refs
             released_id = session.scalar(
                 update(ConversationRow)
                 .where(
@@ -205,12 +401,14 @@ class ConversationStore:
                     ConversationRow.version == turn.version,
                     ConversationRow.busy.is_(True),
                 )
-                .values(busy=False, updated_at=datetime.now(UTC))
+                .values(**values)
                 .returning(ConversationRow.id)
+                .execution_options(synchronize_session=False)
             )
             if released_id is None:
                 return False
-            turn.reply = reply[:12000]
+            turn.reply = bound_reply(reply)
+            turn.reply_meta = reply_meta
             turn.usage = usage
             turn.message_history = message_history
             turn.status = "FAILED" if failed else "COMPLETED"
@@ -244,3 +442,66 @@ class ConversationStore:
                 if row.message_history:
                     messages.extend(row.message_history)
             return messages
+
+    def sum_usage(
+        self, owner_id: str, conversation_id: UUID, task_id: str | None = None
+    ) -> dict[str, int]:
+        with self._sessions() as session:
+            stmt = (
+                select(TurnRow.usage)
+                .join(ConversationRow, TurnRow.conversation_id == ConversationRow.id)
+                .where(
+                    ConversationRow.id == str(conversation_id),
+                    ConversationRow.owner_id == owner_id,
+                )
+            )
+            if task_id is not None:
+                stmt = stmt.where(TurnRow.task_id == task_id)
+            usages = session.scalars(stmt).all()
+        totals = {"requests": 0, "total_tokens": 0, "tool_calls": 0}
+        for usage in usages:
+            if not isinstance(usage, dict):
+                continue
+            totals["requests"] += _int_metric(usage.get("requests"))
+            totals["total_tokens"] += _int_metric(
+                usage.get("input_tokens")
+            ) + _int_metric(usage.get("output_tokens"))
+            totals["tool_calls"] += _int_metric(usage.get("tool_calls"))
+        return totals
+
+
+def _can_start_new_task(
+    session: Session, conversation_key: str, lease_expired: bool
+) -> bool:
+    latest = session.scalar(
+        select(TurnRow)
+        .where(TurnRow.conversation_id == conversation_key)
+        .order_by(TurnRow.version.desc())
+        .limit(1)
+    )
+    if latest is None:
+        return False
+    if latest.status == "RUNNING" and not lease_expired:
+        return False
+    latest_kind = (
+        (latest.reply_meta or {}).get("kind")
+        if isinstance(latest.reply_meta, dict)
+        else None
+    )
+    return latest_kind != "clarification"
+
+
+def _matches_replay(
+    replay: TurnRow, prompt: str, fingerprint: str, address_id: UUID | None
+) -> bool:
+    if replay.fingerprint is not None:
+        return replay.fingerprint == fingerprint
+    return replay.prompt == prompt and address_id is None
+
+
+def _int_metric(value: object) -> int:
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0
+        else 0
+    )

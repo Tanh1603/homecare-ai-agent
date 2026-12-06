@@ -1,10 +1,12 @@
 """Fixed customer-device endpoints."""
 
+from typing import Any
 from uuid import UUID
 
 from homecare_ai.clients.homecare.client import (
     GatewayResult,
     HomeCareClient,
+    parse_list,
     parse_object,
     parse_page,
 )
@@ -50,4 +52,12 @@ class HouseholdClient:
             ),
             page,
             size,
+        )
+
+    async def list_addresses(self) -> GatewayResult[list[dict[str, Any]]]:
+        return parse_list(await self._transport.get("/api/v1/addresses"), maximum=100)
+
+    async def get_address(self, address_id: UUID) -> GatewayResult[dict[str, Any]]:
+        return parse_object(
+            await self._transport.get(f"/api/v1/addresses/{address_id}")
         )

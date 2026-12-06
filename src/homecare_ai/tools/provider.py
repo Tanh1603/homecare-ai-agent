@@ -15,6 +15,7 @@ from homecare_ai.tools.evidence import (
     project_list,
     project_page,
     text,
+    valid_page,
 )
 from homecare_ai.tools.references import ResourceType
 
@@ -31,6 +32,8 @@ def _offering(
     item_category = text(item["category"])
     if category and item_category.casefold() != category.casefold():
         raise ValueError("category mismatch")
+    price_type = text(item["priceType"])
+    base_price = optional_int(item.get("basePrice"))
     return {
         "ref": ctx.deps.refs.issue(ResourceType.OFFERING, UUID(text(item["id"]))),
         "providerRef": ctx.deps.refs.issue(
@@ -39,10 +42,12 @@ def _offering(
         "providerName": optional_text(item.get("providerName")),
         "name": text(item["name"]),
         "category": item_category,
-        "priceType": text(item["priceType"]),
-        "basePrice": nonnegative_int(item["basePrice"]),
+        "priceType": price_type,
+        "basePrice": None if price_type == "FIXED" else base_price,
+        "fixedPriceVnd": base_price if price_type == "FIXED" else None,
         "inspectionFee": optional_int(item.get("inspectionFee")),
         "inspectionFeePolicy": optional_text(item.get("inspectionFeePolicy")),
+        "inspectionFeeWarning": optional_text(item.get("inspectionFeeWarning")),
         "priceVersion": nonnegative_int(item["priceVersion"]),
     }
 
@@ -56,12 +61,14 @@ async def search_services(
     size: int = 20,
 ) -> str:
     """Browse active published service offerings."""
-    if not _valid_page(page, size) or size > MAX_CATALOG_PAGE_SIZE:
+    if not valid_page(page, size) or size > MAX_CATALOG_PAGE_SIZE:
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
     if category is not None and not category.strip():
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
     if query is not None and not query.strip():
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
+    clean_category = category.strip() if category else None
+    clean_query = query.strip() if query else None
     provider_id = None
     if provider_ref is not None:
         provider_id = ctx.deps.refs.resolve(
@@ -70,8 +77,8 @@ async def search_services(
         if provider_id is None:
             return ctx.deps.record(ReadResult(ReadStatus.INACCESSIBLE, "services"))
     result = await ctx.deps.clients.provider.search_services(
-        category.strip() if category else None,
-        query.strip() if query else None,
+        clean_category,
+        clean_query,
         provider_id,
         page,
         size,
@@ -80,7 +87,7 @@ async def search_services(
         project_page(
             result,
             "services",
-            lambda item: _offering(item, ctx, category),
+            lambda item: _offering(item, ctx, clean_category),
         )
     )
 
@@ -89,14 +96,13 @@ async def find_eligible_providers(
     ctx: RunContext[HomeCareContext], category: str
 ) -> str:
     """Find qualified offerings for a confirmed area without claiming availability."""
-    area = ctx.deps.confirmed_area
-    if (
-        not isinstance(category, str)
-        or not category.strip()
-        or area is None
-        or not ((area.province_code or "").strip() or (area.ward_code or "").strip())
-    ):
+    if not isinstance(category, str) or not category.strip():
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "eligible_services"))
+    area = ctx.deps.confirmed_area
+    if area is None or not (
+        (area.province_code or "").strip() or (area.ward_code or "").strip()
+    ):
+        return ctx.deps.record(ReadResult(ReadStatus.NEED_INPUT, "eligible_services"))
     result = await ctx.deps.clients.provider.find_eligible_services(
         category.strip(), area
     )
@@ -107,17 +113,6 @@ async def find_eligible_providers(
             lambda item: _offering(item, ctx, category.strip()),
             maximum=100,
         )
-    )
-
-
-def _valid_page(page: int, size: int) -> bool:
-    return (
-        isinstance(page, int)
-        and not isinstance(page, bool)
-        and page >= 1
-        and isinstance(size, int)
-        and not isinstance(size, bool)
-        and 1 <= size <= 100
     )
 
 
