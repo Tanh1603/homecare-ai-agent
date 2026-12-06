@@ -1,1 +1,1 @@
-"""HomeCare AI service."""
+"""HomeCare AI agent package."""

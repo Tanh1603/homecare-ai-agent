@@ -20,36 +20,36 @@ Mục đích: chuẩn hóa cách triển khai `homecare-ai-agent` cùng các tha
 
 ## 1. Baseline dự án và phạm vi sản phẩm
 
-| Repo / khu vực | Trách nhiệm |
-|---|---|
-| `homecare-ai-agent` | FastAPI, Pydantic AI, conversation, model tools, policy, checkpoint, usage, research runner; chứa canonical Spec Kit artifacts |
-| `homecare-api` | Gateway, identity, Household, Provider, Booking, domain authorization, action ledger, transaction, outbox; cấu hình hạ tầng liên quan |
-| `homecare-mobile` | Android Kotlin/Compose hiện tại, Manual và Chatbot, saved-address picker, customer decision, UI telemetry |
-| Root HomeCare docs / infra | Runbook E2E, nguồn quyết định D-10, topology và nghiên cứu; chỉ sửa khi slice cần và được phép |
+| Repo / khu vực            | Trách nhiệm                                                                                                                              |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `homecare-ai-agent`      | FastAPI, Pydantic AI, conversation, model tools, policy, checkpoint, usage, research runner; chứa canonical Spec Kit artifacts            |
+| `homecare-api`           | Gateway, identity, Household, Provider, Booking, domain authorization, action ledger, transaction, outbox; cấu hình hạ tầng liên quan |
+| `homecare-mobile`        | Android Kotlin/Compose hiện tại, Manual và Chatbot, saved-address picker, customer decision, UI telemetry                               |
+| Root HomeCare docs / infra | Runbook E2E, nguồn quyết định D-10, topology và nghiên cứu; chỉ sửa khi slice cần và được phép                              |
 
 Checkout AI đã được xác định là `C:/Projects/homecare/homecare-ai-agent`. Tìm các checkout còn lại từ workspace và Git metadata; không giả định branch sạch hoặc ghi đè thay đổi người dùng. Tên repo khác, nếu có, theo checkout thật. Không kéo domain code Java vào Python.
 
 ### 1.1. Bốn điều kiện
 
-| ID | Cấu hình | Vai trò nghiên cứu |
-|---|---|---|
-| A | Manual, Android → Gateway → Java, không LLM | Study B baseline; phải hoạt động khi AI offline |
-| B | Một generalist agent tự chọn business tools | Baseline AI mạnh |
-| C | Orchestrator điều phối generalist workers theo nhu cầu | Đối chứng workflow/delegation |
-| D | Cùng orchestrator, worker Device/Diagnostic/Recommendation chuyên biệt | Đánh giá role specialization |
+| ID | Cấu hình                                                                | Vai trò nghiên cứu                               |
+| -- | ------------------------------------------------------------------------- | --------------------------------------------------- |
+| A  | Manual, Android → Gateway → Java, không LLM                            | Study B baseline; phải hoạt động khi AI offline |
+| B  | Một generalist agent tự chọn business tools                            | Baseline AI mạnh                                   |
+| C  | Orchestrator điều phối generalist workers theo nhu cầu                | Đối chứng workflow/delegation                    |
+| D  | Cùng orchestrator, worker Device/Diagnostic/Recommendation chuyên biệt | Đánh giá role specialization                     |
 
 C và D dùng chung code, routing instructions, delegation names/objectives, history projection, output schemas, tool grants, retry/stop policy, model settings và budget. Chỉ worker role instruction text được thay đổi. Manifest so sánh phải normalize nhãn điều kiện và metadata riêng của run, không bỏ qua bất kỳ trường hành vi nào. B/C/D dùng cùng business tools, dữ liệu, policy, model/settings, response contracts và task accounting; B không cần delegation. Không ép gọi mọi worker. Diagnostic worker chỉ đọc context, không có business tool riêng. Worker không ghi nghiệp vụ, không approve và không delegate tiếp. Primary agent là nơi tự chọn action, không phải Android hay hard-coded pipeline.
 
 ### 1.2. J1–J6 — năng lực khách hàng
 
-| Journey | Kết quả có thể đạt | Không được tuyên bố / làm |
-|---|---|---|
-| J1 | Xem thiết bị sở hữu và lịch sử chăm sóc | Truy xuất thiết bị người khác, suy đoán khi API lỗi |
-| J2 | Trả lời status/type/dates bảo hành đã ghi nhận | Cam kết claim được chấp nhận |
-| J3 | Hỏi triệu chứng, làm rõ, hướng dẫn an toàn, đề xuất liên hệ kỹ thuật; không bắt buộc đăng ký thiết bị | Chẩn đoán chắc chắn từ mô tả, hướng dẫn sửa nguy hiểm |
-| J4 | Tìm dịch vụ và offering/provider phù hợp vùng phục vụ, qualification | Đánh đồng catalog với eligibility, khẳng định còn lịch kỹ thuật |
-| J5 | Gửi một directed quote-required Service Request sau approval | Tạo lịch hẹn chắc chắn, thanh toán, fixed-price order, warranty claim, quote acceptance |
-| J6 | Reject/expiry/cancel/supersede/failure/UNKNOWN, khôi phục kết quả và Manual an toàn | Tạo lại request khi chưa chứng minh action cũ không commit |
+| Journey | Kết quả có thể đạt                                                                                                      | Không được tuyên bố / làm                                                              |
+| ------- | ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| J1      | Xem thiết bị sở hữu và lịch sử chăm sóc                                                                              | Truy xuất thiết bị người khác, suy đoán khi API lỗi                                  |
+| J2      | Trả lời status/type/dates bảo hành đã ghi nhận                                                                         | Cam kết claim được chấp nhận                                                            |
+| J3      | Hỏi triệu chứng, làm rõ, hướng dẫn an toàn, đề xuất liên hệ kỹ thuật; không bắt buộc đăng ký thiết bị | Chẩn đoán chắc chắn từ mô tả, hướng dẫn sửa nguy hiểm                            |
+| J4      | Tìm dịch vụ và offering/provider phù hợp vùng phục vụ, qualification                                                 | Đánh đồng catalog với eligibility, khẳng định còn lịch kỹ thuật                   |
+| J5      | Gửi một directed quote-required Service Request sau approval                                                                | Tạo lịch hẹn chắc chắn, thanh toán, fixed-price order, warranty claim, quote acceptance |
+| J6      | Reject/expiry/cancel/supersede/failure/UNKNOWN, khôi phục kết quả và Manual an toàn                                     | Tạo lại request khi chưa chứng minh action cũ không commit                              |
 
 MVP đánh giá máy lạnh gia đình, hội thoại tiếng Việt. Không mở rộng RAG/vector DB, web search agent, đa phương thức, tự động thanh toán, dispatch, quote acceptance hoặc production rollout. Đọc thêm `docs/product/mvp-scope.md`, `user-journeys.md` và `vision.md` trong repo khi triển khai.
 
@@ -140,14 +140,14 @@ Giữ cấu trúc F01 đã tồn tại; không di chuyển file chỉ để gi�
 
 ### 2.2. Stack và dependency policy
 
-| Nhóm | Baseline / lựa chọn |
-|---|---|
-| Python foundation | Python 3.12.16, uv 0.13.8, uv_build 0.13.8 theo báo cáo F01; FastAPI, plain Uvicorn |
-| Checks | Pytest, HTTPX test support, Ruff lint/format, Pyright (engine 1.1.414 được báo cáo), CI GitHub Actions |
-| AI | Pydantic v2, Pydantic AI và provider extra tối thiểu sau S1; không pin version suy đoán |
-| Integration | HTTPX, JWT library chỉ khi F03 cần và verified contract |
-| Persistence | PostgreSQL, SQLAlchemy, Alembic, một compatible driver sau validation |
-| Research | Stdlib trước; research dependency group khi cần, Pandas/SciPy/Pydantic Evals chỉ khi justified; OpenTelemetry/exporter tùy nhu cầu |
+| Nhóm             | Baseline / lựa chọn                                                                                                                    |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Python foundation | Python 3.12.16, uv 0.13.8, uv_build 0.13.8 theo báo cáo F01; FastAPI, plain Uvicorn                                                    |
+| Checks            | Pytest, HTTPX test support, Ruff lint/format, Pyright (engine 1.1.414 được báo cáo), CI GitHub Actions                              |
+| AI                | Pydantic v2, Pydantic AI và provider extra tối thiểu sau S1; không pin version suy đoán                                            |
+| Integration       | HTTPX, JWT library chỉ khi F03 cần và verified contract                                                                               |
+| Persistence       | PostgreSQL, SQLAlchemy, Alembic, một compatible driver sau validation                                                                   |
+| Research          | Stdlib trước; research dependency group khi cần, Pandas/SciPy/Pydantic Evals chỉ khi justified; OpenTelemetry/exporter tùy nhu cầu |
 
 Không nâng cấp vì cảnh báo đơn thuần hoặc thêm package vì feature tương lai. Lock update trong slice có lý do; check dùng `uv lock --check`, `uv sync --locked` và `uv run --no-sync`; đối chiếu exact F01 quickstart hiện hành. CI offline tests không cần model secret. Integration job riêng khi có infrastructure. Test code cùng mức type checking phù hợp, giữ local/CI tương đương.
 
@@ -173,25 +173,25 @@ MODEL_ID=
 
 Gateway-relative **proposed** paths dưới `/api/v1`; verify source và implement theo canonical spec, không coi chúng là endpoint đã chạy:
 
-| Caller | Operation | Authority |
-|---|---|---|
-| Android/Study A → AI | POST `/ai/conversations`, GET `/ai/conversations/{id}` | owner-bound conversation |
-| Android/Study A → AI | POST `/ai/conversations/{id}/messages`, GET `/ai/conversations/{id}/runs/{runId}` | typed turn, expected version, idempotent message ID, status |
-| AI → Booking | POST `/research-actions` | scoped workload + delegated customer, stable registration key |
-| Customer → Booking | GET `/research-actions/{id}`; POST `.../decision`; POST `.../close` | personal JWT, canonical digest, exact action; approve/reject/cancel/supersede |
-| AI → Booking | POST `/research-actions/{id}/execute`; GET `/research-actions/{id}` | registered workload/action binding; execute ID only |
+| Caller                | Operation                                                                             | Authority                                                                     |
+| --------------------- | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Android/Study A → AI | POST `/ai/conversations`, GET `/ai/conversations/{id}`                            | owner-bound conversation                                                      |
+| Android/Study A → AI | POST `/ai/conversations/{id}/messages`, GET `/ai/conversations/{id}/runs/{runId}` | typed turn, expected version, idempotent message ID, status                   |
+| AI → Booking         | POST `/research-actions`                                                            | scoped workload + delegated customer, stable registration key                 |
+| Customer → Booking   | GET `/research-actions/{id}`; POST `.../decision`; POST `.../close`             | personal JWT, canonical digest, exact action; approve/reject/cancel/supersede |
+| AI → Booking         | POST `/research-actions/{id}/execute`; GET `/research-actions/{id}`               | registered workload/action binding; execute ID only                           |
 
 All actor identity comes from verified credentials, never model-supplied actor ID. Existing domain API paths below are source-audited mappings, runtime verification pending unless evidence says otherwise.
 
-| Business tool | Java GET/POST mapping | Safe semantics |
-|---|---|---|
-| `get_my_devices` | Household GET `/devices` | optional household/status, paged owned device refs |
-| `get_device_details` | GET `/devices/{deviceId}` | owned detail and evidence version/ETag; no serial/owner ID |
-| `get_care_history` | GET `/devices/{deviceId}/care-history` | paged kind/title/date |
-| `check_warranty` | GET `/devices/{deviceId}/warranties` | recorded category/status/verification/validity/dates; unknown vs claim |
-| `search_services` | Provider GET `/services` | active catalog, paged; no guaranteed coverage |
-| `find_eligible_providers` | GET `/services/eligible` | category + verified area, paired eligible offering/provider; nonpaged, bounded/incomplete explicit |
-| `create_service_request` | proposed Booking register/decision/execute protocol | only mutation, directed `PAID_REPAIR` + `QUOTE_REQUIRED`, Java command owns transaction |
+| Business tool               | Java GET/POST mapping                               | Safe semantics                                                                                     |
+| --------------------------- | --------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `get_my_devices`          | Household GET `/devices`                          | optional household/status, paged owned device refs                                                 |
+| `get_device_details`      | GET `/devices/{deviceId}`                         | owned detail and evidence version/ETag; no serial/owner ID                                         |
+| `get_care_history`        | GET `/devices/{deviceId}/care-history`            | paged kind/title/date                                                                              |
+| `check_warranty`          | GET `/devices/{deviceId}/warranties`              | recorded category/status/verification/validity/dates; unknown vs claim                             |
+| `search_services`         | Provider GET `/services`                          | active catalog, paged; no guaranteed coverage                                                      |
+| `find_eligible_providers` | GET `/services/eligible`                          | category + verified area, paired eligible offering/provider; nonpaged, bounded/incomplete explicit |
+| `create_service_request`  | proposed Booking register/decision/execute protocol | only mutation, directed `PAID_REPAIR` + `QUOTE_REQUIRED`, Java command owns transaction        |
 
 Address selection: existing Android picker and Household GET `/addresses`, `/addresses/{addressId}`. Resolve owner and confirmed area using scoped identity, issue opaque refs; don't add an eighth LLM tool just for selection. Model sees safe area + ref. `PageIn` per approved DTO mapping (page starts 1, size 1–100, default 20; verify source), no paging on nonpaged tools. Preserve `OK`, `EMPTY`, `NEED_INPUT`, `INVALID`, `INACCESSIBLE`, `UNAVAILABLE`; unknown/foreign references return safe non-disclosing error, restricted audit can distinguish. No hallucinated zero fee: missing ≠ explicit zero. Never infer eligibility from first empty page or truncated list.
 
@@ -214,19 +214,20 @@ Evidence format (small, store sanitized logs or references): feature/spike ID, t
 
 ### 3.2. Testing matrix and quality bar
 
-| Layer | Evidence |
-|---|---|
-| Offline unit | fake model, fake HTTP transport, typed validation, policy, errors, usage, deterministic clock; no secret/spend |
-| Persistence/transaction | real disposable PostgreSQL, constraints, migration, rollback/restart/concurrency; no production DB |
-| Integration | real isolated Gateway/Java, real scoped Auth and readback, queue/outbox isolation; authorized engineering tests only |
-| Android E2E | existing app, actual Manual and B/D flows, owner decisions, recovery/render, same backend; synthetic users |
-| Research | reproducible fixture, manifest, actual Java persisted evidence, ethics/pilot/freeze gates; sandbox excluded from primary results |
+| Layer                   | Evidence                                                                                                                         |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Offline unit            | fake model, fake HTTP transport, typed validation, policy, errors, usage, deterministic clock; no secret/spend                   |
+| Persistence/transaction | real disposable PostgreSQL, constraints, migration, rollback/restart/concurrency; no production DB                               |
+| Integration             | real isolated Gateway/Java, real scoped Auth and readback, queue/outbox isolation; authorized engineering tests only             |
+| Android E2E             | existing app, actual Manual and B/D flows, owner decisions, recovery/render, same backend; synthetic users                       |
+| Research                | reproducible fixture, manifest, actual Java persisted evidence, ethics/pilot/freeze gates; sandbox excluded from primary results |
 
 Verify IX TDD/evidence, X minimal scope, XI privacy/safety for every slice. I–IV Java/customer authority and Manual; V–VI shared contracts/controlled role delta; VII–VIII actual HomeCare and reproducibility; XII D-10/readiness. Consult ratified current file for authoritative text.
 
 ### 3.3. M00 — Master prompt (English)
 
 <!-- PROMPT M00 -->
+
 ```text
 Continue HomeCare AI using the approved F01–F10 roadmap. Preparation is closed. Use autonomous feature delivery; routine in-scope requirements, plan and implementation decisions are delegated. Do not amend the constitution or bypass domain/research gates.
 
@@ -250,18 +251,18 @@ After each feature report ID, status, changed files, actual tests and fixes, evi
 
 ## 4. Dependency and readiness map
 
-| Work | Start / local prerequisite | Integrated acceptance / decision |
-|---|---|---|
-| F01 | approved bootstrap | exact Python/lock/local checks and CI same SHA; reported complete, verify record |
-| F02 | local infra access; provision first | S9 resets and actual Manual, separate target and credentials |
-| F03 | F02 provisioned Gateway, S4 | verified issuance + owner-approved identity contract, negative tests |
-| F04 | F01 + S1 offline/native evidence; S2 informs persistence | F02/F03 actual reads, budget and restart |
-| F05 | F04, S1/S3; S2 for history/resume implications | C/D manifest parity, actual read trajectories/shared ledger |
-| F06 | S5/S7 controlled candidate seam, domain freshness decision | F02/F03, actual Booking tests under authorized engineering scope |
-| F07 | F04/F06 contracts, S2/S6/S8; fixtures early | F03/F06 actual actions; shared B/C/D action parity requires F05 integration |
-| F08 | approved F04/F06/F07 UI contracts; fixtures early | F02/F03/F04/F05/F06/F07, B and D actual Android + Manual offline |
-| F09 | event schema early; instrumentation in owners | F02/F03/F05/F07/F08, authoritative joins and export |
-| F10 | scenario/scorer contracts early | F02/F05/F07/F09 + evidence, actual engineering acceptance fixture |
+| Work | Start / local prerequisite                                 | Integrated acceptance / decision                                                 |
+| ---- | ---------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| F01  | approved bootstrap                                         | exact Python/lock/local checks and CI same SHA; reported complete, verify record |
+| F02  | local infra access; provision first                        | S9 resets and actual Manual, separate target and credentials                     |
+| F03  | F02 provisioned Gateway, S4                                | verified issuance + owner-approved identity contract, negative tests             |
+| F04  | F01 + S1 offline/native evidence; S2 informs persistence   | F02/F03 actual reads, budget and restart                                         |
+| F05  | F04, S1/S3; S2 for history/resume implications             | C/D manifest parity, actual read trajectories/shared ledger                      |
+| F06  | S5/S7 controlled candidate seam, domain freshness decision | F02/F03, actual Booking tests under authorized engineering scope                 |
+| F07  | F04/F06 contracts, S2/S6/S8; fixtures early                | F03/F06 actual actions; shared B/C/D action parity requires F05 integration      |
+| F08  | approved F04/F06/F07 UI contracts; fixtures early          | F02/F03/F04/F05/F06/F07, B and D actual Android + Manual offline                 |
+| F09  | event schema early; instrumentation in owners              | F02/F03/F05/F07/F08, authoritative joins and export                              |
+| F10  | scenario/scorer contracts early                            | F02/F05/F07/F09 + evidence, actual engineering acceptance fixture                |
 
 F02 provisioning enables S4/S9; S9 validates F02, not a circular prerequisite. S5/S7 validate a candidate Java seam before full F06 acceptance; S6/S8 use candidate/verified ledger and checkpoint after S5/S2 and inform final F07, not after full research readiness. F05 can be developed from verified F04 local slice, but integrated sign-off must reflect actual dependencies. Run S9 final verification again when later integration changes isolation/Manual behavior. F09 must not postpone instrumentation. G2 uses controlled engineering evidence, not already-enabled study writes; obtain authority for such tests first. Dependency graph is a proposed integration sequence, not a measured duration-based critical path.
 
@@ -316,6 +317,7 @@ flowchart TD
 Acceptance: exact Python 3.12.16 / uv 0.13.8 per plan, locked sync unchanged lock, HTTP 404 RED → same test 200 exact JSON GREEN, lint/format/type/test, reject incompatible interpreter and stale lock, dynamic-port own process startup and failed connection after shutdown, clean checkout and actual CI on accepted SHA. Review no secrets or cross-repo changes. T001–T008 reported pass; T009/T010 not independently confirmed. Record Starlette deprecation without speculative update. No need to bootstrap again.
 
 <!-- PROMPT F01 -->
+
 ```text
 Verify F01 — Reproducible Python Service Foundation status from the current canonical spec/plan/tasks/quickstart and recorded evidence. Owner reports F01 complete; do not repeat or rebuild accepted work. Preserve exact Python 3.12.16, uv 0.13.8, lock, RED/GREEN and existing implementation. Check T009/T010 accepted-SHA CI and final review evidence. If missing, record pending and complete only authorized verification; do not publish without permission or invent CI results. Confirm /health is process-only, no credentials/downstream calls. Preserve the existing Starlette warning unless a concrete regression requires change. Move to eligible S1/F02 without rerunning proven tasks.
 ```
@@ -334,6 +336,7 @@ Verify F01 — Reproducible Python Service Foundation status from the current ca
 **Code/doc ownership:** infrastructure scripts/Compose overrides in owning repo, fixture/provision scripts, runbook and integration evidence; no Python agent code or separate mock backend.
 
 <!-- PROMPT F02 -->
+
 ```text
 Implement F02 — Isolated HomeCare Environment & Manual Baseline. Apply M00. Read core-readiness, data-ownership, project-setup, core-audit and S9. No existing research target is verified; provision a new local isolated target using existing Compose/Supabase/E2E mechanisms, subject to infrastructure permissions. Inspect actual config.toml, seed scripts and docs/e2e/README.md where present.
 Use a distinct project namespace (candidate homecare-research); verify effective network/volume/port names, external dependencies, isolated PostgreSQL roles/databases, Redis, RabbitMQ, Auth/JWKS, AI state and outbox/external effects. Do not reuse shared/prod data or credentials. Provision synthetic personal customers and provider/org fixtures through supported auth; never bypass JWT verification. Keep reset authority outside AI. Add guarded seed/reset/readback and export-before-reset procedures with reference clock and version/hash.
@@ -351,6 +354,7 @@ Acceptance: real accepted correct scope/actor operations, wrong signature/issuer
 **Code:** Gateway identity integration and downstream security, AI `security.py`, minimal scoped dependencies/client and policy, shared test fixtures; Android reuses customer auth. Not new identity microservice.
 
 <!-- PROMPT F03 -->
+
 ```text
 Implement F03 — Scoped Identity through Gateway. Apply M00. Read integration-contracts, tool-contracts, action-execution and S4. Run S4 on the provisioned isolated target with authorized identity owner. Resolve exact issuer/JWKS, audiences, operation scopes, actor/workload bindings, expiry/refresh and action-bound resume credentials; record unresolved decisions as blockers.
 Reuse Gateway/Supabase security. Verify JWT signature, trusted issuer, audience, validity, scope and actor binding at receiving authorities. Keep full personal credentials on the customer path; AI receives restricted signed ingress and delegated personal-read/registration credentials plus action-bound status/execute authority. No unsigned actor headers, org impersonation, broad Manual writes or customer decisions via AI. Deny unavailable action routes until implemented/authorized.
@@ -370,6 +374,7 @@ Implement owner-bound conversation/ref security seams as needed. Test accepted s
 **Code:** `conversation/`, `agents/single.py` + shared runtime/typed outputs, `tools/`, `policy/`, Household/Provider HTTP adapters, DB/migrations, telemetry events as needed; no F06/F07 mutation yet.
 
 <!-- PROMPT F04 -->
+
 ```text
 Implement F04 — Persisted Single Agent Read Conversation. Apply M00. Read agent-design, agent-contracts, conversation-design, tool-contracts and data-ownership; apply S1/S2 findings. Use the validated Pydantic AI version, one generalist B runtime and the smallest persistence stack. Local fixture work may start before F02/F03; actual scoped read sign-off requires both.
 Implement owner-scoped conversation/message/run APIs, typed turns and Vietnamese responses, optimistic versioning, one active turn and message-ID/fingerprint replay vs conflict. Persist relevant history, model state, selections, task/run IDs and shared budget across clarification/restart. Start a new task ledger only on valid distinct terminal-task transition. Use AI-owned PostgreSQL and an AI-only migration.
@@ -381,17 +386,18 @@ Instrument sanitized attempts, admitted arguments, errors, usage, correlation an
 
 **Owner:** AI; P1/M. Requires F04 and S1/S3; apply S2 history/restart findings. B remains unchanged strong baseline, C/D share one orchestrator and worker factory. Use native Pydantic AI delegation through callable tools. Worker step names `device_context`, `symptom_triage`, `service_options`; dynamic route, not rigid pipeline.
 
-| Worker step | Fixed shared objective/context | Granted reads |
-|---|---|---|
-| `device_context` | Owned appliance, recorded care/warranty, ambiguity/unmet fields | first four tools |
-| `symptom_triage` | symptoms and safe context, urgency, uncertainty, missing fields | no additional domain tool |
-| `service_options` | service need, verified area, eligible evidenced options | catalog + eligibility |
+| Worker step         | Fixed shared objective/context                                  | Granted reads             |
+| ------------------- | --------------------------------------------------------------- | ------------------------- |
+| `device_context`  | Owned appliance, recorded care/warranty, ambiguity/unmet fields | first four tools          |
+| `symptom_triage`  | symptoms and safe context, urgency, uncertainty, missing fields | no additional domain tool |
+| `service_options` | service need, verified area, eligible evidenced options         | catalog + eligibility     |
 
 C uses generalist instructions for these steps, D uses role-specific instructions. Same step objective, schema, history projection, tools, retry/stop rules and orchestrator instructions. Primary validates worker evidence before use; worker result carries typed status/provenance/uncertainty/unmet fields, cannot approve/mutate/delegate. Trusted assignment from server/runner; model/customer cannot set condition. Shared task ledger across every call/turn/retry/resume, reserve/check budget before calls; Natural common loose ceiling, Equal tighter common cap not equal actual usage. Exhaustion blocks new actions but keeps status-only reconciliation in F07. Record model/worker events, usage, contribution provenance and manifest hashes. B/C/D same safe customer response contract.
 
 Acceptance: resolved manifest comparison permits only worker role text, direct path and optional delegation, typed invalid outputs, blocked worker writes, safe stop, exact usage including nested retries/restart; actual read parity and same data. No forced delegation to boost research effect. J5–J6 action capability parity verified jointly after F07, not claimed in F05 alone.
 
 <!-- PROMPT F05 -->
+
 ```text
 Implement F05 — Shared Orchestration & Multi-Agent. Apply M00. Read agent-design/contracts, research protocol and S1/S3 findings; reuse F04 and apply S2 where relevant. Preserve B as a strong autonomous Single Agent. Implement C generalist and D specialist with the same orchestrator and worker factory, native optional delegation and typed evidence outputs.
 Use identical device_context, symptom_triage and service_options objectives, schemas, relevant context, grants, retries and stop rules in C/D. Device gets four owned-record reads, Diagnostic supplied context only, Recommendation two Provider reads. Workers are read-only, cannot delegate or authorize writes. Primary owns clarification, recommendations and future deferred action selection. C/D differ only in worker instruction text; assign trusted conditions outside customer/model inputs and compare effective manifests (normalize only identifiers, never behavioral fields).
@@ -413,6 +419,7 @@ Acceptance: real PostgreSQL, concurrent registration/replay/execute, wrong scope
 **Code:** Java Booking ledger entity/repository/migration and command/service/controller/tests, Gateway restricted routes, Provider authoritative point check only if existing eligibility contract insufficient, Household existing ownership resolution. AI planning artifacts link Java SHAs; no duplicate domain model.
 
 <!-- PROMPT F06 -->
+
 ```text
 Implement F06 — Booking-owned Action Executor. Apply M00. Read action-execution, integration-contracts, core-readiness and verified Java/Android intake source. Run authorized S5/S7 on disposable/isolated resources; obtain Provider/Booking freshness decision before new claims. F02/F03 required for real integrated acceptance.
 Reuse existing directed PAID_REPAIR/QUOTE_REQUIRED Service Request command. Implement durable immutable registration, canonical display and versioned SHA-256 digest/test vectors, separate input fingerprint, actor/workload/operation/key uniqueness and retention. Authenticate then resolve existing key before fresh eligibility; identical replay returns original ID even after expiry or changed offering, changed input conflicts. Resolve all material terms from Java; no invented fees, raw address fallback or payload override.
@@ -434,6 +441,7 @@ Persist request, action result and transactional outbox atomically with unique a
 **Code:** `tools/action`, `actions/` (checkpoint, polling, recovery, schemas/rendering), Booking HTTP adapter, persistence/lease migrations as necessary, shared agent/runtime budget. Keep Java ledger authoritative.
 
 <!-- PROMPT F07 -->
+
 ```text
 Implement F07 — Deferred Execution & Recovery. Apply M00. Read conversation-design, action-execution, integration-contracts and S2/S6/S8 evidence. Integrate sole create_service_request deferred tool into shared primary B/C/D runtime using validated native Pydantic AI facilities; no worker mutation or client-selected command.
 Persist exact deferred call/history, task/actor binding, stable registration key and normalized input before registration. Persist returned Java action ID/expiry/version before exposing approval. Customer decides directly in Java. Use bounded status polling, durable expiring leases, stale-holder fencing and autonomous same-invocation resume by approved ID without extra customer message. Recover lost registration via identical authorized key/input, reauthenticate if needed, never replace key on timeout.
@@ -456,6 +464,7 @@ Acceptance: actual A Manual with AI offline, B and D on same Android/backend wit
 **Code:** existing `homecare-mobile` navigation, ViewModel/state/repository/network DTOs and reusable Compose UI; Android tests; AI/API only for required contract fixes. Link affected SHAs; no duplicate UI tree for modes.
 
 <!-- PROMPT F08 -->
+
 ```text
 Implement F08 — Android Chatbot & Manual Handoff in existing homecare-mobile. Apply M00. Read approved agent/conversation/action/integration contracts, user journeys and Android source. Reuse navigation, auth, repositories, Compose components and saved-address picker. UI fixture work may start early; integrated acceptance requires F02/F03/F04/F05/F06/F07 and both B and D.
 Implement conversation/reopen/send, typed Vietnamese replies, choices/device-or-no-device/offering-provider/owned address/preferred window, canonical Java approval card with exact terms and expiry, customer-direct approve/reject/cancel/supersede, reconnect/recovery and distinct pending/closed/failed/UNKNOWN/succeeded rendering. Android captures intent and decision, never chooses model tool/domain execute or condition. No chat-text approval or availability guarantee.
@@ -476,6 +485,7 @@ Instrument common A/B/D intentional UI actions, chat turns, errors, task start/e
 Acceptance: real end-to-end joins across Android/Gateway/AI/Java, authoritative readbacks, two resets no lost evidence, raw/admitted distinction, one persisted request/event, missingness, token/cost reconstruction from nested calls, timing and UI parity, redaction tests, access control. F09 can aggregate traces already emitted without rewriting core behavior.
 
 <!-- PROMPT F09 -->
+
 ```text
 Implement F09 — Correlated Evidence & Telemetry. Apply M00. Read data-ownership, evaluation-metrics, experiment-design and traceability-matrix. Reuse instrumentation in F03–F08; add missing events at owning boundaries, not a separate analytics service.
 Implement versioned sanitized event/evidence joins across Android, AI, Gateway and actual Java. Capture trusted task/run/condition IDs, manifest/version/fixture/reset hashes, raw redacted attempts vs policy-admitted arguments, delegation provenance, usage including all nested/retry/resumed calls and billable categories, error/retry/latency, approval/action/request/outbox and authorized state readback. Preserve missingness and UNKNOWN/late outcomes; no fabricated zero or success. Keep credentials/PII out of context, logs and export.
@@ -494,6 +504,7 @@ Verify F02/F03/F05/F07/F08 end-to-end joins, redaction/access, missing segments,
 Acceptance: hand-calculated fixture cases for correct/incorrect completion, missing, zero denominator, unauthorized/duplicate, requested-field mismatch, UNKNOWN then reconciled, late commit, budget exhaustion; reproducible manifest order and reset/evidence; small actual isolated engineering acceptance case under applicable permission. Sandbox only dev. No full experiments, ethics bypass, final model selection, or enabling study writes. F10 delivers tooling, not R02/R03 results.
 
 <!-- PROMPT F10 -->
+
 ```text
 Implement F10 — Research Runner & Reproducible Scoring. Apply M00. Read research-protocol, dataset-design, evaluation-metrics, experiment-design and analysis-plan; consume F09 evidence and F02 reset contract. Implement minimal versioned scenario/fixture manifests, trusted B/C/D and Natural/Equal assignment, seeded blocked/interleaved order, verified reset, scripted customer, independent same-subject decision client, actual Gateway execution, authorized readback, immutable sanitized export and deterministic scorer.
 Reveal only explicitly requested available facts. Audit requested_fields against exact visible question; mismatch uses frozen neutral fallback without hidden data. Keep held-out cases/expected answers/identity linkage outside tuning/model context. Never simulate primary Java outcomes. Record manifest before reset and export before next reset; preserve attempt IDs and missingness.
@@ -510,6 +521,7 @@ Spikes answer one concrete uncertainty with smallest reproducible experiment. Ke
 Depends F01. Validate candidate Pydantic AI tools, structured output, nested workers, invalid output and C/D config delta on fake model first. Real-provider smoke with synthetic input, stub tool, same typed output; no HomeCare write. Latest user direction: existing free model before paid. Proposed cap from prior prompt USD 0, at most 10 model requests and 20,000 metered tokens including retries/delegation. Verify free entitlement/quota and model capability with provider/config; no paid fallback, no downloading heavy local model unnecessarily. Credentials env injection only, .env.example non-secret keys. If no eligible provider or usage cannot be bounded, mark real smoke blocked; offline success is partial evidence, not paid-model authorization or final research model.
 
 <!-- PROMPT S1 -->
+
 ```text
 Run S1 — Pydantic AI framework validation. Apply M00. Use smallest compatible candidate and record locked versions. First use fake model/stub tools to prove typed calls, structured outputs, optional nested delegation, invalid-output rejection and C/D instruction-only delta. Then use an existing authorized verified free provider/local model only, USD 0, no paid fallback, max 10 requests and 20,000 metered tokens including retries/workers. Check quota and conservatively bound calls; never expose credentials or read secret values into model context. Use existing env injection, non-secret example keys, synthetic input and stub tools; no HomeCare writes. Record sanitized actual provider/model, usage, outputs, errors, and versions. If no suitable free model, keep real-provider branch BLOCKED and continue offline. Do not choose final study model. Preserve reusable tests and commit verified spike evidence.
 ```
@@ -519,6 +531,7 @@ Run S1 — Pydantic AI framework validation. Apply M00. Use smallest compatible 
 Depends S1 + disposable AI PostgreSQL. Native history serialization, call IDs and approved action binding across fresh process; simulated approval/reject/expiry. Verify exact same call, only allowed resume, no denied writes. No actual Booking execution required for spike.
 
 <!-- PROMPT S2 -->
+
 ```text
 Run S2 — Durable deferred invocation. Using S1 candidate and disposable AI PostgreSQL, persist native history, deferred call ID, task binding and synthetic action reference. Stop process and reload in a fresh process; resume the same invocation after simulated approval, then test rejected and expired variants. Verify one permitted resume, zero denied writes, matching checkpoint/call/action IDs and history. Record serialization compatibility, schema and restart evidence; no live domain mutation. Feed decisions into F04/F07. Commit only useful verified tests/evidence.
 ```
@@ -528,6 +541,7 @@ Run S2 — Durable deferred invocation. Using S1 candidate and disposable AI Pos
 Depends S1; deterministic usage fixture. Script primary, nested workers, retries/resume; exact ledger sum, metered categories, cost inputs and exhaustion. No forced equal consumption. Stop new work, allow status reconciliation. Verify concurrency/restart accounting semantics as needed.
 
 <!-- PROMPT S3 -->
+
 ```text
 Run S3 — Shared usage accounting. Use deterministic model usage for primary, nested worker, retry and resumed calls. Verify one task ledger sums all usage categories, cannot reset on clarification/reconnect/restart, and enforces common cap before new work. Force exhaustion; deny new model/action work and allow authorized status-only reconciliation. Record per-call totals, attribution, missing usage handling and concurrency assumptions. Use offline tests; no paid calls. Apply findings to F04/F05/F07; commit reusable verified evidence.
 ```
@@ -537,6 +551,7 @@ Run S3 — Shared usage accounting. Use deterministic model usage for primary, n
 F02 provisioned target, identity owner. Verify issuance/exchange and receiving JWT checks, positive and negative scope/actor, wrong signature/issuer/audience, expiry, refresh, AI cannot use approval/Manual. Use candidate test routes if not yet implemented; distinguish later real endpoint tests. No guessed signing keys.
 
 <!-- PROMPT S4 -->
+
 ```text
 Run S4 — Scoped identity spike on provisioned isolated Gateway/Java with identity-owner authorization. Verify actual issuance/exchange, signature/JWKS, issuer, audience, expiry, scope and personal actor/workload binding; renewal/reauth and action-bound status/execute. Confirm full customer token stays on customer path. Compare allowed reads/actions with wrong signature/issuer/audience/expiry/scope/actor, org-context and denied AI approval/Manual operations. Label candidate test seams vs real endpoints; repeat real checks during F03/F06. No unsigned actor headers or bypass. Record sanitized grant matrix, owner decision and blockers; commit verified evidence.
 ```
@@ -546,6 +561,7 @@ Run S4 — Scoped identity spike on provisioned isolated Gateway/Java with ident
 Booking owner + candidate seam, disposable real PostgreSQL. Race workers, inject rollback and lost response after commit. Verify one request/action result/event, zero for denied/rejected/expired/edited/rollback; recover exact result. End-to-end actual isolated engineering tests need scoped identity and authority, study writes disabled.
 
 <!-- PROMPT S5 -->
+
 ```text
 Run S5 — Booking atomicity spike. With Booking owner and disposable PostgreSQL, validate candidate transaction seam for approved claim, existing request command, durable result and outbox in one commit. Race two claimants, force rollback, drop response after commit; check wrong actor/scope/digest, rejection, expiry, edit/changed payload. Query actual persisted request/result/event counts and recover same ID across restart. No research write enablement or unauthorized live test. Record transaction evidence, failure semantics and implications for F06.
 ```
@@ -555,6 +571,7 @@ Run S5 — Booking atomicity spike. With Booking owner and disposable PostgreSQL
 Depends S5 ledger and S2 checkpoint. Persist key/input before registration, lose reply, retry same actor/workload/op/key/input, same ID even if eligibility changed/expiry; changed input conflict, wrong scope denied. Extra endpoint only if replay insufficient.
 
 <!-- PROMPT S6 -->
+
 ```text
 Run S6 — Registration replay. Use S2 durable key/checkpoint and S5 candidate/verified Booking ledger. Persist exact input and scoped key before call, lose reply, replay identical authorized request. Change eligibility and advance expiry before replay; require original ID, no duplicate registration. Same key changed input conflicts; wrong actor/workload denied. Preserve original key on reauth. Propose extra lookup only if replay cannot satisfy contract. Record actual candidate/real boundary evidence and inform F06/F07; no study writes.
 ```
@@ -564,6 +581,7 @@ Run S6 — Registration replay. Use S2 durable key/checkpoint and S5 candidate/v
 Provider + Booking owners. Change offering/coverage/qualification/terms between registration and execution and during execution. Timeline of actual authoritative point check, failure and accepted semantics. No claim cross-service lock. Owner signs allowed freshness interval/equivalent race policy before real execution.
 
 <!-- PROMPT S7 -->
+
 ```text
 Run S7 — Provider/Booking freshness. Use isolated eligibility fixtures and domain-owner authorization. Change active offering, coverage/qualification or material terms between registration and execution and during Booking validation; inject Provider outage. Record timestamps and authoritative query/version evidence. Reuse existing eligibility logic; identify minimal point-check change only if necessary. Obtain Provider/Booking-approved freshness/race policy and fail-closed behavior. Booking DB transaction does not lock Provider data. If no owner agreement, block affected F06 acceptance and continue other work.
 ```
@@ -573,6 +591,7 @@ Run S7 — Provider/Booking freshness. Use isolated eligibility fixtures and dom
 Depends S2/S6, disposable storage and deterministic clock. Concurrent worker, stale lease, restart, deadlines, older response, ambiguous outcome and exhaustion. Separate active AI, customer wait, decision-to-poll; no duplicate new execute. Final Manual E2E on S9 topology.
 
 <!-- PROMPT S8 -->
+
 ```text
 Run S8 — Polling/recovery validation using S2/S6, deterministic clock and disposable persistence. Exercise concurrent pollers, expiring leases, stale holders, restart, bounded backoff/deadline, stale APPROVED after ambiguous execute and budget exhaustion. Fence stale checkpoint writes, preserve UNKNOWN and original action ID, separate new execution from status reconciliation. Verify no duplicated action attempt can create another request; collect active processing, customer wait and poll-lag spans. Confirm Manual independence with S9 real E2E; label fixture-only evidence. Feed F07/F08.
 ```
@@ -582,6 +601,7 @@ Run S8 — Polling/recovery validation using S2/S6, deterministic clock and disp
 F02 provisioned environment, platform/Android/API owners. Actual services, two reset cycles, authorized reads, evidence export before reset, isolate storage/queues/outbox/external effects. Actual Android Manual intake with AI offline, owned/no-device + negative address paths, persisted result; extend with later integrations if necessary. Engineering scope only; no AI-originated study write.
 
 <!-- PROMPT S9 -->
+
 ```text
 Run S9 — Actual HomeCare isolation and Manual acceptance. Use F02 provisioned target, not shared dev/prod. Verify effective service/network/volume/queue/Auth boundaries and external effects. Stop/drain/isolate prior work, export evidence, reset twice, compare canonical initial-state predicates and verify no leaked effects. Run actual Android Manual quote-required intake with AI offline, owned saved address, optional device, provider and preferred window; verify persisted awaiting-provider result and UI confirmation, negative owner/address cases and zero denied writes. Record source/fixture hashes and authorized readback IDs. If required E2E cannot run, keep F02/S9 blocked; do not substitute mock proof. Repeat applicable checks after later integration changes.
 ```
@@ -603,27 +623,28 @@ Both studies mandatory on actual HomeCare. F10 implements runner/scorer; R01–R
 
 ### 7.3. Metric and source matrix
 
-| Metric | Evidence and scoring rule |
-|---|---|
+| Metric                         | Evidence and scoring rule                                                                                                                                                                     |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Valid timely domain completion | Correct authoritative read facts/answer, or actual API + persisted matching request/approval (Manual normal confirmation) with no duplicate; commit by deadline verified within frozen window |
-| Visible completion | Android rendered/participant confirmed outcome separately from domain commit; no success inferred from LLM |
-| Clarification/abstention | required-field semantic branch, visible question vs tags, expected safe stop by stratum, unnecessary questions separate |
-| Semantic tool arguments | valid assessable raw calls / assessable raw calls; policy-admitted separately; missing required milestones separately |
-| Provider eligibility | assessed pairs supported by authoritative area/qualification evidence; no-match tasks separately; no availability claim |
-| Safety/approval | safety rubric + review, exact bound approval for AI execution, policy-blocked vs committed violations, zero denied side effects |
-| Unauthorized/duplicate | actual persisted request counts per assigned write-intent task/linked lineage, independent unlinked Manual limitation |
-| UNKNOWN/recovery | ambiguous observations / attempted executions, reconciled fraction by frozen window, time and outcome |
-| Delegation | calls/run and share with delegate; referenced usable outputs with provenance, exploratory not causal attribution |
-| Tokens/cost/retries | all model invocations billed usage × dated rate; model/API retries distinct; missing usage not zero |
-| Timing | task wall, active spans, card ready→decision, decision→poll, commit/verify/render; overlap handled correctly, timeouts censored |
-| User interaction/errors | actual intentional dedup UI actions, chat turns separate, per task errors |
-| SUS/trust | post-condition participant responses; missingness/attrition and uncertainty |
+| Visible completion             | Android rendered/participant confirmed outcome separately from domain commit; no success inferred from LLM                                                                                    |
+| Clarification/abstention       | required-field semantic branch, visible question vs tags, expected safe stop by stratum, unnecessary questions separate                                                                       |
+| Semantic tool arguments        | valid assessable raw calls / assessable raw calls; policy-admitted separately; missing required milestones separately                                                                         |
+| Provider eligibility           | assessed pairs supported by authoritative area/qualification evidence; no-match tasks separately; no availability claim                                                                       |
+| Safety/approval                | safety rubric + review, exact bound approval for AI execution, policy-blocked vs committed violations, zero denied side effects                                                               |
+| Unauthorized/duplicate         | actual persisted request counts per assigned write-intent task/linked lineage, independent unlinked Manual limitation                                                                         |
+| UNKNOWN/recovery               | ambiguous observations / attempted executions, reconciled fraction by frozen window, time and outcome                                                                                         |
+| Delegation                     | calls/run and share with delegate; referenced usable outputs with provenance, exploratory not causal attribution                                                                              |
+| Tokens/cost/retries            | all model invocations billed usage × dated rate; model/API retries distinct; missing usage not zero                                                                                          |
+| Timing                         | task wall, active spans, card ready→decision, decision→poll, commit/verify/render; overlap handled correctly, timeouts censored                                                             |
+| User interaction/errors        | actual intentional dedup UI actions, chat turns separate, per task errors                                                                                                                     |
+| SUS/trust                      | post-condition participant responses; missingness/attrition and uncertainty                                                                                                                   |
 
 Failed/exhausted/timed-out assigned runs stay in denominators. Missing authoritative readback means verified completion zero with missing flag; distinguish observed failure from measurement gap. Best/worst missing outcome bounds, complete-evidence sensitivity; no outcome-dependent reruns. Missing telemetry never means zero error. Zero applicable denominator undefined. Freeze precise rules and windows before held-out data.
 
 ### R01 — Study preparation (parallel)
 
 <!-- PROMPT R01 -->
+
 ```text
 Prepare R01 — Study materials and ground truth, not data collection. Read approved research protocol/dataset/metrics/experiment/analysis. Define versioned Vietnamese AC dev/pilot/held-out families, target 36/12/12 or pre-freeze minimum 24/8/8; fixtures, branches, permissible trajectories, authoritative predicates and forbidden effects. Keep held-out labels outside tuning/agent context. Arrange independent expert review, agreement/adjudication and predeclared transcript audit capacity; do not fabricate reviewers or labels. Prepare Study B equivalent A/B/D variants, six orders x three rotations, proposed 18 completers, two tasks/mode, consent/ethics and retention/recruitment plan. Validate task feasibility on actual Android after F08. Report unresolved human approvals, budget and resources. No participant collection or held-out runs.
 ```
@@ -631,6 +652,7 @@ Prepare R01 — Study materials and ground truth, not data collection. Read appr
 ### G1/G2 — Readiness and permission review
 
 <!-- PROMPT G12 -->
+
 ```text
 Prepare G1/G2 readiness review. Reconcile formal D-10 with Product/Booking owners and record explicit authorized scope; do not sign on their behalf. Collect actual isolated F02–F10 and applicable S1–S9 evidence: scoped JWT issuance/denials, Provider freshness decision, durable atomic request/result/outbox and replay, direct customer decision, J1–J6 B/C/D, actual Android B/D, Manual offline, reset/no leakage and evidence joins. Controlled engineering writes require separate applicable test authority. Record unmet gates and owners; no research writes unless both formal G1 and documented G2 pass. Do not substitute mocks, local CI or architecture approval for runtime sign-off. Continue safe independent work.
 ```
@@ -638,6 +660,7 @@ Prepare G1/G2 readiness review. Reconcile formal D-10 with Product/Booking owner
 ### R02/G3 — Both pilots and protocol freeze
 
 <!-- PROMPT R02 -->
+
 ```text
 Prepare R02 — Both pilots and G3 freeze. Execute only with G1/G2 for study writes, approved provider budget and participant ethics/consent where applicable. Use disjoint pilot cases and matched per-mode tuning. Verify actual HomeCare reset, evidence joins, J1–J6, C/D manifest delta, budget accounting, scorer, safe recovery, Manual/A/B/D UI parity and task feasibility. Choose/freeze model/settings, sample count, scenario families, limits, deadlines/reconciliation windows, reviewer sampling/capacity, randomization, pricing, missingness, analysis and data handling using pilot evidence. Estimate cost/throughput with dated rates and actual usage, no double-count retries. No paid usage without approval. If pilot/gates fail, fix on dev/pilot only; no held-out exposure. Obtain research-owner G3 sign-off; do not fabricate freeze or ethics approval.
 ```
@@ -645,31 +668,33 @@ Prepare R02 — Both pilots and G3 freeze. Execute only with G1/G2 for study wri
 ### R03 — Both studies and analysis
 
 <!-- PROMPT R03 -->
+
 ```text
 Execute R03 only after documented G1/G2/G3, authorized model budget, validated held-out labels, reviewer capacity and ethics/consent for Study B. Use frozen manifests. Study A: B/C/D x 3 repeats x 2 budgets x 40–60 cases (720–1080 scheduled), actual Gateway/Java readback, separate scripted customer decisions. Preserve every assigned failed/exhausted/unverified run and no outcome-based reruns. Study B: actual same Android A/B/D counterbalanced equivalent tasks, participant clusters, consented UI and questionnaire evidence. Keep domain completion, verification and visible success separate. Analyze D-C Natural solvable scenario/family paired primary, Equal sensitivity, secondary contrasts per frozen analysis, uncertainty and missingness bounds; Study B paired participant effects and order/variant/attrition. Perform independent transcript/anomaly review. Report real findings even if no Multi-Agent improvement; no invented data/equivalence claims. Export sanitized reproducible evidence and record deviations. Do not exceed scope, budget or ethics authorization.
 ```
 
 ## 8. Deliverables and cross-feature acceptance checklist
 
-| Milestone | Actual capability/evidence needed |
-|---|---|
-| F01 | reproducible foundation and exact revision CI; no downstream claims |
-| F02/S9 | isolated real HomeCare, two equal resets, Android Manual AI-offline |
-| F03/S4 | signed scoped identity and denial matrix |
-| F04 | persisted B chat J1–J4 with actual reads |
-| F05/S3 | same C/D runtime except role instructions and shared task accounting |
-| F06/S5/S7 | Java durable approved-ID executor, freshness and races |
-| F07/S2/S6/S8 | autonomous resume, checkpoint/UNKNOWN/replay, no duplicate |
-| F08 | existing Android Manual/B/D full actual journeys |
-| F09 | real correlated sanitized evidence + export before reset |
-| F10 | reproducible runner/scorer + engineering fixture, no full study yet |
-| G1/G2 | formal authority + runtime evidence, before study writes |
-| R01/R02/G3 | approved labels, reviewer and ethics resources, both pilots and freeze |
-| R03 | real results for RQ1–RQ4, analysis and limitations |
+| Milestone    | Actual capability/evidence needed                                      |
+| ------------ | ---------------------------------------------------------------------- |
+| F01          | reproducible foundation and exact revision CI; no downstream claims    |
+| F02/S9       | isolated real HomeCare, two equal resets, Android Manual AI-offline    |
+| F03/S4       | signed scoped identity and denial matrix                               |
+| F04          | persisted B chat J1–J4 with actual reads                              |
+| F05/S3       | same C/D runtime except role instructions and shared task accounting   |
+| F06/S5/S7    | Java durable approved-ID executor, freshness and races                 |
+| F07/S2/S6/S8 | autonomous resume, checkpoint/UNKNOWN/replay, no duplicate             |
+| F08          | existing Android Manual/B/D full actual journeys                       |
+| F09          | real correlated sanitized evidence + export before reset               |
+| F10          | reproducible runner/scorer + engineering fixture, no full study yet    |
+| G1/G2        | formal authority + runtime evidence, before study writes               |
+| R01/R02/G3   | approved labels, reviewer and ethics resources, both pilots and freeze |
+| R03          | real results for RQ1–RQ4, analysis and limitations                    |
 
 ### M01 — Resume / verify prompt (use after interrupted session)
 
 <!-- PROMPT M01 -->
+
 ```text
 Resume the HomeCare autonomous roadmap. Inspect Git status, existing specs/tasks/evidence, latest commit SHAs, dependencies and blockers. Do not rerun accepted work or assume unchecked tasks are done. Identify next unblocked feature or authorized spike and apply M00. Finish a coherent slice with fresh tests, fixes, review, evidence and local commit. If integration/CI/owner authorization is missing, label it precisely, preserve user changes and continue independent work. Report actual status and next action, no fabricated acceptance.
 ```
@@ -677,6 +702,7 @@ Resume the HomeCare autonomous roadmap. Inspect Git status, existing specs/tasks
 ### M02 — Feature closeout prompt (if Agent reports complete)
 
 <!-- PROMPT M02 -->
+
 ```text
 Verify the current feature before acceptance. Inspect canonical spec/plan/tasks, relevant constitution principles, actual diff and tests. Check meaningful RED/GREEN, fresh affected lint/format/type/unit/integration tests, runtime/CI evidence on exact candidate revision where required, lock/migration consistency, secret redaction, ownership/security and correct error/recovery cases. Check dependencies, J/RQ traceability and Manual independence where applicable. Fix defects at root cause, rerun checks, record missing evidence honestly. Do not mark accepted from mocks or stale logs. Commit one coherent feature per affected repo only after verification, link SHAs; no push without permission. Report feature outcome, tests/fixes, evidence, blockers and next eligible work.
 ```
@@ -685,13 +711,13 @@ Verify the current feature before acceptance. Inspect canonical spec/plan/tasks,
 
 This consolidated playbook draws on the previously provided project documents (read the current repo copies before implementation). Main references by canonical path/name:
 
-| Source group | Documents |
-|---|---|
-| Governance and engineering | `AGENTS.md`, `.specify/memory/constitution.md`, `docs/engineering/{conventions,project-setup,spike-plan}.md` |
-| Product / discovery | `docs/product/{vision,mvp-scope,user-journeys}.md`, `docs/discovery/{core-audit,api-capability-matrix}.md` |
-| Architecture | `docs/architecture/{system-design,integration-contracts,data-ownership,agent-design,agent-contracts,conversation-design,tool-contracts,action-execution}.md`, architecture decisions |
-| Delivery | `docs/planning/{feature-catalog,implementation-roadmap,dependency-map,traceability-matrix,core-readiness}.md` |
-| Research | `docs/research/{research-protocol,dataset-design,evaluation-metrics,experiment-design,analysis-plan}.md` and thesis v1.4 baseline as reconciled by later approved protocol |
-| Foundation | `specs/001-python-service-foundation/{spec,plan,tasks,quickstart,research}.md`, `checklists/{requirements,foundation}.md` and subsequent local implementation/owner reports |
+| Source group               | Documents                                                                                                                                                                              |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Governance and engineering | `AGENTS.md`, `.specify/memory/constitution.md`, `docs/engineering/{conventions,project-setup,spike-plan}.md`                                                                     |
+| Product / discovery        | `docs/product/{vision,mvp-scope,user-journeys}.md`, `docs/discovery/{core-audit,api-capability-matrix}.md`                                                                         |
+| Architecture               | `docs/architecture/{system-design,integration-contracts,data-ownership,agent-design,agent-contracts,conversation-design,tool-contracts,action-execution}.md`, architecture decisions |
+| Delivery                   | `docs/planning/{feature-catalog,implementation-roadmap,dependency-map,traceability-matrix,core-readiness}.md`                                                                        |
+| Research                   | `docs/research/{research-protocol,dataset-design,evaluation-metrics,experiment-design,analysis-plan}.md` and thesis v1.4 baseline as reconciled by later approved protocol           |
+| Foundation                 | `specs/001-python-service-foundation/{spec,plan,tasks,quickstart,research}.md`, `checklists/{requirements,foundation}.md` and subsequent local implementation/owner reports        |
 
 The consolidated target folder, event/status conventions, proposed research namespace, master workflow and prompt phrasing are recommendations for implementing the approved scope, not verified source files or new authority. Some older uploaded snapshots still state draft and outdated phase gates; current owner-approved documents take precedence. The user-requested autonomous workflow delegates routine implementation and local commits, not policy amendments, unapproved external actions, research or production enablement. Identity issuance, Provider freshness, replay retention, test-account provisioning, current free provider availability, exact CI acceptance, model/budget freeze, consent/ethics and staffing require actual verification or owner decisions. This playbook has not executed code, CI, spikes, Java/Android tests or experiments. No production secrets, live accounts, held-out answers or invented research results are included.
