@@ -57,8 +57,8 @@ class BookingClient:
         self, page: int, size: int, status: str | None
     ) -> GatewayResult[PageData]:
         params: dict[str, str | int] = {"page": page, "size": size}
-        if status:
-            params["status"] = status
+        if status and status.strip():
+            params["status"] = status.strip()
         return parse_page(
             await self._transport.get("/api/v1/bookings", params), page, size
         )

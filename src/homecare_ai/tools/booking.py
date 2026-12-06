@@ -16,6 +16,7 @@ from homecare_ai.tools.evidence import (
     project_one,
     project_page,
     text,
+    valid_page,
 )
 from homecare_ai.tools.references import ResourceType
 
@@ -35,7 +36,7 @@ def _request(item: Any, ctx: RunContext[HomeCareContext]) -> dict[str, Any]:
         "preferredEnd": optional_text(item.get("preferredEnd")),
         "priceType": optional_text(item.get("priceType")),
         "agreedFixedPrice": optional_int(item.get("agreedFixedPrice")),
-        "inspectionFee": nonnegative_int(item.get("inspectionFee", 0)),
+        "inspectionFee": optional_int(item.get("inspectionFee")),
         "inspectionFeePolicy": optional_text(item.get("inspectionFeePolicy")),
     }
 
@@ -73,7 +74,7 @@ def _booking(item: Any, ctx: RunContext[HomeCareContext]) -> dict[str, Any]:
         "purpose": optional_text(item.get("purpose")),
         "preferredStart": optional_text(item.get("preferredStart")),
         "preferredEnd": optional_text(item.get("preferredEnd")),
-        "quotedPrice": nonnegative_int(item.get("quotedPrice", 0)),
+        "quotedPrice": optional_int(item.get("quotedPrice")),
         "completionSummary": optional_text(item.get("completionSummary")),
         "updatedAt": optional_text(item.get("updatedAt")),
         "workUpdates": [_work_update(update) for update in updates],
@@ -95,7 +96,7 @@ async def list_service_requests(
     ctx: RunContext[HomeCareContext], page: int = 1, size: int = 20
 ) -> str:
     """List service requests visible to the authenticated customer."""
-    if not _valid_page(page, size):
+    if not valid_page(page, size):
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "requests"))
     result = await ctx.deps.clients.booking.list_service_requests(page, size)
     return ctx.deps.record(
@@ -164,9 +165,11 @@ async def list_bookings(
     status: str | None = None,
 ) -> str:
     """List bookings visible to the authenticated customer."""
-    if not _valid_page(page, size):
+    if not valid_page(page, size) or (status is not None and not status.strip()):
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "bookings"))
-    result = await ctx.deps.clients.booking.list_bookings(page, size, status)
+    result = await ctx.deps.clients.booking.list_bookings(
+        page, size, status.strip() if status else None
+    )
     return ctx.deps.record(
         project_page(result, "bookings", lambda item: _booking(item, ctx))
     )
@@ -221,17 +224,6 @@ async def get_payment_summary(
             "payment_summary",
             project,
         )
-    )
-
-
-def _valid_page(page: int, size: int) -> bool:
-    return (
-        isinstance(page, int)
-        and not isinstance(page, bool)
-        and page >= 1
-        and isinstance(size, int)
-        and not isinstance(size, bool)
-        and 1 <= size <= 100
     )
 
 

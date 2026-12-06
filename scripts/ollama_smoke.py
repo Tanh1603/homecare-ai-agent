@@ -2,15 +2,13 @@
 
 import asyncio
 import json
-from ipaddress import ip_address
-from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 from pydantic_ai import Agent, FunctionToolset, RunContext
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from homecare_ai.agents.model import create_model
-from homecare_ai.config import Settings
+from homecare_ai.config import Settings, is_loopback_host
 
 
 class SmokeOutput(BaseModel):
@@ -20,13 +18,9 @@ class SmokeOutput(BaseModel):
 
 async def run() -> None:
     settings = Settings()
-    parsed = urlsplit(str(settings.llm_base_url))
-    host = parsed.hostname or ""
-    try:
-        local = ip_address(host).is_loopback
-    except ValueError:
-        local = host.casefold() == "localhost"
-    if settings.llm_provider != "ollama" or not local:
+    if settings.llm_provider != "ollama" or not is_loopback_host(
+        str(settings.llm_base_url)
+    ):
         raise RuntimeError(
             "This smoke test permits only the configured local Ollama endpoint"
         )

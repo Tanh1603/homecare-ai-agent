@@ -78,8 +78,6 @@ uv run --locked uvicorn homecare_ai.main:app --host 127.0.0.1 --port 8000
 Invoke-RestMethod http://127.0.0.1:8000/health
 ```
 
-Only `/health` and `/ready` are application endpoints. Chat routes remain closed until F03 verifies scoped identity through the Gateway.
-
 ## 4. Model-agnostic configuration
 
 `.env` is runtime configuration. `LLM_PROVIDER` selects `ollama` or `openai-compatible`; `agents/model.py` owns the shared factory. No automatic provider fallback is configured. Use an already-installed local model for zero API spending; remote models remain disabled unless explicitly allowed by settings.
@@ -91,12 +89,12 @@ Only `/health` and `/ready` are application endpoints. Chat routes remain closed
 | `LLM_ALLOW_REMOTE` | Mặc định false, không tự cấp quyền gửi dữ liệu hoặc phát sinh phí |
 | `LLM_TEMPERATURE`, `LLM_MAX_OUTPUT_TOKENS`, `LLM_TIMEOUT_SECONDS`, `LLM_RETRIES` | Sampling, giới hạn output, thời gian và retries ở Agent (SDK retries tắt) |
 | `AGENT_REQUEST_LIMIT`, `AGENT_TOTAL_TOKEN_LIMIT`, `AGENT_TOOL_CALL_LIMIT`, `AGENT_RUN_TIMEOUT_SECONDS` | Shared budget trong một run kể cả worker; giới hạn token là số usage do framework ghi nhận, không phải hard spend cap |
-| `HOMECARE_HTTP_READ_LIMIT` | Giới hạn HTTP reads trong một run |
-| `HOMECARE_GATEWAY_URL`, `HOMECARE_HTTP_TIMEOUT_SECONDS` | Trusted config cho tích hợp sau F03; không được model quyết định |
-| `AI_DATABASE_URL` | SQLite for isolated development tests; PostgreSQL for integrated execution |
-| `RESEARCH_WRITES_ENABLED` | False bắt buộc trong bản này |
+| `AI_GATEWAY_READ_LIMIT` | Giới hạn HTTP reads trong một run |
+| `AI_GATEWAY_URL`, `AI_GATEWAY_TIMEOUT_SECONDS`, `AI_GATEWAY_SECRET` | Trusted Gateway URL, timeout và secret kiểm chứng `X-Internal-Gateway-Secret` |
+| `AI_JWT_ISSUER`, `AI_JWT_AUDIENCE`, `AI_JWKS_URL` | Cấu hình xác thực Supabase JWT (`ES256`/`RS256`); fail-closed nếu thiếu |
+| `AI_DATABASE_URL` | SQLite cho dev cô lập (`sqlite:///...`); PostgreSQL (`postgresql+psycopg://...`) cho runtime thật |
 
-Sau F03 bổ sung `AI_TOKEN_ISSUER`, `AI_TOKEN_AUDIENCE`, `AI_JWKS_URL` theo contract thật, không suy diễn issuer. Sau F07 bổ sung `ACTION_POLL_INTERVAL_SECONDS`, `ACTION_POLL_TIMEOUT_SECONDS` và lease/deadline đúng spec. Không tạo settings chết cho module chưa triển khai. Khi freeze research, cùng provider/model digest/quantization/context/sampling/budget/hardware cho B/C/D; ghi manifest và không đổi giữa các run đối sánh.
+API đọc/hội thoại hiện được mount dưới `/api/v1/ai/conversations*` (xác thực Bearer JWT, chặn `X-Organization-Id`, trả envelope chuẩn HomeCare `ApiEnvelope`). Các tác vụ write/action vẫn bị khóa ở Java/F06–F07.
 
 ## 5. Database
 

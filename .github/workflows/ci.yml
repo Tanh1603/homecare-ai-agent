@@ -31,8 +31,8 @@ jobs:
           uv lock --check --python 3.12.16 --no-python-downloads
           uv sync --locked --python 3.12.16 --no-python-downloads
           uv run --no-sync python -c "import sys; print(sys.version); raise SystemExit(sys.version_info[:3] != (3, 12, 16))"
-          uv run --no-sync ruff check src tests
-          uv run --no-sync ruff format --check src tests
-          uv run --no-sync pyright src tests
+          uv run --no-sync ruff check src tests migrations scripts
+          uv run --no-sync ruff format --check src tests migrations scripts
+          uv run --no-sync pyright src tests migrations scripts
           uv run --no-sync pytest -q
           git diff --exit-code HEAD -- uv.lock
