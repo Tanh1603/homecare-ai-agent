@@ -15,11 +15,14 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    exists,
     or_,
     select,
     update,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+from homecare_ai.conversation.schemas import TurnInput
 
 DEFAULT_TURN_LEASE_SECONDS = 330
 
@@ -110,6 +113,29 @@ class TurnRow(Base):
         JSON, nullable=True
     )
     status: Mapped[str] = mapped_column(String(16))
+    prepared_context: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    worker_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class RunOutboxRow(Base):
+    __tablename__ = "ai_run_outbox"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("ai_turns.id", ondelete="CASCADE"), unique=True
+    )
+    published: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
@@ -191,6 +217,247 @@ class ConversationStore:
             session.expunge(row)
             return row
 
+    def enqueue_run(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        turn: TurnInput,
+        prepared_context: dict[str, Any],
+    ) -> tuple[ClaimStatus, TurnRow | None]:
+        fingerprint = turn_fingerprint(
+            turn.message.strip(),
+            turn.address_id,
+            turn_type=turn.turn_type,
+            selection_kind=turn.selection_kind,
+            selected_ref=turn.selected_ref,
+            control_action=turn.control_action,
+        )
+        return self.claim(
+            owner_id,
+            conversation_id,
+            turn.message_id,
+            turn.expected_version,
+            turn.message.strip(),
+            address_id=turn.address_id,
+            fingerprint=fingerprint,
+            new_task=turn.new_task,
+            lease_seconds=900,
+            queued=True,
+            prepared_context=prepared_context,
+        )
+
+    def pending_publications(self, limit: int) -> list[RunOutboxRow]:
+        with self._sessions() as session:
+            rows = list(
+                session.scalars(
+                    select(RunOutboxRow)
+                    .join(TurnRow, TurnRow.id == RunOutboxRow.run_id)
+                    .where(
+                        RunOutboxRow.published.is_(False), TurnRow.status == "QUEUED"
+                    )
+                    .order_by(RunOutboxRow.created_at)
+                    .limit(limit)
+                ).all()
+            )
+            for row in rows:
+                session.expunge(row)
+            return rows
+
+    def mark_published(self, outbox_id: UUID) -> bool:
+        with self._sessions.begin() as session:
+            changed = session.scalar(
+                update(RunOutboxRow)
+                .where(
+                    RunOutboxRow.id == str(outbox_id), RunOutboxRow.published.is_(False)
+                )
+                .values(published=True)
+                .returning(RunOutboxRow.id)
+            )
+            return changed is not None
+
+    def claim_run(
+        self, run_id: UUID, worker_id: str, lease_seconds: int
+    ) -> TurnRow | None:
+        now = datetime.now(UTC)
+        with self._sessions.begin() as session:
+            changed = session.scalar(
+                update(TurnRow)
+                .where(
+                    TurnRow.id == str(run_id),
+                    TurnRow.status == "QUEUED",
+                    exists(
+                        select(ConversationRow.id).where(
+                            ConversationRow.id == TurnRow.conversation_id,
+                            ConversationRow.busy.is_(True),
+                            ConversationRow.busy_until > now,
+                            ConversationRow.version == TurnRow.version,
+                        )
+                    ),
+                )
+                .values(
+                    status="RUNNING",
+                    worker_id=worker_id,
+                    lease_until=now + timedelta(seconds=max(1, lease_seconds)),
+                    started_at=now,
+                )
+                .returning(TurnRow.id)
+                .execution_options(synchronize_session=False)
+            )
+            if changed is None:
+                return None
+            row = session.get(TurnRow, changed)
+            assert row is not None
+            conversation = session.get(ConversationRow, row.conversation_id)
+            if conversation is not None and conversation.version == row.version:
+                conversation.busy_until = now + timedelta(seconds=max(1, lease_seconds))
+            session.expunge(row)
+            return row
+
+    def finish_run(self, run_id: UUID, worker_id: str, reply: str) -> bool:
+        with self._sessions.begin() as session:
+            row = session.scalar(
+                select(TurnRow).where(TurnRow.id == str(run_id)).with_for_update()
+            )
+            if (
+                row is None
+                or row.status not in {"RUNNING", "STREAMING"}
+                or row.worker_id != worker_id
+                or row.cancel_requested
+            ):
+                return False
+            conversation = session.get(ConversationRow, row.conversation_id)
+            if conversation is None or conversation.version != row.version:
+                return False
+            now = datetime.now(UTC)
+            row.reply = bound_reply(reply)
+            prepared = row.prepared_context or {}
+            row.reply_meta = {
+                "kind": prepared.get("reply_kind"),
+                "requested_fields": prepared.get("requested_fields", []),
+                "evidence_refs": prepared.get("evidence_refs", []),
+            }
+            row.usage = prepared.get("usage", {})
+            row.message_history = prepared.get("message_history")
+            row.status = "COMPLETED"
+            row.completed_at = now
+            row.lease_until = None
+            row.prepared_context = None
+            conversation.busy = False
+            conversation.busy_until = None
+            conversation.updated_at = now
+            if isinstance(prepared.get("issued_refs"), dict):
+                conversation.issued_refs = prepared["issued_refs"]
+            return True
+
+    def mark_streaming(self, run_id: UUID, worker_id: str) -> bool:
+        with self._sessions.begin() as session:
+            changed = session.scalar(
+                update(TurnRow)
+                .where(
+                    TurnRow.id == str(run_id),
+                    TurnRow.worker_id == worker_id,
+                    TurnRow.status == "RUNNING",
+                    TurnRow.cancel_requested.is_(False),
+                )
+                .values(status="STREAMING")
+                .returning(TurnRow.id)
+            )
+            return changed is not None
+
+    def is_cancel_requested(self, run_id: UUID, worker_id: str) -> bool:
+        with self._sessions() as session:
+            row = session.get(TurnRow, str(run_id))
+            return (
+                row is None
+                or row.worker_id != worker_id
+                or row.status not in {"RUNNING", "STREAMING"}
+                or row.cancel_requested
+            )
+
+    def stop_run(self, run_id: UUID, worker_id: str, *, cancelled: bool) -> bool:
+        with self._sessions.begin() as session:
+            row = session.scalar(
+                select(TurnRow)
+                .where(TurnRow.id == str(run_id), TurnRow.worker_id == worker_id)
+                .with_for_update()
+            )
+            if row is None or row.status not in {"RUNNING", "STREAMING"}:
+                return False
+            now = datetime.now(UTC)
+            row.status = "CANCELLED" if cancelled or row.cancel_requested else "FAILED"
+            row.completed_at = now
+            row.lease_until = None
+            row.prepared_context = None
+            row.reply = None
+            conversation = session.get(ConversationRow, row.conversation_id)
+            if conversation is not None and conversation.version == row.version:
+                conversation.busy = False
+                conversation.busy_until = None
+                conversation.updated_at = now
+            return True
+
+    def expire_stale_runs(self, limit: int = 25) -> int:
+        now = datetime.now(UTC)
+        expired = 0
+        with self._sessions.begin() as session:
+            rows = session.scalars(
+                select(TurnRow)
+                .join(ConversationRow, TurnRow.conversation_id == ConversationRow.id)
+                .where(
+                    TurnRow.status.in_(("QUEUED", "RUNNING", "STREAMING")),
+                    or_(
+                        ConversationRow.busy_until <= now,
+                        TurnRow.lease_until <= now,
+                    ),
+                )
+                .order_by(TurnRow.created_at)
+                .limit(limit)
+                .with_for_update()
+            ).all()
+            for row in rows:
+                row.status = "CANCELLED" if row.cancel_requested else "FAILED"
+                row.completed_at = now
+                row.lease_until = None
+                row.prepared_context = None
+                conversation = session.get(ConversationRow, row.conversation_id)
+                if conversation is not None and conversation.version == row.version:
+                    conversation.busy = False
+                    conversation.busy_until = None
+                    conversation.updated_at = now
+                expired += 1
+        return expired
+
+    def cancel_run(
+        self, owner_id: str, conversation_id: UUID, run_id: UUID
+    ) -> TurnRow | None:
+        with self._sessions.begin() as session:
+            row = session.scalar(
+                select(TurnRow)
+                .join(ConversationRow, ConversationRow.id == TurnRow.conversation_id)
+                .where(
+                    TurnRow.id == str(run_id),
+                    TurnRow.conversation_id == str(conversation_id),
+                    ConversationRow.owner_id == owner_id,
+                )
+                .with_for_update()
+            )
+            if row is None:
+                return None
+            if row.status == "QUEUED":
+                now = datetime.now(UTC)
+                row.status = "CANCELLED"
+                row.completed_at = now
+                conversation = session.get(ConversationRow, row.conversation_id)
+                assert conversation is not None
+                conversation.busy = False
+                conversation.busy_until = None
+                conversation.updated_at = now
+            elif row.status in {"RUNNING", "STREAMING"}:
+                row.cancel_requested = True
+            session.flush()
+            session.expunge(row)
+            return row
+
     def preflight(
         self,
         owner_id: str,
@@ -257,6 +524,8 @@ class ConversationStore:
         fingerprint: str | None = None,
         lease_seconds: int = DEFAULT_TURN_LEASE_SECONDS,
         new_task: bool = False,
+        queued: bool = False,
+        prepared_context: dict[str, Any] | None = None,
     ) -> tuple[ClaimStatus, TurnRow | None]:
         if not 0 <= expected_version or not 1 <= len(prompt.strip()) <= 4000:
             return ClaimStatus.CONFLICT, None
@@ -329,7 +598,7 @@ class ConversationStore:
                     update(TurnRow)
                     .where(
                         TurnRow.conversation_id == conversation_key,
-                        TurnRow.status == "RUNNING",
+                        TurnRow.status.in_(("QUEUED", "RUNNING", "STREAMING")),
                     )
                     .values(
                         status="FAILED",
@@ -346,12 +615,19 @@ class ConversationStore:
                 version=next_version,
                 prompt=prompt,
                 fingerprint=expected_fp,
-                status="RUNNING",
+                status="QUEUED" if queued else "RUNNING",
+                prepared_context=prepared_context if queued else None,
                 usage={},
                 created_at=now,
             )
             session.add(turn)
             session.flush()
+            if queued:
+                session.add(
+                    RunOutboxRow(
+                        id=str(uuid4()), run_id=turn.id, published=False, created_at=now
+                    )
+                )
             session.expunge(turn)
             return ClaimStatus.CLAIMED, turn
 

@@ -298,6 +298,7 @@ class TurnResult:
     usage: dict
     failed: bool = False
     message_history: list[dict[str, Any]] | None = None
+    plan: ReplyPlan | None = None
 
 
 async def run_turn(
@@ -318,6 +319,7 @@ async def run_turn(
     failed = False
     error_type: str | None = None
     message_history: list[dict[str, Any]] | None = None
+    plan: ReplyPlan | None = None
     try:
         if (
             (budget.request_limit is not None and budget.request_limit <= 0)
@@ -336,6 +338,7 @@ async def run_turn(
                 usage_limits=budget,
             )
             reply = render_reply(result.output, reads.evidence)
+            plan = result.output
             message_history = json.loads(result.new_messages_json())
     except (
         TimeoutError,
@@ -391,4 +394,4 @@ async def run_turn(
         len(reads.delegations),
         current_correlation_id(),
     )
-    return TurnResult(reply, counters, failed, message_history)
+    return TurnResult(reply, counters, failed, message_history, plan)

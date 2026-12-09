@@ -35,6 +35,10 @@ _SELECTION_TYPES = {
 }
 
 
+class PreparationUnavailable(Exception):
+    """Authenticated evidence planning failed before a run was accepted."""
+
+
 class ConversationService:
     def __init__(
         self, settings: Settings, model: Model, store: ConversationStore
@@ -74,6 +78,75 @@ class ConversationService:
             self._store.get_turn, owner_id, conversation_id, run_id
         )
         return None if row is None else _to_turn_view(row)
+
+    async def cancel_run(
+        self, owner_id: str, conversation_id: UUID, run_id: UUID
+    ) -> TurnView | None:
+        row = await asyncio.to_thread(
+            self._store.cancel_run, owner_id, conversation_id, run_id
+        )
+        return None if row is None else _to_turn_view(row)
+
+    async def enqueue_turn(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        turn: TurnInput,
+        reads: HomeCareContext,
+    ) -> TurnView:
+        replay = await self.preflight(owner_id, conversation_id, turn)
+        if replay is not None:
+            return replay
+        conversation = await asyncio.to_thread(
+            self._store.get, owner_id, conversation_id
+        )
+        if conversation is None:
+            raise LookupError("conversation is inaccessible")
+        prompt = turn.message.strip()
+        reads.refs.load_snapshot(conversation.issued_refs)
+        model_prompt = _validate_and_format_turn(turn, prompt, reads, owner_id)
+        history = await asyncio.to_thread(
+            self._store.history, owner_id, conversation_id, 8
+        )
+        prior_usage = await asyncio.to_thread(
+            self._store.sum_usage,
+            owner_id,
+            conversation_id,
+            conversation.active_task_id,
+        )
+        reads.prior_usage = dict(prior_usage)
+        mode = cast(Mode, conversation.condition)
+        result = await run_turn(
+            self._settings,
+            self._model,
+            mode,
+            reads,
+            model_prompt,
+            ModelMessagesTypeAdapter.validate_python(history or []),
+            agent=self._agent_for(mode),
+            prior_usage=prior_usage,
+        )
+        if result.failed or result.plan is None:
+            raise PreparationUnavailable("AI preparation unavailable")
+        prepared = {
+            "source_text": bound_reply(result.reply.text),
+            "reply_kind": result.reply.kind,
+            "requested_fields": list(result.reply.requested_fields),
+            "evidence_refs": list(result.reply.evidence_refs),
+            "usage": result.usage,
+            "message_history": result.message_history,
+            "issued_refs": reads.refs.export(),
+        }
+        status, row = await asyncio.to_thread(
+            self._store.enqueue_run, owner_id, conversation_id, turn, prepared
+        )
+        if status is ClaimStatus.REPLAY and row is not None:
+            return _to_turn_view(row, replayed=True)
+        if status is ClaimStatus.INACCESSIBLE:
+            raise LookupError("conversation is inaccessible")
+        if status is not ClaimStatus.CLAIMED or row is None:
+            raise RuntimeError(status.value)
+        return _to_turn_view(row)
 
     async def preflight(
         self, owner_id: str, conversation_id: UUID, turn: TurnInput
@@ -292,7 +365,12 @@ def _to_turn_view(row: TurnRow, *, replayed: bool = False) -> TurnView:
         requested_fields=requested_fields,
         evidence_refs=evidence_refs,
         usage=_usage(row.usage),
-        status=cast(Literal["RUNNING", "COMPLETED", "FAILED"], row.status),
+        status=cast(
+            Literal[
+                "QUEUED", "RUNNING", "STREAMING", "COMPLETED", "FAILED", "CANCELLED"
+            ],
+            row.status,
+        ),
         replayed=replayed,
     )
 
