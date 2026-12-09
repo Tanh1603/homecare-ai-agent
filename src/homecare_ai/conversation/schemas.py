@@ -59,7 +59,9 @@ class TurnView(BaseModel):
     requested_fields: list[str] = Field(default_factory=list)
     evidence_refs: list[str] = Field(default_factory=list)
     usage: dict[str, int | str] = Field(default_factory=dict)
-    status: Literal["RUNNING", "COMPLETED", "FAILED"]
+    status: Literal[
+        "QUEUED", "RUNNING", "STREAMING", "COMPLETED", "FAILED", "CANCELLED"
+    ]
     replayed: bool = Field(default=False, exclude=True)
 
 

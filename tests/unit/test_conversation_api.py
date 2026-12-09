@@ -134,6 +134,183 @@ def test_fail_closed_when_jwt_verification_is_unconfigured(tmp_path: Path) -> No
         assert unconfigured_secret.json()["errorCode"] == "SERVICE_UNAVAILABLE"
 
 
+def test_run_creation_returns_queued_id_and_preserves_owner_scope(
+    tmp_path: Path,
+) -> None:
+    app, private_key = _setup_app(tmp_path)
+    owner = _make_jwt(private_key, subject="customer-1")
+    other = _make_jwt(private_key, subject="customer-2")
+    with TestClient(app) as client:
+        app.state.gateway_http = httpx.AsyncClient(
+            base_url="https://gateway.test",
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json={"success": True, "data": []})
+            ),
+        )
+        created = client.post("/api/v1/ai/conversations", headers=_gw_headers(owner))
+        assert created.status_code == 201
+        cid = created.json()["data"]["id"]
+        payload = {
+            "message_id": str(uuid4()),
+            "expected_version": 0,
+            "message": "Xin chào HomeCare",
+        }
+
+        response = client.post(
+            f"/api/v1/ai/conversations/{cid}/runs",
+            json=payload,
+            headers=_gw_headers(owner),
+        )
+
+        assert response.status_code == 202
+        run = response.json()["data"]
+        assert run["status"] == "QUEUED"
+        assert run["message_id"] == payload["message_id"]
+        assert run["version"] == 1
+        UUID(run["run_id"])
+        replay = client.post(
+            f"/api/v1/ai/conversations/{cid}/runs",
+            json=payload,
+            headers=_gw_headers(owner),
+        )
+        assert replay.status_code == 202
+        assert replay.json()["data"]["run_id"] == run["run_id"]
+        changed = client.post(
+            f"/api/v1/ai/conversations/{cid}/runs",
+            json={**payload, "message": "Khác nội dung"},
+            headers=_gw_headers(owner),
+        )
+        assert changed.status_code == 409
+        stored = client.get(
+            f"/api/v1/ai/conversations/{cid}/runs/{run['run_id']}",
+            headers=_gw_headers(owner),
+        )
+        assert stored.status_code == 200
+        assert stored.json()["data"]["status"] == "QUEUED"
+        assert owner not in str(
+            app.state.conversation_service._store.get_turn(
+                "customer-1", UUID(cid), UUID(run["run_id"])
+            ).prepared_context
+        )
+        foreign = client.get(
+            f"/api/v1/ai/conversations/{cid}/runs/{run['run_id']}",
+            headers=_gw_headers(other),
+        )
+        assert foreign.status_code == 404
+
+
+def test_run_sse_replays_events_and_cancel_is_owner_scoped(tmp_path: Path) -> None:
+    from homecare_ai.stream import RunEvent
+
+    app, private_key = _setup_app(tmp_path)
+    owner = _make_jwt(private_key, subject="customer-1")
+    other = _make_jwt(private_key, subject="customer-2")
+    with TestClient(app) as client:
+        app.state.gateway_http = httpx.AsyncClient(
+            base_url="https://gateway.test",
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json={"success": True, "data": []})
+            ),
+        )
+        cid = client.post(
+            "/api/v1/ai/conversations", headers=_gw_headers(owner)
+        ).json()["data"]["id"]
+        queued = client.post(
+            f"/api/v1/ai/conversations/{cid}/runs",
+            json={"message_id": str(uuid4()), "expected_version": 0, "message": "Chào"},
+            headers=_gw_headers(owner),
+        ).json()["data"]
+
+        class FakeEvents:
+            reads = 0
+
+            async def ping(self):
+                return True
+
+            async def read_after(self, run_id, cursor, *, block_ms):
+                self.reads += 1
+                return [
+                    RunEvent("1-0", "delta", {"text": "Xin "}),
+                    RunEvent("1-1", "done", {"status": "COMPLETED"}),
+                ]
+
+        fake = FakeEvents()
+        app.state.run_events = fake
+        foreign = client.get(
+            f"/api/v1/ai/conversations/{cid}/runs/{queued['run_id']}/stream",
+            headers=_gw_headers(other),
+        )
+        assert foreign.status_code == 404
+        assert fake.reads == 0
+        replay = client.get(
+            f"/api/v1/ai/conversations/{cid}/runs/{queued['run_id']}/stream",
+            headers=_gw_headers(owner, extra={"Last-Event-ID": "0-0"}),
+        )
+        assert replay.status_code == 200
+        assert replay.headers["content-type"].startswith("text/event-stream")
+        assert 'id: 1-0\nevent: delta\ndata: {"text":"Xin "}' in replay.text
+        assert "id: 1-1\nevent: done" in replay.text
+        denied = client.post(
+            f"/api/v1/ai/conversations/{cid}/runs/{queued['run_id']}/cancel",
+            headers=_gw_headers(other),
+        )
+        assert denied.status_code == 404
+        cancelled = client.post(
+            f"/api/v1/ai/conversations/{cid}/runs/{queued['run_id']}/cancel",
+            headers=_gw_headers(owner),
+        )
+        assert cancelled.status_code == 200
+        assert cancelled.json()["data"]["status"] == "CANCELLED"
+
+
+def test_completed_run_recovers_when_redis_history_has_expired(tmp_path: Path) -> None:
+    app, private_key = _setup_app(tmp_path)
+    owner = _make_jwt(private_key, subject="customer-1")
+    with TestClient(app) as client:
+        app.state.gateway_http = httpx.AsyncClient(
+            base_url="https://gateway.test",
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json={"success": True, "data": []})
+            ),
+        )
+        cid = client.post(
+            "/api/v1/ai/conversations", headers=_gw_headers(owner)
+        ).json()["data"]["id"]
+        run_id = client.post(
+            f"/api/v1/ai/conversations/{cid}/runs",
+            json={"message_id": str(uuid4()), "expected_version": 0, "message": "Chào"},
+            headers=_gw_headers(owner),
+        ).json()["data"]["run_id"]
+        store = app.state.conversation_service._store
+        assert store.claim_run(UUID(run_id), "test-worker", 30)
+        assert store.finish_run(UUID(run_id), "test-worker", "Xin chào")
+
+        class EmptyEvents:
+            alive = False
+
+            async def ping(self):
+                return self.alive
+
+            async def read_after(self, run_id, cursor, *, block_ms):
+                return []
+
+        app.state.run_events = EmptyEvents()
+        unavailable = client.get(
+            f"/api/v1/ai/conversations/{cid}/runs/{run_id}/stream",
+            headers=_gw_headers(owner),
+        )
+        assert unavailable.status_code == 503
+        app.state.run_events.alive = True
+        response = client.get(
+            f"/api/v1/ai/conversations/{cid}/runs/{run_id}/stream",
+            headers=_gw_headers(owner, extra={"Last-Event-ID": "999-0"}),
+        )
+        assert response.status_code == 200
+        assert "event: done" in response.text
+        assert '"reply": "Xin chào"' in response.text
+        assert "id:" not in response.text
+
+
 def test_conversation_endpoints_enforce_auth_ownership_idempotency_and_runs(
     tmp_path: Path,
 ) -> None:

@@ -1,5 +1,9 @@
 # HomeCare AI — modular service
 
+## Backend run streaming (2026-12-08)
+
+The backend now has a run-based API, RabbitMQ worker entrypoint, Redis Stream SSE replay, and owner-scoped cancellation. The existing synchronous JSON `/messages` route remains. [REST and SSE contract](docs/api/run-streaming.md) describes the exact events, reconnection rules, and deployment inputs. The [Compose overlay](../homecare-api/compose.ai.yml) runs API and workers from one image; Web and Android chat frontends are separate future work. A live deployment still requires the dedicated AI database migration and environment configuration.
+
 Python modular monolith for HomeCare assistant flows. Java remains authoritative for business rules, authorization, transactions, and persisted outcomes. This repository contains AI-owned conversations, model orchestration, safe read tools, and scoped HomeCare REST clients; it does not invent the still-unverified Gateway identity or Java action APIs.
 
 ## 1. Kiến trúc và quyết định

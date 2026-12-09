@@ -9,6 +9,7 @@ from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic_ai.models import Model
+from redis.asyncio import Redis
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.base import RequestResponseEndpoint
@@ -22,6 +23,7 @@ from homecare_ai.conversation.repository import ConversationStore
 from homecare_ai.conversation.service import ConversationService
 from homecare_ai.database import create_session_factory
 from homecare_ai.observability import correlation_scope
+from homecare_ai.stream import RunEventStream
 
 _HTTP_ERROR_CODES = {
     401: "UNAUTHENTICATED",
@@ -37,7 +39,13 @@ def _check_db_ready(engine: Engine) -> bool:
     with engine.connect() as conn:
         conn.execute(text("SELECT 1"))
     schema = inspect(engine)
-    return schema.has_table("ai_conversations") and schema.has_table("ai_turns")
+    if not all(
+        schema.has_table(name)
+        for name in ("ai_conversations", "ai_turns", "ai_run_outbox")
+    ):
+        return False
+    turn_columns = {column["name"] for column in schema.get_columns("ai_turns")}
+    return {"prepared_context", "worker_id", "cancel_requested"} <= turn_columns
 
 
 def create_app(
@@ -67,6 +75,8 @@ def create_app(
         application.state.settings = active
         application.state.engine = engine
         application.state.gateway_http = gateway_http
+        run_redis = Redis.from_url(active.ai_redis_url, decode_responses=False)
+        application.state.run_events = RunEventStream(run_redis)
         application.state.jwt_verifier = verifier
         application.state.conversation_service = ConversationService(
             active,
@@ -78,6 +88,7 @@ def create_app(
         finally:
             await gateway_http.aclose()
             await auth_http.aclose()
+            await run_redis.aclose()
             engine.dispose()
 
     application = FastAPI(title="homecare-ai", lifespan=lifespan)

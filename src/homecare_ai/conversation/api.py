@@ -1,11 +1,13 @@
 """Owner-scoped HTTP endpoints for customer AI conversations."""
 
+import json
+from collections.abc import AsyncIterator
 from typing import Annotated, Any
 from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from homecare_ai.agents.context import HomeCareContext
 from homecare_ai.auth import (
@@ -28,8 +30,9 @@ from homecare_ai.conversation.schemas import (
     TurnInput,
     TurnView,
 )
-from homecare_ai.conversation.service import ConversationService
+from homecare_ai.conversation.service import ConversationService, PreparationUnavailable
 from homecare_ai.observability import current_correlation_id
+from homecare_ai.stream import RunEvent, RunEventStream, valid_cursor
 from homecare_ai.tools.references import ReferenceRegistry
 
 router = APIRouter(prefix="/api/v1/ai", tags=["ai-conversations"])
@@ -203,6 +206,51 @@ async def get_conversation(
 
 
 @router.post(
+    "/conversations/{conversation_id}/runs",
+    response_model=ApiEnvelope[TurnView],
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def create_run(
+    conversation_id: UUID,
+    turn: TurnInput,
+    request: Request,
+    actor: ActorDep,
+    service: ServiceDep,
+) -> Response:
+    try:
+        replay = await service.preflight(actor.subject, conversation_id, turn)
+        if replay is not None:
+            return envelope_response(status.HTTP_202_ACCEPTED, "Run replayed", replay)
+        settings: Settings = request.app.state.settings
+        headers = {"Authorization": f"Bearer {actor.access_token}"}
+        if correlation_id := current_correlation_id():
+            headers["X-Correlation-Id"] = correlation_id
+        clients = HomeCareClients(
+            HomeCareClient(
+                request.app.state.gateway_http,
+                read_limit=settings.ai_gateway_read_limit,
+                headers=headers,
+            )
+        )
+        confirmed_area = await _resolve_confirmed_area(clients, turn.address_id)
+        deps = HomeCareContext(
+            clients,
+            ReferenceRegistry(actor.subject),
+            confirmed_area=confirmed_area,
+        )
+        run = await service.enqueue_turn(actor.subject, conversation_id, turn, deps)
+    except LookupError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except PreparationUnavailable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
+    return envelope_response(status.HTTP_202_ACCEPTED, "Run queued", run)
+
+
+@router.post(
     "/conversations/{conversation_id}/messages",
     response_model=ApiEnvelope[TurnView],
 )
@@ -275,3 +323,91 @@ async def get_run(
     if run is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "run not found")
     return envelope_response(status.HTTP_200_OK, "Run retrieved", run)
+
+
+@router.post(
+    "/conversations/{conversation_id}/runs/{run_id}/cancel",
+    response_model=ApiEnvelope[TurnView],
+)
+async def cancel_run(
+    conversation_id: UUID,
+    run_id: UUID,
+    actor: ActorDep,
+    service: ServiceDep,
+) -> Response:
+    run = await service.cancel_run(actor.subject, conversation_id, run_id)
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "run not found")
+    return envelope_response(status.HTTP_200_OK, "Run cancellation processed", run)
+
+
+def _sse_event(event: RunEvent) -> str:
+    data = json.dumps(event.data, ensure_ascii=False, separators=(",", ":"))
+    return f"id: {event.id}\nevent: {event.event}\ndata: {data}\n\n"
+
+
+@router.get("/conversations/{conversation_id}/runs/{run_id}/stream")
+async def stream_run(
+    conversation_id: UUID,
+    run_id: UUID,
+    request: Request,
+    actor: ActorDep,
+    service: ServiceDep,
+) -> StreamingResponse:
+    # Authorize in PostgreSQL before touching Redis, including cursor validation.
+    owned = await service.get_run(actor.subject, conversation_id, run_id)
+    if owned is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "run not found")
+    try:
+        cursor = valid_cursor(request.headers.get("Last-Event-ID"))
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    events: RunEventStream = request.app.state.run_events
+    try:
+        if not await events.ping():
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "run stream unavailable"
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "run stream unavailable"
+        ) from exc
+
+    async def frames() -> AsyncIterator[str]:
+        current = cursor
+        while True:
+            if await request.is_disconnected():
+                return
+            batch = await events.read_after(run_id, current, block_ms=10000)
+            for event in batch:
+                current = event.id
+                yield _sse_event(event)
+                if event.event in {"done", "error", "cancelled"}:
+                    return
+            if not batch:
+                latest = await service.get_run(actor.subject, conversation_id, run_id)
+                if latest is None:
+                    return
+                if latest.status in {"COMPLETED", "FAILED", "CANCELLED"}:
+                    event_name = {
+                        "COMPLETED": "done",
+                        "FAILED": "error",
+                        "CANCELLED": "cancelled",
+                    }[latest.status]
+                    payload: dict[str, Any] = {"status": latest.status}
+                    payload["run_id"] = str(run_id)
+                    payload["version"] = latest.version
+                    if latest.status == "COMPLETED":
+                        payload["reply"] = latest.reply
+                    # A terminal snapshot replaces accumulated client text.
+                    yield f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    return
+                yield ": keepalive\n\n"
+
+    return StreamingResponse(
+        frames(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
