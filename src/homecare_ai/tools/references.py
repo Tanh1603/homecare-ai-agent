@@ -15,6 +15,9 @@ class ResourceType(StrEnum):
     QUOTATION = "quotation"
     PROVIDER = "provider"
     REVIEW = "review"
+    PRODUCT = "product"
+    ORDER = "order"
+    ORDER_RETURN = "order_return"
 
 
 @dataclass(frozen=True)
