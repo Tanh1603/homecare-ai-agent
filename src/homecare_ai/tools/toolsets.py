@@ -24,7 +24,13 @@ def build_toolsets() -> dict[str, FunctionToolset[HomeCareContext]]:
         sequential=True,
     )
     all_reads = FunctionToolset(
-        [*DEVICE_TOOLS, *PROVIDER_TOOLS, *BOOKING_TOOLS, *REVIEW_TOOLS, *COMMERCE_TOOLS],
+        [
+            *DEVICE_TOOLS,
+            *PROVIDER_TOOLS,
+            *BOOKING_TOOLS,
+            *REVIEW_TOOLS,
+            *COMMERCE_TOOLS,
+        ],
         id="homecare-all-reads",
         sequential=True,
     )

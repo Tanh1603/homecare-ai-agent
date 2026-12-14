@@ -25,7 +25,9 @@ from homecare_ai.tools.references import ReferenceRegistry, ResourceType
 
 
 @pytest.mark.asyncio
-async def test_maintenance_schedules_uses_opaque_device_ref_and_renders_vietnamese() -> None:
+async def test_maintenance_schedules_uses_opaque_device_ref_and_renders_vietnamese() -> (
+    None
+):
     device_id = uuid4()
     schedule_id = uuid4()
 

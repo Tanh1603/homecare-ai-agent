@@ -13,8 +13,8 @@ from homecare_ai.config import Settings
 async def test_local_model_yields_validated_incremental_text() -> None:
     if os.getenv("AI_TEST_OLLAMA") != "1":
         pytest.skip("Set AI_TEST_OLLAMA=1 with local qwen3.5:9b available")
-    settings = Settings(  # pyright: ignore[reportCallIssue]
-        _env_file=None,
+    settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
         llm_provider="ollama",
         llm_model="qwen3.5:9b",
         llm_base_url="http://127.0.0.1:11434/v1",
