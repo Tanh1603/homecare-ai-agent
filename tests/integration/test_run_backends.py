@@ -51,7 +51,8 @@ async def test_real_postgres_rabbit_redis_duplicate_delivery_and_replay() -> Non
     assert queued is not None
     run_id = UUID(queued.id)
     rabbit = await aio_pika.connect_robust(rabbit_url)
-    redis = Redis.from_url("redis://127.0.0.1:6379/0", decode_responses=False)
+    redis_url = os.getenv("AI_TEST_REDIS_URL", "redis://127.0.0.1:6379/0")
+    redis = Redis.from_url(redis_url, decode_responses=False)
     events = RunEventStream(redis, terminal_ttl_seconds=3600)
     try:
         channel = await rabbit.channel(publisher_confirms=True)
@@ -140,7 +141,8 @@ async def test_real_model_worker_emits_validated_deltas() -> None:
     )
     assert queued is not None
     run_id = UUID(queued.id)
-    redis = Redis.from_url("redis://127.0.0.1:6379/0", decode_responses=False)
+    redis_url = os.getenv("AI_TEST_REDIS_URL", "redis://127.0.0.1:6379/0")
+    redis = Redis.from_url(redis_url, decode_responses=False)
     events = RunEventStream(redis, terminal_ttl_seconds=3600)
 
     async def writer(text):
@@ -175,7 +177,8 @@ async def test_two_workers_finish_independent_runs_and_reconcile_missing_termina
     engine = create_engine(pg_url)
     Base.metadata.create_all(engine)
     store = ConversationStore(sessionmaker(bind=engine))
-    redis = Redis.from_url("redis://127.0.0.1:6379/0", decode_responses=False)
+    redis_url = os.getenv("AI_TEST_REDIS_URL", "redis://127.0.0.1:6379/0")
+    redis = Redis.from_url(redis_url, decode_responses=False)
     events = RunEventStream(redis, terminal_ttl_seconds=3600)
     runs = []
     for owner in ("owner-a", "owner-b"):
