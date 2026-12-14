@@ -292,7 +292,9 @@ def _build_fixture_transport() -> tuple[MockTransport, dict[str, str]]:
 async def test_seven_thesis_queries_grounded_evidence_accuracy() -> None:
     """Verify all 7 thesis queries produce grounded Vietnamese replies with zero leaked UUIDs."""
     transport, ids = _build_fixture_transport()
-    async with AsyncClient(transport=transport, base_url="https://gateway.test") as http:
+    async with AsyncClient(
+        transport=transport, base_url="https://gateway.test"
+    ) as http:
         deps = HomeCareContext(
             HomeCareClients(HomeCareClient(http)),
             ReferenceRegistry("e2e-customer-1"),
@@ -305,46 +307,62 @@ async def test_seven_thesis_queries_grounded_evidence_accuracy() -> None:
 
         # Q1: Thiết bị máy lạnh phòng khách còn bảo hành không?
         q1 = json.loads(await check_warranty(ctx, device_ref))
-        r1 = render_reply(ReplyPlan(kind="answer", evidence_refs=[q1["evidence_ref"]]), deps.evidence)
+        r1 = render_reply(
+            ReplyPlan(kind="answer", evidence_refs=[q1["evidence_ref"]]), deps.evidence
+        )
         assert "2027-01-15" in r1.text
         assert "Hồ sơ bảo hành không đồng nghĩa" in r1.text
 
         # Q2: Lần bảo dưỡng gần nhất của thiết bị này là khi nào?
         q2 = json.loads(await get_care_history(ctx, device_ref))
-        r2 = render_reply(ReplyPlan(kind="answer", evidence_refs=[q2["evidence_ref"]]), deps.evidence)
+        r2 = render_reply(
+            ReplyPlan(kind="answer", evidence_refs=[q2["evidence_ref"]]), deps.evidence
+        )
         assert "2026-06-20T03:00:00Z" in r2.text
 
         # Q3: Có đơn vị/dịch vụ phù hợp khu vực cho máy lạnh không?
         q3 = json.loads(await find_eligible_providers(ctx, "AC_REPAIR_INSTALL"))
-        r3 = render_reply(ReplyPlan(kind="answer", evidence_refs=[q3["evidence_ref"]]), deps.evidence)
+        r3 = render_reply(
+            ReplyPlan(kind="answer", evidence_refs=[q3["evidence_ref"]]), deps.evidence
+        )
         assert "Điện Lạnh Sài Gòn" in r3.text
 
         # Q4: Linh kiện nào tương thích với model thiết bị của tôi?
         prods = json.loads(await search_products(ctx, q="FTKB25"))
         prod_ref = prods["items"][0]["ref"]
         q4 = json.loads(
-            await check_part_compatibility(ctx, prod_ref, "AIR_CONDITIONER", "Daikin", "FTKB25")
+            await check_part_compatibility(
+                ctx, prod_ref, "AIR_CONDITIONER", "Daikin", "FTKB25"
+            )
         )
-        r4 = render_reply(ReplyPlan(kind="answer", evidence_refs=[q4["evidence_ref"]]), deps.evidence)
+        r4 = render_reply(
+            ReplyPlan(kind="answer", evidence_refs=[q4["evidence_ref"]]), deps.evidence
+        )
         assert "COMPATIBLE" in r4.text
 
         # Q5: Đơn hàng COD của tôi đã giao chưa?
         orders = json.loads(await list_my_orders(ctx))
         order_ref = orders["items"][0]["ref"]
         q5 = json.loads(await get_order_details(ctx, order_ref))
-        r5 = render_reply(ReplyPlan(kind="answer", evidence_refs=[q5["evidence_ref"]]), deps.evidence)
+        r5 = render_reply(
+            ReplyPlan(kind="answer", evidence_refs=[q5["evidence_ref"]]), deps.evidence
+        )
         assert "COD" in r5.text
         assert "UNPAID" in r5.text
 
         # Q6: Yêu cầu trả hàng và hoàn tiền của tôi đang ở trạng thái nào?
         q6 = json.loads(await list_order_returns(ctx, order_ref))
-        r6 = render_reply(ReplyPlan(kind="answer", evidence_refs=[q6["evidence_ref"]]), deps.evidence)
+        r6 = render_reply(
+            ReplyPlan(kind="answer", evidence_refs=[q6["evidence_ref"]]), deps.evidence
+        )
         assert "PROCESSING_MANUAL" in r6.text
         assert "900000" in r6.text
 
         # Q7: Khi nào tôi cần bảo dưỡng định kỳ tiếp theo?
         q7 = json.loads(await get_maintenance_schedules(ctx, device_ref))
-        r7 = render_reply(ReplyPlan(kind="answer", evidence_refs=[q7["evidence_ref"]]), deps.evidence)
+        r7 = render_reply(
+            ReplyPlan(kind="answer", evidence_refs=[q7["evidence_ref"]]), deps.evidence
+        )
         assert "2026-12-20" in r7.text
         assert "DUE_SOON" in r7.text
 
@@ -357,7 +375,15 @@ async def test_seven_thesis_queries_grounded_evidence_accuracy() -> None:
 def test_read_only_safety_no_mutation_tools_exposed() -> None:
     toolsets = build_toolsets()
     all_names = set(toolsets["all_reads"].tools)
-    forbidden_prefixes = ("create_", "update_", "delete_", "cancel_", "approve_", "refund_", "dispatch_")
+    forbidden_prefixes = (
+        "create_",
+        "update_",
+        "delete_",
+        "cancel_",
+        "approve_",
+        "refund_",
+        "dispatch_",
+    )
     for name in all_names:
         assert not name.startswith(forbidden_prefixes), f"mutation tool exposed: {name}"
 
