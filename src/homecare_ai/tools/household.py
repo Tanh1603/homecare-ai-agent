@@ -9,6 +9,7 @@ from homecare_ai.agents.context import HomeCareContext
 from homecare_ai.clients.homecare.errors import ReadStatus
 from homecare_ai.tools.evidence import (
     ReadResult,
+    optional_int,
     optional_text,
     project_one,
     project_page,
@@ -136,4 +137,48 @@ async def _device_records(
     return ctx.deps.record(project_page(result, operation, project))
 
 
-DEVICE_TOOLS = [get_my_devices, get_device_details, get_care_history, check_warranty]
+async def get_maintenance_schedules(
+    ctx: RunContext[HomeCareContext],
+    device_ref: str,
+    page: int = 1,
+    size: int = 20,
+) -> str:
+    """Read preventive maintenance schedules for a customer-owned device."""
+    resource_id = ctx.deps.refs.resolve(
+        device_ref, ResourceType.DEVICE, ctx.deps.refs.actor_id
+    )
+    if resource_id is None:
+        return ctx.deps.record(
+            ReadResult(ReadStatus.INACCESSIBLE, "maintenance_schedules")
+        )
+    if not valid_page(page, size):
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "maintenance_schedules"))
+    result = await ctx.deps.clients.household.list_maintenance_schedules(
+        resource_id, page, size
+    )
+
+    def project(item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise TypeError("invalid maintenance schedule")
+        return {
+            "title": optional_text(item.get("title")),
+            "cadenceMonths": optional_int(item.get("cadenceMonths")),
+            "dueOn": optional_text(item.get("dueOn")),
+            "status": optional_text(item.get("status")),
+            "reminderEnabled": bool(item.get("reminderEnabled"))
+            if item.get("reminderEnabled") is not None
+            else None,
+            "lastServicedAt": optional_text(item.get("lastServicedAt")),
+            "completedAt": optional_text(item.get("completedAt")),
+        }
+
+    return ctx.deps.record(project_page(result, "maintenance_schedules", project))
+
+
+DEVICE_TOOLS = [
+    get_my_devices,
+    get_device_details,
+    get_care_history,
+    check_warranty,
+    get_maintenance_schedules,
+]

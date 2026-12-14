@@ -2,6 +2,7 @@
 
 from homecare_ai.clients.homecare.booking import BookingClient
 from homecare_ai.clients.homecare.client import GatewayResult, HomeCareClient
+from homecare_ai.clients.homecare.commerce import CommerceClient
 from homecare_ai.clients.homecare.errors import ReadStatus
 from homecare_ai.clients.homecare.household import HouseholdClient
 from homecare_ai.clients.homecare.provider import ConfirmedArea, ProviderClient
@@ -17,6 +18,7 @@ class HomeCareClients:
         self.provider = ProviderClient(transport)
         self.booking = BookingClient(transport)
         self.review = ReviewClient(transport)
+        self.commerce = CommerceClient(transport)
 
     @property
     def calls(self) -> int:
@@ -25,6 +27,7 @@ class HomeCareClients:
 
 __all__ = [
     "BookingClient",
+    "CommerceClient",
     "ConfirmedArea",
     "GatewayResult",
     "HomeCareClient",
