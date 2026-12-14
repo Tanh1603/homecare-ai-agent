@@ -113,8 +113,8 @@ async def test_real_model_worker_emits_validated_deltas() -> None:
         pytest.skip("Disposable AI test database and local Ollama required")
     parsed = make_url(pg_url)
     assert parsed.database == "ai_test" and parsed.host in {"127.0.0.1", "localhost"}
-    settings = Settings(  # pyright: ignore[reportCallIssue]
-        _env_file=None,
+    settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
         llm_provider="ollama",
         llm_model="qwen3.5:9b",
         llm_base_url="http://127.0.0.1:11434/v1",
@@ -168,7 +168,9 @@ async def test_real_model_worker_emits_validated_deltas() -> None:
 
 
 @pytest.mark.asyncio
-async def test_two_workers_finish_independent_runs_and_reconcile_missing_terminal_event() -> None:
+async def test_two_workers_finish_independent_runs_and_reconcile_missing_terminal_event() -> (
+    None
+):
     pg_url = os.getenv("AI_TEST_POSTGRES_URL")
     if not pg_url:
         pytest.skip("Disposable AI test database required")
@@ -185,10 +187,16 @@ async def test_two_workers_finish_independent_runs_and_reconcile_missing_termina
         conversation = store.create(owner, "B")
         cid = UUID(conversation.id)
         _, queued = store.enqueue_run(
-            owner, cid,
+            owner,
+            cid,
             TurnInput(message_id=uuid4(), expected_version=0, message="Chào"),
-            {"source_text": "Xin chào", "reply_kind": "answer", "usage": {},
-             "message_history": [], "issued_refs": {}},
+            {
+                "source_text": "Xin chào",
+                "reply_kind": "answer",
+                "usage": {},
+                "message_history": [],
+                "issued_refs": {},
+            },
         )
         assert queued is not None
         runs.append((owner, cid, UUID(queued.id)))

@@ -117,9 +117,7 @@ async def test_live_e2e_gateway_authoritative_reads_and_pii_isolation() -> None:
 
         orders = json.loads(await list_my_orders(ctx))
         assert orders["status"] == ReadStatus.OK.value
-        cod_order = next(
-            o for o in orders["items"] if o.get("paymentMethod") == "COD"
-        )
+        cod_order = next(o for o in orders["items"] if o.get("paymentMethod") == "COD")
         order_ref = cod_order["ref"]
 
         order_det = json.loads(await get_order_details(ctx, order_ref))
