@@ -54,6 +54,18 @@ class HouseholdClient:
             size,
         )
 
+    async def list_maintenance_schedules(
+        self, device_id: UUID, page: int, size: int
+    ) -> GatewayResult[PageData]:
+        return parse_page(
+            await self._transport.get(
+                f"/api/v1/devices/{device_id}/maintenance-schedules",
+                {"page": page, "size": size},
+            ),
+            page,
+            size,
+        )
+
     async def list_addresses(self) -> GatewayResult[list[dict[str, Any]]]:
         return parse_list(await self._transport.get("/api/v1/addresses"), maximum=100)
 

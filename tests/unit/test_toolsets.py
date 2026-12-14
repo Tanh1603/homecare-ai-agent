@@ -30,6 +30,7 @@ def test_native_toolsets_preserve_shared_business_capabilities() -> None:
         "get_device_details",
         "get_care_history",
         "check_warranty",
+        "get_maintenance_schedules",
         "search_services",
         "find_eligible_providers",
         "list_service_requests",
@@ -41,12 +42,18 @@ def test_native_toolsets_preserve_shared_business_capabilities() -> None:
         "get_payment_summary",
         "check_review_eligibility",
         "get_service_review",
+        "search_products",
+        "check_part_compatibility",
+        "list_my_orders",
+        "get_order_details",
+        "list_order_returns",
     }
     assert set(toolsets["device_reads"].tools) == {
         "get_my_devices",
         "get_device_details",
         "get_care_history",
         "check_warranty",
+        "get_maintenance_schedules",
     }
     assert set(toolsets["service_reads"].tools) == {
         "search_services",
