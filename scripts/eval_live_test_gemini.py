@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 from uuid import UUID
 
 import httpx
@@ -83,19 +84,70 @@ REPORT_PATH = Path(
 )
 
 
-def _read_dotenv(dotenv_path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    if not dotenv_path.exists():
-        return values
-    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        v = v.strip().strip("'").strip('"')
-        values[k] = v
-    return values
+APPROVED_TEST_HOSTS = frozenset({"127.0.0.1", "localhost"})
+APPROVED_TEST_GATEWAY_PORTS = frozenset({18080})
+APPROVED_TEST_JWKS_PORTS = frozenset({18090})
+EXIT_OK = 0
+EXIT_DETERMINISTIC_FAIL = 1
+EXIT_LIVE_BLOCKED = 2
+EXIT_LIVE_FAIL = 3
+
+
+def validate_test_eval_target(
+    gateway_url: str,
+    jwks_url: str,
+    seed: dict[str, Any],
+) -> None:
+    """Reject DEV, PROD, remote, or malformed targets before any read or external model call."""
+    for label, url in (("Gateway", gateway_url), ("JWKS", jwks_url)):
+        lower = (url or "").lower()
+        if "prod" in lower or "production" in lower or "supabase.co" in lower:
+            raise RuntimeError(
+                f"Refused: {label} URL '{url}' is not an isolated TEST target."
+            )
+    gw = urlparse(gateway_url)
+    jwks = urlparse(jwks_url)
+    if (
+        gw.hostname or ""
+    ).lower() not in APPROVED_TEST_HOSTS or gw.port not in APPROVED_TEST_GATEWAY_PORTS:
+        raise RuntimeError(
+            f"Refused: Gateway URL '{gateway_url}' must target loopback TEST port "
+            f"{sorted(APPROVED_TEST_GATEWAY_PORTS)} (DEV/PROD/unknown targets rejected)."
+        )
+    if (
+        jwks.hostname or ""
+    ).lower() not in APPROVED_TEST_HOSTS or jwks.port not in APPROVED_TEST_JWKS_PORTS:
+        raise RuntimeError(
+            f"Refused: JWKS URL '{jwks_url}' must target loopback TEST port "
+            f"{sorted(APPROVED_TEST_JWKS_PORTS)}."
+        )
+    identities = seed.get("identities")
+    if not isinstance(identities, dict):
+        raise TypeError("Refused: Seed manifest missing 'identities' dictionary.")
+    for required_key in ("customerA", "customerB"):
+        ident = identities.get(required_key)
+        if not isinstance(ident, dict) or not str(ident.get("email", "")).endswith(
+            ".test"
+        ):
+            raise RuntimeError(
+                f"Refused: Seed manifest '{required_key}' must be a synthetic '.test' TEST identity."
+            )
+    manifest_gw = str(seed.get("gatewayUrl") or "").strip()
+    if manifest_gw and manifest_gw.rstrip("/") != gateway_url.rstrip("/"):
+        raise RuntimeError(
+            f"Refused: Seed manifest gatewayUrl '{manifest_gw}' does not match '{gateway_url}'."
+        )
+
+
+def compute_eval_exit_code(det_status: str, live_status: str) -> int:
+    """Return separated exit codes for deterministic and opt-in live-model tracks."""
+    if det_status != "PASS":
+        return EXIT_DETERMINISTIC_FAIL
+    if live_status == "BLOCKED":
+        return EXIT_LIVE_BLOCKED
+    if live_status in {"FAIL", "PARTIAL"}:
+        return EXIT_LIVE_FAIL
+    return EXIT_OK
 
 
 def _mint_e2e_token(identity: dict[str, Any]) -> str:
@@ -402,27 +454,31 @@ async def run_deterministic_test_eval(seed: dict[str, Any]) -> list[CaseResult]:
 
 async def run_live_gemini_eval(
     seed: dict[str, Any],
-) -> tuple[str, list[dict[str, Any]]]:
-    dotenv = _read_dotenv(REPO_ROOT / ".env")
-    api_key = os.environ.get("LLM_API_KEY") or dotenv.get("LLM_API_KEY")
-    base_url = os.environ.get("LLM_BASE_URL") or dotenv.get(
-        "LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/"
-    )
-    model_name = os.environ.get("LLM_MODEL") or dotenv.get(
-        "LLM_MODEL", "gemini-2.5-flash"
-    )
+) -> tuple[str, str, list[dict[str, Any]]]:
+    api_key = (os.environ.get("LLM_API_KEY") or "").strip()
+    base_url = (
+        os.environ.get("LLM_BASE_URL")
+        or "https://generativelanguage.googleapis.com/v1beta/openai/"
+    ).strip()
+    model_name = (os.environ.get("LLM_MODEL") or "gemini-3.5-flash-lite").strip()
 
     if not api_key:
-        return model_name, [
-            {
-                "id": "GEMINI-BLOCKED",
-                "category": "configuration",
-                "passed": False,
-                "failed": True,
-                "replyKind": "blocked",
-                "errorType": "MISSING_LLM_API_KEY",
-            }
-        ]
+        return (
+            model_name,
+            "BLOCKED",
+            [
+                {
+                    "id": "GEMINI-BLOCKED",
+                    "category": "configuration",
+                    "passed": False,
+                    "failed": True,
+                    "replyKind": "blocked",
+                    "errorType": "MISSING_LLM_API_KEY",
+                    "elapsedMs": 0,
+                    "toolCalls": 0,
+                }
+            ],
+        )
 
     settings = Settings.model_validate(
         {
@@ -546,19 +602,44 @@ async def run_live_gemini_eval(
                         "replyPreview": str(exc)[:300],
                     }
                 )
-    return model_name, llm_results
+    passed_count = sum(1 for r in llm_results if r["passed"])
+    if not llm_results:
+        live_status = "FAIL"
+    elif passed_count == len(llm_results):
+        live_status = "PASS"
+    elif passed_count == 0:
+        live_status = "FAIL"
+    else:
+        live_status = "PARTIAL"
+    return model_name, live_status, llm_results
 
 
 async def main() -> int:
+    if not SEED_MANIFEST.exists():
+        raise FileNotFoundError(
+            f"TEST seed manifest not found at {SEED_MANIFEST}. Seed homecare-e2e first."
+        )
     seed = json.loads(SEED_MANIFEST.read_text(encoding="utf-8"))
+    validate_test_eval_target(GATEWAY_URL, JWKS_URL, seed)
+
     det_results = await run_deterministic_test_eval(seed)
     det_passed = sum(1 for r in det_results if r.passed)
     det_total = len(det_results)
+    det_status = "PASS" if det_passed == det_total else "FAIL"
 
-    model_name, llm_results = await run_live_gemini_eval(seed)
+    run_live = os.environ.get("AI_EVAL_RUN_LIVE_LLM", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if run_live:
+        model_name, llm_status, llm_results = await run_live_gemini_eval(seed)
+    else:
+        model_name = (os.environ.get("LLM_MODEL") or "gemini-3.5-flash-lite").strip()
+        llm_status = "SKIPPED"
+        llm_results = []
     llm_passed = sum(1 for r in llm_results if r["passed"])
     llm_total = len(llm_results)
-    llm_status = "PASS" if llm_total > 0 and llm_passed == llm_total else "PARTIAL"
 
     report = {
         "executedAtUtc": datetime.now(UTC).isoformat(),
@@ -568,10 +649,11 @@ async def main() -> int:
             "total": det_total,
             "passed": det_passed,
             "failed": det_total - det_passed,
-            "status": "PASS" if det_passed == det_total else "FAIL",
+            "status": det_status,
             "cases": [r.__dict__ for r in det_results],
         },
         "liveGeminiEval": {
+            "optIn": run_live,
             "provider": "openai-compatible (Gemini API)",
             "model": model_name,
             "status": llm_status,
@@ -588,10 +670,11 @@ async def main() -> int:
     print(
         json.dumps(
             {
-                "deterministic": f"{det_passed}/{det_total}",
+                "deterministic": f"{det_passed}/{det_total} ({det_status})",
                 "deterministicFailed": [
                     f"{r.case_id}:{r.detail}" for r in det_results if not r.passed
                 ],
+                "geminiOptIn": run_live,
                 "geminiModel": model_name,
                 "geminiLive": f"{llm_passed}/{llm_total} ({llm_status})",
                 "geminiDetails": [
@@ -599,11 +682,11 @@ async def main() -> int:
                         "id": r["id"],
                         "passed": r["passed"],
                         "kind": r["replyKind"],
-                        "tools": r["toolCalls"],
+                        "tools": r.get("toolCalls", 0),
                         "inTok": r.get("inputTokens", 0),
                         "outTok": r.get("outputTokens", 0),
-                        "ms": r["elapsedMs"],
-                        "err": r["errorType"],
+                        "ms": r.get("elapsedMs", 0),
+                        "err": r.get("errorType"),
                     }
                     for r in llm_results
                 ],
@@ -612,7 +695,7 @@ async def main() -> int:
             indent=2,
         )
     )
-    return 0 if det_passed == det_total else 1
+    return compute_eval_exit_code(det_status, llm_status)
 
 
 if __name__ == "__main__":
