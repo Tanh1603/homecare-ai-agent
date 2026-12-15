@@ -41,11 +41,46 @@ class TurnInput(BaseModel):
         return self
 
 
+class UiBlock(BaseModel):
+    """Bounded, backend-validated native UI block derived strictly from verified tool evidence."""
+
+    type: Literal[
+        "device_choice",
+        "service_card",
+        "product_card",
+        "warranty_card",
+        "maintenance_card",
+        "booking_card",
+        "saved_address_choice",
+    ]
+    selection_ref: str | None = None
+    resource_id: UUID | None = None
+    provider_id: UUID | None = None
+    title: str
+    subtitle: str | None = None
+    category: str | None = None
+    status: str | None = None
+    price_type: str | None = None
+    price_vnd: int | None = None
+    inspection_fee: int | None = None
+    rating_avg: float | None = None
+    review_count: int | None = None
+    duration_minutes: int | None = None
+    available_qty: int | None = None
+    installable: bool | None = None
+    due_on: str | None = None
+    ends_on: str | None = None
+    cadence_months: int | None = None
+    scheduled_start: str | None = None
+
+
 class ConversationView(BaseModel):
     id: UUID
     condition: Condition
     version: int
     busy: bool
+    preview: str | None = None
+    active_run_id: UUID | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -58,11 +93,39 @@ class TurnView(BaseModel):
     reply_kind: str | None = None
     requested_fields: list[str] = Field(default_factory=list)
     evidence_refs: list[str] = Field(default_factory=list)
+    ui_blocks: list[UiBlock] = Field(default_factory=list)
     usage: dict[str, int | str] = Field(default_factory=dict)
     status: Literal[
         "QUEUED", "RUNNING", "STREAMING", "COMPLETED", "FAILED", "CANCELLED"
     ]
     replayed: bool = Field(default=False, exclude=True)
+
+
+class MessageTurnView(BaseModel):
+    """Client-visible conversation turn for history restoration (never exposes internal prompts/tool state)."""
+
+    run_id: UUID
+    message_id: UUID
+    version: int
+    prompt: str
+    reply: str | None = None
+    reply_kind: str | None = None
+    requested_fields: list[str] = Field(default_factory=list)
+    ui_blocks: list[UiBlock] = Field(default_factory=list)
+    status: Literal[
+        "QUEUED", "RUNNING", "STREAMING", "COMPLETED", "FAILED", "CANCELLED"
+    ]
+    created_at: datetime
+    completed_at: datetime | None = None
+
+
+class ConversationMessagesView(BaseModel):
+    conversation_id: UUID
+    version: int
+    busy: bool
+    active_run_id: UUID | None = None
+    items: list[MessageTurnView] = Field(default_factory=list)
+    has_more: bool = False
 
 
 class ApiEnvelope[T](BaseModel):

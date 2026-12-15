@@ -10,6 +10,7 @@ from homecare_ai.clients.homecare.errors import ReadStatus
 from homecare_ai.tools.evidence import (
     ReadResult,
     nonnegative_int,
+    optional_float,
     optional_int,
     optional_text,
     project_list,
@@ -48,6 +49,9 @@ def _offering(
         "inspectionFee": optional_int(item.get("inspectionFee")),
         "inspectionFeePolicy": optional_text(item.get("inspectionFeePolicy")),
         "inspectionFeeWarning": optional_text(item.get("inspectionFeeWarning")),
+        "durationMinutes": optional_int(item.get("durationMinutes")),
+        "providerRatingAvg": optional_float(item.get("providerRatingAvg")),
+        "providerReviewCount": optional_int(item.get("providerReviewCount")),
         "priceVersion": nonnegative_int(item["priceVersion"]),
     }
 

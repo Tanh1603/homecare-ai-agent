@@ -4,12 +4,13 @@ import asyncio
 from typing import Any, Literal, cast
 from uuid import UUID
 
+from pydantic import ValidationError
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.models import Model
 
 from homecare_ai.agents.context import HomeCareContext
-from homecare_ai.agents.outputs import Mode, Reply, ReplyPlan
+from homecare_ai.agents.outputs import Mode, Reply, ReplyPlan, build_ui_blocks
 from homecare_ai.agents.runtime import TurnResult, build_agent, run_turn
 from homecare_ai.config import Settings
 from homecare_ai.conversation.repository import (
@@ -22,9 +23,12 @@ from homecare_ai.conversation.repository import (
 )
 from homecare_ai.conversation.schemas import (
     Condition,
+    ConversationMessagesView,
     ConversationView,
+    MessageTurnView,
     TurnInput,
     TurnView,
+    UiBlock,
 )
 from homecare_ai.tools.references import ResourceType
 
@@ -63,13 +67,59 @@ class ConversationService:
         self, owner_id: str, limit: int = 20
     ) -> list[ConversationView]:
         rows = await asyncio.to_thread(self._store.list_by_owner, owner_id, limit)
-        return [_to_conversation_view(row) for row in rows]
+        ids = [row.id for row in rows]
+        previews, active_runs = await asyncio.to_thread(
+            self._store.conversation_metadata, owner_id, ids
+        )
+        return [
+            _to_conversation_view(
+                row,
+                preview=previews.get(row.id),
+                active_run_id=active_runs.get(row.id),
+            )
+            for row in rows
+        ]
 
     async def get_conversation(
         self, owner_id: str, conversation_id: UUID
     ) -> ConversationView | None:
         row = await asyncio.to_thread(self._store.get, owner_id, conversation_id)
-        return None if row is None else _to_conversation_view(row)
+        if row is None:
+            return None
+        previews, active_runs = await asyncio.to_thread(
+            self._store.conversation_metadata, owner_id, [row.id]
+        )
+        return _to_conversation_view(
+            row,
+            preview=previews.get(row.id),
+            active_run_id=active_runs.get(row.id),
+        )
+
+    async def list_messages(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        *,
+        limit: int = 50,
+        before_version: int | None = None,
+    ) -> ConversationMessagesView | None:
+        conversation, rows, has_more, active_run_id = await asyncio.to_thread(
+            self._store.list_turns,
+            owner_id,
+            conversation_id,
+            limit=limit,
+            before_version=before_version,
+        )
+        if conversation is None:
+            return None
+        return ConversationMessagesView(
+            conversation_id=UUID(conversation.id),
+            version=conversation.version,
+            busy=conversation.busy,
+            active_run_id=active_run_id,
+            items=[_to_message_turn_view(row) for row in rows],
+            has_more=has_more,
+        )
 
     async def get_run(
         self, owner_id: str, conversation_id: UUID, run_id: UUID
@@ -128,11 +178,18 @@ class ConversationService:
         )
         if result.failed or result.plan is None:
             raise PreparationUnavailable("AI preparation unavailable")
+        ui_blocks = build_ui_blocks(
+            list(result.reply.evidence_refs),
+            reads.evidence,
+            reads.refs,
+            owner_id,
+        )
         prepared = {
             "source_text": bound_reply(result.reply.text),
             "reply_kind": result.reply.kind,
             "requested_fields": list(result.reply.requested_fields),
             "evidence_refs": list(result.reply.evidence_refs),
+            "ui_blocks": ui_blocks,
             "usage": result.usage,
             "message_history": result.message_history,
             "issued_refs": reads.refs.export(),
@@ -271,10 +328,17 @@ class ConversationService:
                 )
             )
             raise
+        ui_blocks = build_ui_blocks(
+            list(result.reply.evidence_refs),
+            reads.evidence,
+            reads.refs,
+            owner_id,
+        )
         reply_meta: dict[str, Any] = {
             "kind": result.reply.kind,
             "requested_fields": list(result.reply.requested_fields),
             "evidence_refs": list(result.reply.evidence_refs),
+            "ui_blocks": ui_blocks,
         }
         bounded_reply = bound_reply(result.reply.text)
         saved = await asyncio.to_thread(
@@ -299,6 +363,7 @@ class ConversationService:
             reply_kind=result.reply.kind,
             requested_fields=list(result.reply.requested_fields),
             evidence_refs=list(result.reply.evidence_refs),
+            ui_blocks=_parse_ui_blocks(ui_blocks),
             usage=_usage(result.usage),
             status="FAILED" if result.failed else "COMPLETED",
         )
@@ -356,6 +421,7 @@ def _to_turn_view(row: TurnRow, *, replayed: bool = False) -> TurnView:
         if isinstance(raw_refs, list)
         else []
     )
+    ui_blocks = _parse_ui_blocks(meta.get("ui_blocks"))
     return TurnView(
         run_id=UUID(row.id),
         message_id=UUID(row.message_id),
@@ -364,6 +430,7 @@ def _to_turn_view(row: TurnRow, *, replayed: bool = False) -> TurnView:
         reply_kind=reply_kind,
         requested_fields=requested_fields,
         evidence_refs=evidence_refs,
+        ui_blocks=ui_blocks,
         usage=_usage(row.usage),
         status=cast(
             Literal[
@@ -375,12 +442,63 @@ def _to_turn_view(row: TurnRow, *, replayed: bool = False) -> TurnView:
     )
 
 
-def _to_conversation_view(row: ConversationRow) -> ConversationView:
+def _to_message_turn_view(row: TurnRow) -> MessageTurnView:
+    meta = row.reply_meta if isinstance(row.reply_meta, dict) else {}
+    reply_kind = meta.get("kind") if isinstance(meta.get("kind"), str) else None
+    raw_fields = meta.get("requested_fields")
+    requested_fields = (
+        [f for f in raw_fields if isinstance(f, str)]
+        if isinstance(raw_fields, list)
+        else []
+    )
+    return MessageTurnView(
+        run_id=UUID(row.id),
+        message_id=UUID(row.message_id),
+        version=row.version,
+        prompt=row.prompt,
+        reply=row.reply,
+        reply_kind=reply_kind,
+        requested_fields=requested_fields,
+        ui_blocks=_parse_ui_blocks(meta.get("ui_blocks")),
+        status=cast(
+            Literal[
+                "QUEUED", "RUNNING", "STREAMING", "COMPLETED", "FAILED", "CANCELLED"
+            ],
+            row.status,
+        ),
+        created_at=row.created_at,
+        completed_at=row.completed_at,
+    )
+
+
+def _parse_ui_blocks(raw: Any) -> list[UiBlock]:
+    if not isinstance(raw, list):
+        return []
+    parsed: list[UiBlock] = []
+    for item in raw:
+        if isinstance(item, UiBlock):
+            parsed.append(item)
+        elif isinstance(item, dict):
+            try:
+                parsed.append(UiBlock.model_validate(item))
+            except ValidationError:
+                pass
+    return parsed
+
+
+def _to_conversation_view(
+    row: ConversationRow,
+    *,
+    preview: str | None = None,
+    active_run_id: UUID | None = None,
+) -> ConversationView:
     return ConversationView(
         id=UUID(row.id),
         condition=cast(Condition, row.condition),
         version=row.version,
         busy=row.busy,
+        preview=preview,
+        active_run_id=active_run_id,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
