@@ -205,11 +205,12 @@ def test_conversation_history_endpoint_pagination_preview_and_owner_isolation() 
     )
     assert row2 is not None
 
-    settings = Settings(
-        _env_file=None,
-        ai_gateway_secret="test-secret",
-        ai_condition="B",
-    )
+    settings_kwargs: dict[str, object] = {
+        "_env_file": None,
+        "ai_gateway_secret": "test-secret",
+        "ai_condition": "B",
+    }
+    settings = Settings(**settings_kwargs)  # type: ignore[arg-type]
     app = FastAPI()
     app.include_router(ai_router)
     app.state.settings = settings
