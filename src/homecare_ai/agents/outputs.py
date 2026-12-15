@@ -1,8 +1,9 @@
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from homecare_ai.tools.evidence import ReadResult
+from homecare_ai.tools.references import ReferenceRegistry, ResourceType
 
 Mode = Literal["B", "C", "D"]
 FieldName = Literal[
@@ -116,6 +117,11 @@ FIELDS = {
     "inspectionFee": "Phí kiểm tra",
     "inspectionFeePolicy": "Chính sách phí kiểm tra",
     "inspectionFeeWarning": "Lưu ý phí kiểm tra",
+    "durationMinutes": "Thời lượng (phút)",
+    "providerRatingAvg": "Đánh giá đơn vị",
+    "providerReviewCount": "Số lượt đánh giá đơn vị",
+    "ratingAvg": "Đánh giá sản phẩm",
+    "reviewCount": "Số lượt đánh giá",
     "basePrice": "Giá cơ bản",
     "priceVersion": "Phiên bản giá",
     "quoteKind": "Loại báo giá",
@@ -308,3 +314,198 @@ def _format_value(value: object) -> str:
         nested = [_format_fields(item) for item in value if isinstance(item, dict)]
         return " | ".join(part for part in nested if part)
     return str(value)
+
+
+def _str_or_none(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _int_or_none(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _float_or_none(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def build_ui_blocks(
+    evidence_refs: list[str],
+    evidence: dict[str, ReadResult],
+    registry: ReferenceRegistry,
+    actor_id: str,
+    *,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    """Deterministically build validated native UI blocks from verified tool evidence."""
+    blocks: list[dict[str, Any]] = []
+    for ref in evidence_refs:
+        record = evidence.get(ref)
+        if record is None or record.status.value != "OK":
+            continue
+        for row in record.items:
+            if len(blocks) >= limit:
+                return blocks
+            block = _row_to_ui_block(record.operation, row, registry, actor_id)
+            if block is not None:
+                blocks.append(block)
+    return blocks
+
+
+def _row_to_ui_block(
+    operation: str,
+    row: dict[str, Any],
+    registry: ReferenceRegistry,
+    actor_id: str,
+) -> dict[str, Any] | None:
+    if operation in {"devices", "device_details"}:
+        ref = _str_or_none(row.get("ref"))
+        rid = (
+            registry.resolve(ref, ResourceType.DEVICE, actor_id)
+            if ref is not None
+            else None
+        )
+        title = _str_or_none(row.get("name"))
+        if title is None:
+            return None
+        sub_parts = [
+            p
+            for p in (
+                _str_or_none(row.get("brand")),
+                _str_or_none(row.get("model")),
+                _str_or_none(row.get("deviceType")),
+            )
+            if p
+        ]
+        return {
+            "type": "device_choice",
+            "selection_ref": ref,
+            "resource_id": str(rid) if rid is not None else None,
+            "title": title,
+            "subtitle": " · ".join(sub_parts) if sub_parts else None,
+            "category": _str_or_none(row.get("deviceType")),
+            "status": _str_or_none(row.get("status")),
+        }
+
+    if operation in {"services", "eligible_services"}:
+        ref = _str_or_none(row.get("ref"))
+        provider_ref = _str_or_none(row.get("providerRef"))
+        rid = (
+            registry.resolve(ref, ResourceType.OFFERING, actor_id)
+            if ref is not None
+            else None
+        )
+        pid = (
+            registry.resolve(provider_ref, ResourceType.PROVIDER, actor_id)
+            if provider_ref is not None
+            else None
+        )
+        title = _str_or_none(row.get("name"))
+        if title is None:
+            return None
+        price_type = _str_or_none(row.get("priceType"))
+        price_vnd = (
+            _int_or_none(row.get("fixedPriceVnd"))
+            if price_type == "FIXED"
+            else _int_or_none(row.get("basePrice"))
+        )
+        review_count = _int_or_none(row.get("providerReviewCount"))
+        rating_avg = (
+            _float_or_none(row.get("providerRatingAvg"))
+            if (review_count or 0) > 0
+            else None
+        )
+        return {
+            "type": "service_card",
+            "selection_ref": ref,
+            "resource_id": str(rid) if rid is not None else None,
+            "provider_id": str(pid) if pid is not None else None,
+            "title": title,
+            "subtitle": _str_or_none(row.get("providerName")),
+            "category": _str_or_none(row.get("category")),
+            "price_type": price_type,
+            "price_vnd": price_vnd,
+            "inspection_fee": _int_or_none(row.get("inspectionFee")),
+            "rating_avg": rating_avg,
+            "review_count": review_count,
+            "duration_minutes": _int_or_none(row.get("durationMinutes")),
+        }
+
+    if operation == "products":
+        ref = _str_or_none(row.get("ref"))
+        rid = (
+            registry.resolve(ref, ResourceType.PRODUCT, actor_id)
+            if ref is not None
+            else None
+        )
+        title = _str_or_none(row.get("name"))
+        if title is None:
+            return None
+        review_count = _int_or_none(row.get("reviewCount"))
+        rating_avg = (
+            _float_or_none(row.get("ratingAvg")) if (review_count or 0) > 0 else None
+        )
+        return {
+            "type": "product_card",
+            "selection_ref": ref,
+            "resource_id": str(rid) if rid is not None else None,
+            "title": title,
+            "subtitle": _str_or_none(row.get("merchantName")),
+            "category": _str_or_none(row.get("category")),
+            "price_vnd": _int_or_none(row.get("unitPrice")),
+            "available_qty": _int_or_none(row.get("availableQty")),
+            "installable": row.get("installable")
+            if isinstance(row.get("installable"), bool)
+            else None,
+            "rating_avg": rating_avg,
+            "review_count": review_count,
+            "status": _str_or_none(row.get("status")),
+        }
+
+    if operation == "warranties":
+        title = _str_or_none(row.get("warrantyCategory")) or "Hồ sơ bảo hành"
+        return {
+            "type": "warranty_card",
+            "title": title,
+            "subtitle": _str_or_none(row.get("warrantyIssuer")),
+            "status": _str_or_none(row.get("validityStatus"))
+            or _str_or_none(row.get("verificationStatus")),
+            "ends_on": _str_or_none(row.get("endsOn")),
+        }
+
+    if operation == "maintenance_schedules":
+        title = _str_or_none(row.get("title")) or "Lịch bảo dưỡng định kỳ"
+        return {
+            "type": "maintenance_card",
+            "title": title,
+            "due_on": _str_or_none(row.get("dueOn")),
+            "cadence_months": _int_or_none(row.get("cadenceMonths")),
+            "status": _str_or_none(row.get("status")),
+        }
+
+    if operation in {"bookings", "booking_details"}:
+        ref = _str_or_none(row.get("ref"))
+        rid = (
+            registry.resolve(ref, ResourceType.BOOKING, actor_id)
+            if ref is not None
+            else None
+        )
+        title = _str_or_none(row.get("serviceName")) or "Lịch hẹn dịch vụ"
+        return {
+            "type": "booking_card",
+            "selection_ref": ref,
+            "resource_id": str(rid) if rid is not None else None,
+            "title": title,
+            "subtitle": _str_or_none(row.get("providerName")),
+            "status": _str_or_none(row.get("status")),
+            "price_vnd": _int_or_none(row.get("quotedPrice"))
+            or _int_or_none(row.get("agreedFixedPrice")),
+            "scheduled_start": _str_or_none(row.get("preferredStart")),
+        }
+
+    return None

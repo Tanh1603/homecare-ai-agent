@@ -148,3 +148,14 @@ def valid_page(page: int, size: int) -> bool:
 
 def optional_int(value: Any) -> int | None:
     return None if value is None else nonnegative_int(value)
+
+
+def optional_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError("invalid float")
+    number = float(value)
+    if number < 0.0:
+        raise ValueError("invalid float")
+    return number

@@ -199,6 +199,85 @@ class ConversationStore:
                 session.expunge(row)
             return rows
 
+    def list_turns(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        *,
+        limit: int = 50,
+        before_version: int | None = None,
+    ) -> tuple[ConversationRow | None, list[TurnRow], bool, UUID | None]:
+        """Return owner-scoped paginated turns (ascending by version) and active run id."""
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        with self._sessions() as session:
+            conversation = session.scalar(
+                select(ConversationRow).where(
+                    ConversationRow.id == str(conversation_id),
+                    ConversationRow.owner_id == owner_id,
+                )
+            )
+            if conversation is None:
+                return None, [], False, None
+            active_id_str = session.scalar(
+                select(TurnRow.id)
+                .where(
+                    TurnRow.conversation_id == conversation.id,
+                    TurnRow.status.in_(("QUEUED", "RUNNING", "STREAMING")),
+                )
+                .order_by(TurnRow.version.desc())
+                .limit(1)
+            )
+            stmt = select(TurnRow).where(TurnRow.conversation_id == conversation.id)
+            if before_version is not None:
+                stmt = stmt.where(TurnRow.version < before_version)
+            rows = list(
+                session.scalars(
+                    stmt.order_by(TurnRow.version.desc()).limit(limit + 1)
+                ).all()
+            )
+            has_more = len(rows) > limit
+            page_rows = list(reversed(rows[:limit]))
+            session.expunge(conversation)
+            for row in page_rows:
+                session.expunge(row)
+            active_run_id = UUID(active_id_str) if active_id_str else None
+            return conversation, page_rows, has_more, active_run_id
+
+    def conversation_metadata(
+        self, owner_id: str, conversation_ids: list[str]
+    ) -> tuple[dict[str, str], dict[str, UUID]]:
+        """Batch-fetch deterministic preview (first user prompt) and active run IDs."""
+        if not conversation_ids:
+            return {}, {}
+        with self._sessions() as session:
+            turn_rows = session.execute(
+                select(
+                    TurnRow.conversation_id,
+                    TurnRow.version,
+                    TurnRow.prompt,
+                    TurnRow.id,
+                    TurnRow.status,
+                )
+                .join(ConversationRow, TurnRow.conversation_id == ConversationRow.id)
+                .where(
+                    ConversationRow.owner_id == owner_id,
+                    TurnRow.conversation_id.in_(conversation_ids),
+                )
+                .order_by(TurnRow.conversation_id, TurnRow.version.asc())
+            ).all()
+        previews: dict[str, str] = {}
+        active_runs: dict[str, UUID] = {}
+        for conv_id, _version, prompt, turn_id, status in turn_rows:
+            if conv_id not in previews and isinstance(prompt, str) and prompt.strip():
+                text = prompt.strip()
+                previews[conv_id] = (
+                    text if len(text) <= 120 else text[:119].rstrip() + "…"
+                )
+            if status in {"QUEUED", "RUNNING", "STREAMING"}:
+                active_runs[conv_id] = UUID(turn_id)
+        return previews, active_runs
+
     def get_turn(
         self, owner_id: str, conversation_id: UUID, run_id: UUID
     ) -> TurnRow | None:
@@ -335,6 +414,7 @@ class ConversationStore:
                 "kind": prepared.get("reply_kind"),
                 "requested_fields": prepared.get("requested_fields", []),
                 "evidence_refs": prepared.get("evidence_refs", []),
+                "ui_blocks": prepared.get("ui_blocks", []),
             }
             row.usage = prepared.get("usage", {})
             row.message_history = prepared.get("message_history")

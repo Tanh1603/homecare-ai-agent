@@ -9,6 +9,7 @@ from homecare_ai.agents.context import HomeCareContext
 from homecare_ai.clients.homecare.errors import ReadStatus
 from homecare_ai.tools.evidence import (
     ReadResult,
+    optional_float,
     optional_int,
     optional_text,
     project_one,
@@ -81,6 +82,8 @@ async def search_products(
             "installable": bool(item.get("installable"))
             if item.get("installable") is not None
             else None,
+            "ratingAvg": optional_float(item.get("ratingAvg")),
+            "reviewCount": optional_int(item.get("reviewCount")),
             "status": optional_text(item.get("status")),
         }
 
