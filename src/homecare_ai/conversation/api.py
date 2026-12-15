@@ -26,6 +26,7 @@ from homecare_ai.clients.homecare import (
 from homecare_ai.config import Settings
 from homecare_ai.conversation.schemas import (
     ApiEnvelope,
+    ConversationMessagesView,
     ConversationView,
     TurnInput,
     TurnView,
@@ -203,6 +204,30 @@ async def get_conversation(
     if conversation is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found")
     return envelope_response(status.HTTP_200_OK, "Conversation retrieved", conversation)
+
+
+@router.get(
+    "/conversations/{conversation_id}/messages",
+    response_model=ApiEnvelope[ConversationMessagesView],
+)
+async def list_conversation_messages(
+    conversation_id: UUID,
+    actor: ActorDep,
+    service: ServiceDep,
+    limit: int = Query(default=50, ge=1, le=100),
+    before_version: int | None = Query(default=None, ge=1),
+) -> Response:
+    history = await service.list_messages(
+        actor.subject,
+        conversation_id,
+        limit=limit,
+        before_version=before_version,
+    )
+    if history is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found")
+    return envelope_response(
+        status.HTTP_200_OK, "Conversation messages retrieved", history
+    )
 
 
 @router.post(
@@ -401,6 +426,13 @@ async def stream_run(
                     payload["version"] = latest.version
                     if latest.status == "COMPLETED":
                         payload["reply"] = latest.reply
+                        payload["reply_kind"] = latest.reply_kind
+                        payload["requested_fields"] = latest.requested_fields
+                        if latest.ui_blocks:
+                            payload["ui_blocks"] = [
+                                block.model_dump(mode="json", exclude_none=True)
+                                for block in latest.ui_blocks
+                            ]
                     # A terminal snapshot replaces accumulated client text.
                     yield f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                     return

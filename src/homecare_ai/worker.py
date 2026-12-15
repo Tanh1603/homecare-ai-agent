@@ -64,11 +64,17 @@ async def process_run(
         if accumulated != source:
             raise ValueError("incomplete model output")
         if await asyncio.to_thread(store.finish_run, run_id, worker_id, accumulated):
-            await events.append(
-                run_id,
-                "done",
-                {"status": "COMPLETED", "run_id": str(run_id), "version": row.version},
-            )
+            done_payload: dict[str, object] = {
+                "status": "COMPLETED",
+                "run_id": str(run_id),
+                "version": row.version,
+                "reply_kind": prepared.get("reply_kind"),
+                "requested_fields": prepared.get("requested_fields", []),
+            }
+            ui_blocks = prepared.get("ui_blocks")
+            if isinstance(ui_blocks, list) and ui_blocks:
+                done_payload["ui_blocks"] = ui_blocks
+            await events.append(run_id, "done", done_payload)
         else:
             await asyncio.to_thread(store.stop_run, run_id, worker_id, cancelled=True)
             await events.append(run_id, "cancelled", {"status": "CANCELLED"})
