@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
@@ -205,12 +206,12 @@ def test_conversation_history_endpoint_pagination_preview_and_owner_isolation() 
     )
     assert row2 is not None
 
-    settings_kwargs: dict[str, object] = {
+    settings_kwargs: dict[str, Any] = {
         "_env_file": None,
         "ai_gateway_secret": "test-secret",
         "ai_condition": "B",
     }
-    settings = Settings(**settings_kwargs)  # type: ignore[arg-type]
+    settings = Settings(**settings_kwargs)
     app = FastAPI()
     app.include_router(ai_router)
     app.state.settings = settings

@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     DateTime,
     ForeignKey,
@@ -22,7 +23,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-from homecare_ai.conversation.schemas import TurnInput
+from homecare_ai.conversation.schemas import StudyTelemetryEventInput, TurnInput
 
 DEFAULT_TURN_LEASE_SECONDS = 330
 
@@ -139,6 +140,26 @@ class RunOutboxRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class StudyTelemetryRow(Base):
+    __tablename__ = "ai_study_telemetry_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(200), index=True)
+    study_session_id: Mapped[str] = mapped_column(String(64), index=True)
+    study_condition: Mapped[str] = mapped_column(String(16), index=True)
+    task_code: Mapped[str] = mapped_column(String(64), index=True)
+    event_type: Mapped[str] = mapped_column(String(48), index=True)
+    screen_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    action_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    conversation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    success: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    client_timestamp_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    event_meta: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class ClaimStatus(StrEnum):
     CLAIMED = "CLAIMED"
     REPLAY = "REPLAY"
@@ -169,6 +190,38 @@ class ConversationStore:
             session.flush()
             session.expunge(row)
         return row
+
+    def record_study_events(
+        self, owner_id: str, events: list[StudyTelemetryEventInput]
+    ) -> int:
+        if not owner_id.strip():
+            raise ValueError("owner_id is required")
+        now = datetime.now(UTC)
+        rows = [
+            StudyTelemetryRow(
+                id=str(uuid4()),
+                owner_id=owner_id,
+                study_session_id=event.study_session_id,
+                study_condition=event.study_condition,
+                task_code=event.task_code,
+                event_type=event.event_type,
+                screen_name=event.screen_name,
+                action_name=event.action_name,
+                conversation_id=str(event.conversation_id)
+                if event.conversation_id is not None
+                else None,
+                run_id=str(event.run_id) if event.run_id is not None else None,
+                duration_ms=event.duration_ms,
+                success=event.success,
+                client_timestamp_ms=event.client_timestamp_ms,
+                event_meta=dict(event.metadata) if event.metadata else None,
+                created_at=now,
+            )
+            for event in events
+        ]
+        with self._sessions.begin() as session:
+            session.add_all(rows)
+        return len(rows)
 
     def get(self, owner_id: str, conversation_id: UUID) -> ConversationRow | None:
         with self._sessions() as session:

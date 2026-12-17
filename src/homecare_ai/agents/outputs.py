@@ -25,6 +25,14 @@ ReplyKind = Literal[
     "abstention",
     "unavailable",
 ]
+PresentationIntent = Literal[
+    "summary",
+    "comparison",
+    "recommendation",
+    "clarification",
+    "status",
+    "next_step",
+]
 
 
 class ReplyPlan(BaseModel):
@@ -33,6 +41,7 @@ class ReplyPlan(BaseModel):
     evidence_refs: list[str] = Field(default_factory=list, max_length=4)
     requested_field: FieldName | None = None
     requested_fields: list[FieldName] = Field(default_factory=list, max_length=4)
+    presentation_intent: PresentationIntent | None = None
 
 
 class Reply(BaseModel):
@@ -41,6 +50,7 @@ class Reply(BaseModel):
     evidence_refs: list[str] = Field(default_factory=list)
     requested_field: FieldName | None = None
     requested_fields: list[FieldName] = Field(default_factory=list)
+    presentation_intent: PresentationIntent | None = None
 
 
 class WorkerResult(BaseModel):
@@ -208,6 +218,105 @@ ERRORS = {
 }
 
 
+_INTENT_LEAD_INS: dict[PresentationIntent, str] = {
+    "summary": "Dưới đây là tóm tắt thông tin từ hệ thống HomeCare:",
+    "comparison": "Dưới đây là thông tin so sánh các lựa chọn hiện có:",
+    "recommendation": "Mình tìm thấy các lựa chọn phù hợp để bạn tham khảo:",
+    "status": "Dưới đây là trạng thái cập nhật mới nhất:",
+    "next_step": "Dưới đây là thông tin liên quan và bước tiếp theo bạn có thể thực hiện:",
+}
+_MONEY_FIELDS = {
+    "fixedPriceVnd",
+    "agreedFixedPrice",
+    "inspectionFee",
+    "basePrice",
+    "itemsTotal",
+    "inspectionFeePaid",
+    "inspectionFeeCredit",
+    "totalDueAfterCredit",
+    "expected",
+    "collected",
+    "refunded",
+    "outstanding",
+    "extraCost",
+    "quotedPrice",
+    "unitPrice",
+    "totalAmount",
+    "codCollectedAmount",
+    "lineTotal",
+    "refundAmount",
+}
+
+
+def _format_vnd(amount: int) -> str:
+    return f"{amount:,} đ".replace(",", ".")
+
+
+def _format_service_row(row: dict[str, object]) -> str | None:
+    name = _str_or_none(row.get("name"))
+    if name is None:
+        return None
+    parts: list[str] = [name]
+    provider = _str_or_none(row.get("providerName"))
+    if provider:
+        parts.append(f"Đơn vị: {provider}")
+    price_type = _str_or_none(row.get("priceType"))
+    fixed = _int_or_none(row.get("fixedPriceVnd"))
+    base = _int_or_none(row.get("basePrice"))
+    if price_type == "FIXED" and fixed is not None:
+        parts.append(f"Giá cố định: {_format_vnd(fixed)}")
+    elif base is not None:
+        parts.append(f"Giá tham khảo từ {_format_vnd(base)}")
+    fee = _int_or_none(row.get("inspectionFee"))
+    if fee is not None:
+        parts.append(f"Phí kiểm tra: {_format_vnd(fee)}")
+    duration = _int_or_none(row.get("durationMinutes"))
+    if duration is not None:
+        parts.append(f"Thời lượng: {duration} phút")
+    rc = _int_or_none(row.get("providerReviewCount"))
+    avg = _float_or_none(row.get("providerRatingAvg"))
+    if rc and rc > 0 and avg is not None:
+        parts.append(f"Đánh giá đơn vị: {avg:.1f}/5 ({rc} đánh giá)".replace(".", ","))
+    return " — ".join(parts[:2]) + (
+        " · " + " · ".join(parts[2:]) if len(parts) > 2 else ""
+    )
+
+
+def _format_product_row(row: dict[str, object]) -> str | None:
+    name = _str_or_none(row.get("name"))
+    if name is None:
+        return None
+    parts: list[str] = [name]
+    merchant = _str_or_none(row.get("merchantName"))
+    if merchant:
+        parts.append(f"Cửa hàng: {merchant}")
+    price = _int_or_none(row.get("unitPrice"))
+    if price is not None:
+        parts.append(f"Giá: {_format_vnd(price)}")
+    qty = _int_or_none(row.get("availableQty"))
+    if qty is not None:
+        parts.append(f"Còn {qty} sản phẩm" if qty > 0 else "Hết hàng")
+    rc = _int_or_none(row.get("reviewCount"))
+    avg = _float_or_none(row.get("ratingAvg"))
+    if rc and rc > 0 and avg is not None:
+        parts.append(f"Đánh giá: {avg:.1f}/5 ({rc} đánh giá)".replace(".", ","))
+    return " — ".join(parts[:2]) + (
+        " · " + " · ".join(parts[2:]) if len(parts) > 2 else ""
+    )
+
+
+def _format_natural_row(operation: str, row: dict[str, object]) -> str:
+    if operation in {"services", "eligible_services"}:
+        rendered = _format_service_row(row)
+        if rendered:
+            return rendered
+    if operation == "products":
+        rendered = _format_product_row(row)
+        if rendered:
+            return rendered
+    return _format_fields(row)
+
+
 def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
     refs = plan.evidence_refs
     if len(set(refs)) != len(refs) or any(ref not in evidence for ref in refs):
@@ -225,6 +334,7 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
             text=" ".join(QUESTIONS[field] for field in fields),
             requested_field=fields[0],
             requested_fields=fields,
+            presentation_intent=plan.presentation_intent or "clarification",
         )
     if fields:
         raise ValueError("Unexpected requested field")
@@ -234,6 +344,7 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
         return Reply(
             kind=plan.kind,
             text="Nếu có khói, mùi khét hoặc dấu hiệu điện nguy hiểm, hãy tránh tiếp xúc thiết bị và liên hệ kỹ thuật viên; ngắt nguồn chỉ khi có thể làm an toàn.",
+            presentation_intent=plan.presentation_intent,
         )
     if plan.kind == "abstention":
         if refs:
@@ -241,6 +352,7 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
         return Reply(
             kind=plan.kind,
             text="Mình chưa đủ thông tin xác thực để kết luận hoặc tư vấn tiếp.",
+            presentation_intent=plan.presentation_intent,
         )
     if plan.kind == "unavailable":
         if refs:
@@ -248,6 +360,7 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
         return Reply(
             kind=plan.kind,
             text="Mình chưa đủ thông tin đáng tin cậy để trả lời hoặc thực hiện yêu cầu này.",
+            presentation_intent=plan.presentation_intent,
         )
     if not refs:
         raise ValueError(f"{plan.kind} requires evidence")
@@ -263,29 +376,39 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
             text=QUESTIONS["saved_address"],
             requested_field="saved_address",
             requested_fields=["saved_address"],
+            presentation_intent="clarification",
         )
     if all(status == "EMPTY" for status in statuses):
         return Reply(
             kind="no_match",
             text="Không tìm thấy bản ghi hoặc đơn vị phù hợp với yêu cầu hiện tại.",
             evidence_refs=refs,
+            presentation_intent=plan.presentation_intent,
         )
     if plan.kind == "no_match":
         raise ValueError("no_match requires confirmed empty evidence")
     effective_kind = plan.kind
-    blocks = []
+    blocks: list[str] = []
+    if plan.presentation_intent and plan.presentation_intent in _INTENT_LEAD_INS:
+        blocks.append(_INTENT_LEAD_INS[plan.presentation_intent])
+    has_actionable_catalog = False
     for ref in refs:
         record = evidence[ref]
         lines = [LABELS[record.operation]]
         if record.status != "OK":
             lines.append(ERRORS[record.status])
         else:
+            if (
+                record.operation in {"services", "eligible_services", "products"}
+                and record.items
+            ):
+                has_actionable_catalog = True
             for row in record.items:
-                rendered = _format_fields(row)
+                rendered = _format_natural_row(record.operation, row)
                 if rendered:
                     lines.append(f"• {rendered}")
         if record.page is not None:
-            lines.append(f"Trang {record.page}; tổng số trang: {record.total_pages}.")
+            lines.append(f"Trang {record.page}/{record.total_pages}.")
         if record.truncated:
             lines.append("Đã giới hạn phần hiển thị ở 20 mục đầu của trang.")
         if record.operation == "warranties":
@@ -293,7 +416,16 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
                 "Hồ sơ bảo hành không đồng nghĩa yêu cầu bảo hành đã được chấp nhận."
             )
         blocks.append("\n".join(lines))
-    return Reply(kind=effective_kind, text="\n\n".join(blocks), evidence_refs=refs)
+    if has_actionable_catalog or plan.presentation_intent == "next_step":
+        blocks.append(
+            "Bạn có thể mở thẻ bên dưới để xem chi tiết hoặc tiếp tục thao tác trực tiếp trên ứng dụng."
+        )
+    return Reply(
+        kind=effective_kind,
+        text="\n\n".join(blocks),
+        evidence_refs=refs,
+        presentation_intent=plan.presentation_intent,
+    )
 
 
 def _format_fields(row: dict[str, object]) -> str:
@@ -301,13 +433,17 @@ def _format_fields(row: dict[str, object]) -> str:
     for k, v in row.items():
         if k not in FIELDS or v is None:
             continue
-        formatted = _format_value(v)
+        formatted = _format_value(v, field_key=k)
         if formatted:
             parts.append(f"{FIELDS[k]}: {formatted}")
     return "; ".join(parts)
 
 
-def _format_value(value: object) -> str:
+def _format_value(value: object, *, field_key: str | None = None) -> str:
+    if isinstance(value, bool):
+        return "Có" if value else "Không"
+    if isinstance(value, int) and field_key in _MONEY_FIELDS:
+        return _format_vnd(value)
     if isinstance(value, dict):
         return _format_fields(value)
     if isinstance(value, list):
@@ -508,4 +644,101 @@ def _row_to_ui_block(
             "scheduled_start": _str_or_none(row.get("preferredStart")),
         }
 
+    if operation in {"orders", "order_details"}:
+        ref = _str_or_none(row.get("ref"))
+        rid = (
+            registry.resolve(ref, ResourceType.ORDER, actor_id)
+            if ref is not None
+            else None
+        )
+        title = _str_or_none(row.get("merchantName")) or "Đơn hàng"
+        sub_parts = [
+            p
+            for p in (
+                _str_or_none(row.get("paymentMethod")),
+                _str_or_none(row.get("paymentStatus")),
+            )
+            if p
+        ]
+        return {
+            "type": "order_card",
+            "selection_ref": ref,
+            "resource_id": str(rid) if rid is not None else None,
+            "title": title,
+            "subtitle": " · ".join(sub_parts) if sub_parts else None,
+            "status": _str_or_none(row.get("status")),
+            "price_vnd": _int_or_none(row.get("totalAmount")),
+        }
+
+    if operation in {"quotations", "revised_quotations"}:
+        ref = _str_or_none(row.get("ref"))
+        rid = (
+            registry.resolve(ref, ResourceType.QUOTATION, actor_id)
+            if ref is not None
+            else None
+        )
+        version = _int_or_none(row.get("version"))
+        base_title = (
+            "Báo giá điều chỉnh"
+            if operation == "revised_quotations"
+            else "Báo giá dịch vụ"
+        )
+        title = f"{base_title} (v{version})" if version is not None else base_title
+        sub_parts = [
+            p
+            for p in (
+                _str_or_none(row.get("quoteKind")),
+                _str_or_none(row.get("validUntil")),
+            )
+            if p
+        ]
+        return {
+            "type": "quotation_card",
+            "selection_ref": ref,
+            "resource_id": str(rid) if rid is not None else None,
+            "title": title,
+            "subtitle": " · ".join(sub_parts) if sub_parts else None,
+            "status": _str_or_none(row.get("status")),
+            "price_vnd": _int_or_none(row.get("totalDueAfterCredit"))
+            or _int_or_none(row.get("itemsTotal")),
+        }
+
     return None
+
+
+def build_saved_address_blocks(
+    addresses: list[dict[str, Any]], *, limit: int = 6
+) -> list[dict[str, Any]]:
+    """Deterministically build saved_address_choice cards from authenticated customer addresses."""
+    blocks: list[dict[str, Any]] = []
+    for row in addresses:
+        if len(blocks) >= limit:
+            break
+        raw_id = _str_or_none(row.get("id"))
+        if raw_id is None:
+            continue
+        title = (
+            _str_or_none(row.get("label"))
+            or _str_or_none(row.get("recipientName"))
+            or "Địa chỉ đã lưu"
+        )
+        area_parts = [
+            p
+            for p in (
+                _str_or_none(row.get("wardName")),
+                _str_or_none(row.get("provinceName")),
+            )
+            if p
+        ]
+        subtitle = ", ".join(area_parts) if area_parts else None
+        is_default = row.get("defaultShipping") is True
+        blocks.append(
+            {
+                "type": "saved_address_choice",
+                "resource_id": raw_id,
+                "title": title,
+                "subtitle": subtitle,
+                "status": "DEFAULT" if is_default else None,
+            }
+        )
+    return blocks

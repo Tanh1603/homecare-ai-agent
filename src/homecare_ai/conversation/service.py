@@ -10,8 +10,15 @@ from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.models import Model
 
 from homecare_ai.agents.context import HomeCareContext
-from homecare_ai.agents.outputs import Mode, Reply, ReplyPlan, build_ui_blocks
+from homecare_ai.agents.outputs import (
+    Mode,
+    Reply,
+    ReplyPlan,
+    build_saved_address_blocks,
+    build_ui_blocks,
+)
 from homecare_ai.agents.runtime import TurnResult, build_agent, run_turn
+from homecare_ai.clients.homecare.errors import ReadStatus
 from homecare_ai.config import Settings
 from homecare_ai.conversation.repository import (
     ClaimStatus,
@@ -26,6 +33,8 @@ from homecare_ai.conversation.schemas import (
     ConversationMessagesView,
     ConversationView,
     MessageTurnView,
+    StudyTelemetryAck,
+    StudyTelemetryEventInput,
     TurnInput,
     TurnView,
     UiBlock,
@@ -62,6 +71,14 @@ class ConversationService:
     async def create(self, owner_id: str, condition: Condition) -> ConversationView:
         row = await asyncio.to_thread(self._store.create, owner_id, condition)
         return _to_conversation_view(row)
+
+    async def record_study_events(
+        self, owner_id: str, events: list[StudyTelemetryEventInput]
+    ) -> StudyTelemetryAck:
+        accepted = await asyncio.to_thread(
+            self._store.record_study_events, owner_id, events
+        )
+        return StudyTelemetryAck(accepted=accepted)
 
     async def list_conversations(
         self, owner_id: str, limit: int = 20
@@ -184,6 +201,10 @@ class ConversationService:
             reads.refs,
             owner_id,
         )
+        if not ui_blocks and "saved_address" in result.reply.requested_fields:
+            listed = await reads.clients.household.list_addresses()
+            if listed.status is ReadStatus.OK and listed.data:
+                ui_blocks = build_saved_address_blocks(listed.data)
         prepared = {
             "source_text": bound_reply(result.reply.text),
             "reply_kind": result.reply.kind,
@@ -334,6 +355,10 @@ class ConversationService:
             reads.refs,
             owner_id,
         )
+        if not ui_blocks and "saved_address" in result.reply.requested_fields:
+            listed = await reads.clients.household.list_addresses()
+            if listed.status is ReadStatus.OK and listed.data:
+                ui_blocks = build_saved_address_blocks(listed.data)
         reply_meta: dict[str, Any] = {
             "kind": result.reply.kind,
             "requested_fields": list(result.reply.requested_fields),
