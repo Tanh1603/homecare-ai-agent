@@ -125,10 +125,6 @@ async def run_worker(settings: Settings) -> None:
     queue = await declare_run_queue(channel)
     worker_id = str(uuid4())
 
-    async def writer(source: str) -> AsyncIterator[str]:
-        async for delta in stream_direct_verified_reply(source):
-            yield delta
-
     publisher = asyncio.create_task(_publish_loop(store, channel))
     try:
         async with queue.iterator() as messages:
@@ -144,7 +140,7 @@ async def run_worker(settings: Settings) -> None:
                         events,
                         run_id,
                         worker_id,
-                        writer,
+                        stream_direct_verified_reply,
                         lease_seconds=int(settings.llm_timeout_seconds) + 60,
                     )
     finally:
