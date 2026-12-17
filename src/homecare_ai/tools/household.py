@@ -1,11 +1,14 @@
 """Model-facing device, care-history, and warranty reads."""
 
+from datetime import datetime
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from pydantic_ai import RunContext
 
 from homecare_ai.agents.context import HomeCareContext
+from homecare_ai.agents.maintenance_planner import build_multi_device_plan
 from homecare_ai.clients.homecare.errors import ReadStatus
 from homecare_ai.tools.evidence import (
     ReadResult,
@@ -182,6 +185,98 @@ async def get_maintenance_schedules(
         }
 
     return ctx.deps.record(project_page(result, "maintenance_schedules", project))
+
+
+def _project_schedule(
+    item: Any, device_ref: str, ctx: RunContext[HomeCareContext]
+) -> dict[str, Any] | None:
+    if not isinstance(item, dict):
+        return None
+    raw_id = optional_text(item.get("id"))
+    schedule_ref = None
+    if raw_id is not None:
+        schedule_ref = ctx.deps.refs.issue(
+            ResourceType.MAINTENANCE_SCHEDULE, UUID(raw_id)
+        )
+    return {
+        "ref": schedule_ref,
+        "deviceRef": device_ref,
+        "title": optional_text(item.get("title")),
+        "cadenceMonths": optional_int(item.get("cadenceMonths")),
+        "dueOn": optional_text(item.get("dueOn")),
+        "status": optional_text(item.get("status")),
+    }
+
+
+async def plan_multi_device_maintenance(
+    ctx: RunContext[HomeCareContext],
+    horizon_months: int = 6,
+) -> str:
+    """Build a deterministic prioritized maintenance plan across all active owned devices."""
+    if not (1 <= horizon_months <= 24):
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "maintenance_plan"))
+    dev_res = await ctx.deps.clients.household.list_devices(1, 20, "ACTIVE")
+    if dev_res.status is not ReadStatus.OK:
+        return ctx.deps.record(
+            ReadResult(dev_res.status, "maintenance_plan", trace_id=dev_res.trace_id)
+        )
+    devices_page = project_page(dev_res, "devices", lambda item: _device(item, ctx))
+    devices = list(devices_page.items)
+    if not devices:
+        return ctx.deps.record(ReadResult(ReadStatus.EMPTY, "maintenance_plan"))
+
+    schedules_by_device: dict[str, list[dict[str, Any]]] = {}
+    last_care_by_device: dict[str, str] = {}
+    for dev in devices:
+        dev_ref = str(dev["ref"])
+        dev_id = ctx.deps.refs.resolve(
+            dev_ref, ResourceType.DEVICE, ctx.deps.refs.actor_id
+        )
+        if dev_id is None:
+            continue
+        sched_res = await ctx.deps.clients.household.list_maintenance_schedules(
+            dev_id, 1, 20
+        )
+        if sched_res.status is ReadStatus.OK and sched_res.data is not None:
+            raw_items = getattr(sched_res.data, "items", sched_res.data)
+            if isinstance(raw_items, list):
+                projected = [
+                    p
+                    for item in raw_items
+                    if (p := _project_schedule(item, dev_ref, ctx)) is not None
+                ]
+                if projected:
+                    schedules_by_device[dev_ref] = projected
+                    continue
+        care_res = await ctx.deps.clients.household.list_care_history(dev_id, 1, 1)
+        if care_res.status is ReadStatus.OK and care_res.data is not None:
+            care_items = getattr(care_res.data, "items", care_res.data)
+            if (
+                isinstance(care_items, list)
+                and care_items
+                and isinstance(care_items[0], dict)
+            ):
+                occ = optional_text(
+                    care_items[0].get("occurredAt") or care_items[0].get("performedAt")
+                )
+                if occ:
+                    last_care_by_device[dev_ref] = occ[:10]
+
+    today_vn = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).date()
+    plan_items = build_multi_device_plan(
+        devices, schedules_by_device, today=today_vn, horizon_months=horizon_months
+    )
+    for item in plan_items:
+        dref = str(item.get("device_ref") or "")
+        if item.get("missing_information") and dref in last_care_by_device:
+            item["reason"] = (
+                f"Lần chăm sóc gần nhất: {last_care_by_device[dref]}. {item['reason']}"
+            )
+    if not plan_items:
+        return ctx.deps.record(ReadResult(ReadStatus.EMPTY, "maintenance_plan"))
+    return ctx.deps.record(
+        ReadResult(ReadStatus.OK, "maintenance_plan", tuple(plan_items))
+    )
 
 
 DEVICE_TOOLS = [

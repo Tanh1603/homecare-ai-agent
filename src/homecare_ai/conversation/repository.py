@@ -49,8 +49,10 @@ def turn_fingerprint(
     selection_kind: str | None = None,
     selected_ref: str | None = None,
     control_action: str | None = None,
+    image_sha256: str | None = None,
+    image_mime_type: str | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "prompt": prompt,
         "address_id": str(address_id) if address_id is not None else None,
         "turn_type": turn_type,
@@ -58,6 +60,9 @@ def turn_fingerprint(
         "selected_ref": selected_ref,
         "control_action": control_action,
     }
+    if image_sha256 is not None:
+        payload["image_sha256"] = image_sha256
+        payload["image_mime_type"] = image_mime_type
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -355,8 +360,10 @@ class ConversationStore:
         conversation_id: UUID,
         turn: TurnInput,
         prepared_context: dict[str, Any],
+        *,
+        fingerprint: str | None = None,
     ) -> tuple[ClaimStatus, TurnRow | None]:
-        fingerprint = turn_fingerprint(
+        resolved_fp = fingerprint or turn_fingerprint(
             turn.message.strip(),
             turn.address_id,
             turn_type=turn.turn_type,
@@ -371,7 +378,7 @@ class ConversationStore:
             turn.expected_version,
             turn.message.strip(),
             address_id=turn.address_id,
-            fingerprint=fingerprint,
+            fingerprint=resolved_fp,
             new_task=turn.new_task,
             lease_seconds=900,
             queued=True,
@@ -445,7 +452,14 @@ class ConversationStore:
             session.expunge(row)
             return row
 
-    def finish_run(self, run_id: UUID, worker_id: str, reply: str) -> bool:
+    def finish_run(
+        self,
+        run_id: UUID,
+        worker_id: str,
+        reply: str,
+        *,
+        prepared_override: dict[str, Any] | None = None,
+    ) -> bool:
         with self._sessions.begin() as session:
             row = session.scalar(
                 select(TurnRow).where(TurnRow.id == str(run_id)).with_for_update()
@@ -462,7 +476,11 @@ class ConversationStore:
                 return False
             now = datetime.now(UTC)
             row.reply = bound_reply(reply)
-            prepared = row.prepared_context or {}
+            prepared = (
+                prepared_override
+                if prepared_override is not None
+                else (row.prepared_context or {})
+            )
             row.reply_meta = {
                 "kind": prepared.get("reply_kind"),
                 "requested_fields": prepared.get("requested_fields", []),

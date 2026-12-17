@@ -3,20 +3,152 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
+from typing import Any
 from uuid import UUID, uuid4
 
 import aio_pika
+import httpx
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_ai.models import Model
 from redis.asyncio import Redis
 
+from homecare_ai.agents.context import HomeCareContext
+from homecare_ai.agents.model import create_model
+from homecare_ai.agents.outputs import ReplyPlan
+from homecare_ai.agents.runtime import build_agent, run_turn
 from homecare_ai.agents.streaming_reply import stream_direct_verified_reply
+from homecare_ai.clients.homecare import ConfirmedArea, HomeCareClient, HomeCareClients
 from homecare_ai.config import Settings, get_settings
-from homecare_ai.conversation.repository import ConversationStore
+from homecare_ai.conversation.repository import ConversationStore, bound_reply
+from homecare_ai.conversation.service import _build_turn_ui_blocks
 from homecare_ai.database import create_session_factory
+from homecare_ai.observability import correlation_scope
 from homecare_ai.queue import declare_run_queue, publish_pending_runs
-from homecare_ai.stream import RunEventStream
+from homecare_ai.stream import RunEventStream, RunHandoffStore
+from homecare_ai.tools.references import ReferenceRegistry
 
 logger = logging.getLogger(__name__)
 ReplyWriter = Callable[[str], AsyncIterator[str]]
+
+
+async def _prepare_pending_run(
+    store: ConversationStore,
+    events: RunEventStream,
+    run_id: UUID,
+    prepared: dict[str, Any],
+    *,
+    settings: Settings,
+    model: Model,
+    gateway_http: httpx.AsyncClient,
+    handoff_store: RunHandoffStore,
+    agent: Agent[HomeCareContext, ReplyPlan] | None = None,
+) -> dict[str, Any] | None:
+    handoff_id = UUID(str(prepared["handoff_id"]))
+    handoff = await handoff_store.pop(handoff_id)
+    if handoff is None:
+        logger.warning("Run handoff expired or missing run_id=%s", run_id)
+        return None
+    owner_id = str(prepared["owner_id"])
+    conversation_id = UUID(str(prepared["conversation_id"]))
+    model_prompt = str(prepared["model_prompt"])
+    correlation_id = prepared.get("correlation_id")
+    has_image = bool(prepared.get("has_image"))
+
+    conversation = await asyncio.to_thread(store.get, owner_id, conversation_id)
+    if conversation is None:
+        return None
+    history = await asyncio.to_thread(store.history, owner_id, conversation_id, 8)
+    prior_usage = await asyncio.to_thread(
+        store.sum_usage, owner_id, conversation_id, conversation.active_task_id
+    )
+
+    headers = {"Authorization": f"Bearer {handoff.access_token}"}
+    if isinstance(correlation_id, str) and correlation_id:
+        headers["X-Correlation-Id"] = correlation_id
+    clients = HomeCareClients(
+        HomeCareClient(
+            gateway_http, read_limit=settings.ai_gateway_read_limit, headers=headers
+        )
+    )
+    raw_area = prepared.get("confirmed_area")
+    confirmed_area = (
+        ConfirmedArea(
+            province_code=str(raw_area["province_code"]),
+            ward_code=str(raw_area["ward_code"]),
+        )
+        if isinstance(raw_area, dict)
+        and raw_area.get("province_code")
+        and raw_area.get("ward_code")
+        else None
+    )
+    refs = ReferenceRegistry(owner_id)
+    refs.load_snapshot(conversation.issued_refs)
+
+    pending_status_tasks: list[asyncio.Task[Any]] = []
+    loop = asyncio.get_running_loop()
+
+    def _emit_status(step: str, label: str) -> None:
+        pending_status_tasks.append(
+            loop.create_task(
+                events.append(
+                    run_id,
+                    "status",
+                    {"status": "RUNNING", "step": step, "label": label},
+                )
+            )
+        )
+
+    reads = HomeCareContext(
+        clients,
+        refs,
+        confirmed_area=confirmed_area,
+        prior_usage=dict(prior_usage),
+        on_status=_emit_status,
+    )
+    init_label = (
+        "Đang phân tích hình ảnh & yêu cầu…" if has_image else "Đang phân tích yêu cầu…"
+    )
+    await events.append(
+        run_id, "status", {"status": "RUNNING", "step": "thinking", "label": init_label}
+    )
+
+    cid = correlation_id if isinstance(correlation_id, str) else None
+    with correlation_scope(cid):
+        result = await run_turn(
+            settings,
+            model,
+            reads,
+            model_prompt,
+            ModelMessagesTypeAdapter.validate_python(history or []),
+            agent=agent,
+            prior_usage=prior_usage,
+            image_content=handoff.image_content,
+        )
+        if pending_status_tasks:
+            await asyncio.gather(*pending_status_tasks, return_exceptions=True)
+        if result.failed or result.plan is None:
+            return None
+        await events.append(
+            run_id,
+            "status",
+            {
+                "status": "RUNNING",
+                "step": "rendering",
+                "label": "Đang tổng hợp phản hồi…",
+            },
+        )
+        ui_blocks = await _build_turn_ui_blocks(result, reads, owner_id)
+    return {
+        "source_text": bound_reply(result.reply.text),
+        "reply_kind": result.reply.kind,
+        "requested_fields": list(result.reply.requested_fields),
+        "evidence_refs": list(result.reply.evidence_refs),
+        "ui_blocks": ui_blocks,
+        "usage": result.usage,
+        "message_history": result.message_history,
+        "issued_refs": reads.refs.export(),
+    }
 
 
 async def process_run(
@@ -27,19 +159,55 @@ async def process_run(
     writer: ReplyWriter,
     *,
     lease_seconds: int = 240,
+    settings: Settings | None = None,
+    model: Model | None = None,
+    gateway_http: httpx.AsyncClient | None = None,
+    handoff_store: RunHandoffStore | None = None,
+    agent: Agent[HomeCareContext, ReplyPlan] | None = None,
 ) -> None:
     row = await asyncio.to_thread(store.claim_run, run_id, worker_id, lease_seconds)
     if row is None:
         return  # Duplicate delivery, cancelled run, or prior worker ownership.
-    prepared = row.prepared_context or {}
-    source = prepared.get("source_text")
-    if not isinstance(source, str) or not source or len(source) > 12000:
-        await asyncio.to_thread(store.stop_run, run_id, worker_id, cancelled=False)
-        await events.append(run_id, "error", {"status": "FAILED"})
-        return
+    prepared: dict[str, Any] = dict(row.prepared_context or {})
+    prepared_override: dict[str, Any] | None = None
     accumulated = ""
     try:
-        await events.append(run_id, "status", {"status": "RUNNING"})
+        if prepared.get("pending") is True:
+            if (
+                settings is None
+                or model is None
+                or gateway_http is None
+                or handoff_store is None
+            ):
+                raise RuntimeError("worker async inference dependencies not configured")
+            resolved = await _prepare_pending_run(
+                store,
+                events,
+                run_id,
+                prepared,
+                settings=settings,
+                model=model,
+                gateway_http=gateway_http,
+                handoff_store=handoff_store,
+                agent=agent,
+            )
+            if resolved is None:
+                await asyncio.to_thread(
+                    store.stop_run, run_id, worker_id, cancelled=False
+                )
+                await events.append(run_id, "error", {"status": "FAILED"})
+                return
+            prepared = resolved
+            prepared_override = resolved
+        else:
+            await events.append(run_id, "status", {"status": "RUNNING"})
+
+        source = prepared.get("source_text")
+        if not isinstance(source, str) or not source or len(source) > 12000:
+            await asyncio.to_thread(store.stop_run, run_id, worker_id, cancelled=False)
+            await events.append(run_id, "error", {"status": "FAILED"})
+            return
+
         async for delta in writer(source):
             if await asyncio.to_thread(store.is_cancel_requested, run_id, worker_id):
                 await asyncio.to_thread(
@@ -62,7 +230,13 @@ async def process_run(
                 accumulated += delta
         if accumulated != source:
             raise ValueError("incomplete model output")
-        if await asyncio.to_thread(store.finish_run, run_id, worker_id, accumulated):
+        if await asyncio.to_thread(
+            store.finish_run,
+            run_id,
+            worker_id,
+            accumulated,
+            prepared_override=prepared_override,
+        ):
             done_payload: dict[str, object] = {
                 "status": "COMPLETED",
                 "run_id": str(run_id),
@@ -111,7 +285,7 @@ async def _publish_loop(
             logger.warning(
                 "Run outbox publication failed error_type=%s", type(exc).__name__
             )
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.2)
 
 
 async def run_worker(settings: Settings) -> None:
@@ -119,6 +293,26 @@ async def run_worker(settings: Settings) -> None:
     store = ConversationStore(sessions)
     redis = Redis.from_url(settings.ai_redis_url, decode_responses=False)
     events = RunEventStream(redis)
+    gateway_http = httpx.AsyncClient(
+        base_url=str(settings.ai_gateway_url).rstrip("/"),
+        timeout=settings.ai_gateway_timeout_seconds,
+    )
+    model = create_model(settings)
+    agent = build_agent(settings, model)
+    gateway_secret = (
+        settings.ai_gateway_secret.get_secret_value().strip()
+        if settings.ai_gateway_secret is not None
+        else ""
+    )
+    handoff_store = (
+        RunHandoffStore(
+            redis,
+            gateway_secret,
+            ttl_seconds=min(300, int(settings.llm_timeout_seconds) + 60),
+        )
+        if gateway_secret
+        else None
+    )
     rabbit = await aio_pika.connect_robust(settings.ai_rabbitmq_url)
     channel = await rabbit.channel(publisher_confirms=True)
     await channel.set_qos(prefetch_count=1)
@@ -142,10 +336,16 @@ async def run_worker(settings: Settings) -> None:
                         worker_id,
                         stream_direct_verified_reply,
                         lease_seconds=int(settings.llm_timeout_seconds) + 60,
+                        settings=settings,
+                        model=model,
+                        gateway_http=gateway_http,
+                        handoff_store=handoff_store,
+                        agent=agent,
                     )
     finally:
         publisher.cancel()
         await asyncio.gather(publisher, return_exceptions=True)
+        await gateway_http.aclose()
         await rabbit.close()
         await redis.aclose()
         engine.dispose()

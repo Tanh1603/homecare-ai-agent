@@ -132,6 +132,7 @@ LABELS = {
     "care_history": "Lịch sử chăm sóc",
     "warranties": "Hồ sơ bảo hành",
     "maintenance_schedules": "Lịch bảo dưỡng định kỳ",
+    "maintenance_plan": "Kế hoạch bảo dưỡng",
     "services": "Dịch vụ",
     "eligible_services": "Dịch vụ phù hợp khu vực",
     "requests": "Yêu cầu dịch vụ",
@@ -356,7 +357,35 @@ def _format_product_row(row: dict[str, object]) -> str | None:
     )
 
 
+def _format_maintenance_plan_row(row: dict[str, object]) -> str | None:
+    title = _str_or_none(row.get("title"))
+    device_name = _str_or_none(row.get("device_name"))
+    if not title and not device_name:
+        return None
+    priority_map = {"HIGH": "Ưu tiên cao", "MEDIUM": "Trung bình", "LOW": "Thấp"}
+    priority = priority_map.get(str(row.get("priority") or "").upper())
+    parts = [title or device_name or "Bảo dưỡng"]
+    if device_name and device_name not in parts[0]:
+        parts.append(device_name)
+    if priority:
+        parts.append(priority)
+    due_on = _str_or_none(row.get("proposed_due_on"))
+    if due_on:
+        parts.append(f"Hạn: {due_on}")
+    cadence = _int_or_none(row.get("cadence_months"))
+    if cadence is not None:
+        parts.append(f"Chu kỳ: {cadence} tháng")
+    reason = _str_or_none(row.get("reason"))
+    if reason:
+        parts.append(reason)
+    return " · ".join(parts)
+
+
 def _format_natural_row(operation: str, row: dict[str, object]) -> str:
+    if operation == "maintenance_plan":
+        rendered = _format_maintenance_plan_row(row)
+        if rendered:
+            return rendered
     if operation in {"services", "eligible_services"}:
         rendered = _format_service_row(row)
         if rendered:
@@ -366,6 +395,32 @@ def _format_natural_row(operation: str, row: dict[str, object]) -> str:
         if rendered:
             return rendered
     return _format_fields(row)
+
+
+def _format_diagnostic_text(assessment: DiagnosticAssessment) -> str:
+    """Render a grounded Vietnamese summary from a structured DiagnosticAssessment."""
+    parts: list[str] = ["Đánh giá sơ bộ thiết bị"]
+    obs = [o.strip() for o in assessment.observations if o.strip()]
+    causes = [c.strip() for c in assessment.possible_causes if c.strip()]
+    missing = [m.strip() for m in assessment.missing_information if m.strip()]
+    if obs:
+        parts.append("• Quan sát: " + "; ".join(obs))
+    if causes:
+        parts.append("• Nguyên nhân có thể: " + "; ".join(causes))
+    if assessment.uncertainty:
+        unc_map = {"low": "Thấp", "medium": "Trung bình", "high": "Cao"}
+        parts.append(
+            f"• Mức độ chưa chắc chắn: {unc_map.get(assessment.uncertainty, assessment.uncertainty)}"
+        )
+    if missing:
+        parts.append("• Thông tin cần bổ sung: " + "; ".join(missing))
+    next_step = _str_or_none(assessment.recommended_next_step)
+    if next_step:
+        parts.append(f"• Bước tiếp theo gợi ý: {next_step}")
+    parts.append(
+        "Đây là đánh giá sơ bộ, không thay thế kiểm tra trực tiếp của kỹ thuật viên."
+    )
+    return "\n".join(parts)
 
 
 def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
@@ -413,7 +468,22 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
             text="Mình chưa đủ thông tin đáng tin cậy để trả lời hoặc thực hiện yêu cầu này.",
             presentation_intent=plan.presentation_intent,
         )
+    diag_block = (
+        build_diagnostic_block(plan.diagnostic_assessment)
+        if plan.diagnostic_assessment is not None
+        else None
+    )
     if not refs:
+        if (
+            plan.kind == "answer"
+            and plan.diagnostic_assessment is not None
+            and diag_block is not None
+        ):
+            return Reply(
+                kind="answer",
+                text=_format_diagnostic_text(plan.diagnostic_assessment),
+                presentation_intent=plan.presentation_intent or "next_step",
+            )
         raise ValueError(f"{plan.kind} requires evidence")
     statuses = [evidence[ref].status for ref in refs]
     if all(status in {"UNAVAILABLE", "REAUTH_REQUIRED"} for status in statuses):
@@ -438,8 +508,21 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
         )
     if plan.kind == "no_match":
         raise ValueError("no_match requires confirmed empty evidence")
+    if (
+        plan.kind == "answer"
+        and plan.diagnostic_assessment is not None
+        and diag_block is not None
+        and all(status in {"INVALID", "INACCESSIBLE"} for status in statuses)
+    ):
+        return Reply(
+            kind="answer",
+            text=_format_diagnostic_text(plan.diagnostic_assessment),
+            presentation_intent=plan.presentation_intent or "next_step",
+        )
     effective_kind = plan.kind
     blocks: list[str] = []
+    if plan.diagnostic_assessment is not None and diag_block is not None:
+        blocks.append(_format_diagnostic_text(plan.diagnostic_assessment))
     if plan.presentation_intent and plan.presentation_intent in _INTENT_LEAD_INS:
         blocks.append(_INTENT_LEAD_INS[plan.presentation_intent])
     has_actionable_catalog = False
@@ -787,6 +870,38 @@ def _row_to_ui_block(
             "subtitle": " · ".join(sub_parts) if sub_parts else None,
             "status": _str_or_none(row.get("status")),
             "price_vnd": _int_or_none(row.get("totalDueAfterCredit")),
+        }
+
+    if operation == "maintenance_plan":
+        title = _str_or_none(row.get("title"))
+        device_ref = _str_or_none(row.get("device_ref"))
+        if not title or device_ref is None:
+            return None
+        dev_id = registry.resolve(device_ref, ResourceType.DEVICE, actor_id)
+        if dev_id is None:
+            return None
+        sched_ref = _str_or_none(row.get("schedule_ref"))
+        sched_id = (
+            registry.resolve(sched_ref, ResourceType.MAINTENANCE_SCHEDULE, actor_id)
+            if sched_ref is not None
+            else None
+        )
+        missing_info = (
+            ["Cần chọn ngày đến hạn và chu kỳ"]
+            if row.get("missing_information") is True
+            else []
+        )
+        return {
+            "type": "maintenance_plan",
+            "title": title,
+            "device_id": str(dev_id),
+            "device_label": _str_or_none(row.get("device_name")),
+            "resource_id": str(sched_id) if sched_id is not None else None,
+            "subtitle": _str_or_none(row.get("reason")),
+            "status": _str_or_none(row.get("priority")),
+            "due_on": _str_or_none(row.get("proposed_due_on")),
+            "cadence_months": _int_or_none(row.get("cadence_months")),
+            "missing_information": missing_info,
         }
 
     return None

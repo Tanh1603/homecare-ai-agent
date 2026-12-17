@@ -6,7 +6,7 @@ Phase 02 is owner-approved, including Booking-owned execution, constrained actor
 
 - Java owns domain rules, authorization, eligibility and transactions. Android sends customer approval directly to Java for the exact action. AI resumes by approved action ID using scoped identity. Credentials stay outside model context.
 - Preserve Service-First intake and independent Manual operation. Fresh Manual tasks remain available during AI outages. Duplicate submission of an unresolved task requires the original Java outcome to be checked.
-- Assign B/C/D using trusted application or research configuration. Share contracts, policies, data, model and accounting. C/D vary only by worker role instructions.
+- Run the fixed production `multi_agent_1x3` architecture (1 Orchestrator + 3 Specialist Agents). Share contracts, policies, data, model, and accounting; evaluate one formal usability study (`MANUAL` vs `AI_ASSISTED`).
 - Use the isolated real HomeCare backend and authoritative persisted results for the thesis. Label sandbox results as development evidence. Protect credentials and personal data and preserve reproducibility.
 - Plan the smallest vertical slice, write a failing behavior check before runtime changes and verify at the affected boundary. Cite actual results. Follow the [engineering conventions](docs/engineering/conventions.md).
 
@@ -21,7 +21,7 @@ Phase 02 is owner-approved, including Booking-owned execution, constrained actor
 
 ### SOLID
 - **Single Responsibility (S)**: Separate FastAPI HTTP/SSE routers, run/worker orchestration, Pydantic AI agents/prompts, Java API tool adapters (HTTPX), deterministic policy guards, and storage repositories (PostgreSQL, Redis Streams, RabbitMQ). Never place domain mutations or raw SQL inside routers or prompt builders.
-- **Open/Closed (O)**: Keep shared runtime, tools, policies, data contracts, and accounting invariant across experiment conditions B/C/D; vary C/D strictly through trusted worker-role instruction manifests.
+- **Open/Closed (O)**: Keep shared runtime, tools, policies, data contracts, and accounting invariant across the fixed `multi_agent_1x3` specialists; vary specialist behavior strictly through typed tool grants and instruction specs.
 - **Liskov Substitution (L)**: Typed Pydantic request/response/tool contracts and test fakes must preserve real error, timeout, and denial semantics at HTTP and model boundaries.
 - **Interface Segregation (I)**: Pass minimal scoped dependencies and sanitized context to each tool and agent. Never expose raw credentials, full JWT claims, or unrelated clients to model context.
 - **Dependency Inversion (D)**: Use FastAPI dependency injection and typed adapter boundaries for Java APIs, PostgreSQL, Redis, and RabbitMQ. Never access HomeCare Java service databases directly.

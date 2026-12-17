@@ -262,7 +262,14 @@ async def create_run(
             ReferenceRegistry(actor.subject),
             confirmed_area=confirmed_area,
         )
-        run = await service.enqueue_turn(actor.subject, conversation_id, turn, deps)
+        run = await service.enqueue_turn(
+            actor.subject,
+            conversation_id,
+            turn,
+            deps,
+            access_token=actor.access_token,
+            correlation_id=current_correlation_id(),
+        )
     except LookupError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except ValueError as exc:
@@ -404,7 +411,7 @@ async def stream_run(
         while True:
             if await request.is_disconnected():
                 return
-            batch = await events.read_after(run_id, current, block_ms=10000)
+            batch = await events.read_after(run_id, current, block_ms=3000)
             for event in batch:
                 current = event.id
                 yield _sse_event(event)

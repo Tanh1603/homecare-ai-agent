@@ -553,17 +553,30 @@ def test_deterministic_maintenance_planner_and_image_validation() -> None:
     assert plan[1]["missing_information"] is True
     assert plan[1]["cadence_months"] is None
 
-    # Valid PNG accepted; spoofed MIME rejected
-    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    # Valid 1x1 PNG accepted; corrupt header-only PNG & spoofed MIME rejected
+    valid_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    png_bytes = base64.b64decode(valid_png_b64)
     ok_turn = TurnInput(
         message_id=uuid4(),
         expected_version=0,
         message="Kiểm tra ảnh máy lạnh",
-        image_base64=base64.b64encode(png_bytes).decode("ascii"),
+        image_base64=valid_png_b64,
         image_mime_type="image/png",
     )
     decoded = _decode_image_attachment(ok_turn)
     assert decoded == (png_bytes, "image/png")
+
+    corrupt_png = TurnInput(
+        message_id=uuid4(),
+        expected_version=0,
+        message="Ảnh hỏng",
+        image_base64=base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode(
+            "ascii"
+        ),
+        image_mime_type="image/png",
+    )
+    with pytest.raises(ValueError, match="corrupt|incomplete"):
+        _decode_image_attachment(corrupt_png)
 
     bad_turn = TurnInput(
         message_id=uuid4(),
@@ -587,3 +600,386 @@ def test_deterministic_maintenance_planner_and_image_validation() -> None:
     )
     assert diag is not None
     assert diag["type"] == "diagnostic_card"
+
+
+def test_image_fingerprint_conflict_and_history_stripping() -> None:
+    import asyncio
+    import base64
+    from uuid import UUID
+
+    from homecare_ai.agents.runtime import _strip_binary_parts
+    from homecare_ai.conversation.repository import turn_fingerprint
+    from homecare_ai.conversation.service import _decode_image_attachment, _fingerprint
+
+    png_a = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    # Second valid 1x1 white PNG (different pixels/SHA-256)
+    png_b = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+    mid = uuid4()
+    t_a = TurnInput(
+        message_id=mid,
+        expected_version=0,
+        message="Kiểm tra ảnh",
+        image_base64=png_a,
+        image_mime_type="image/png",
+    )
+    t_b = TurnInput(
+        message_id=mid,
+        expected_version=0,
+        message="Kiểm tra ảnh",
+        image_base64=png_b,
+        image_mime_type="image/png",
+    )
+    fp_a = _fingerprint(t_a, "Kiểm tra ảnh", _decode_image_attachment(t_a))
+    fp_b = _fingerprint(t_b, "Kiểm tra ảnh", _decode_image_attachment(t_b))
+    fp_text = turn_fingerprint("Kiểm tra ảnh")
+    assert fp_a != fp_b
+    assert fp_a != fp_text
+
+    # Same message_id + different image triggers CONFLICT in ConversationStore
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    store = ConversationStore(sessionmaker(bind=engine))
+    conv = store.create("owner-img")
+    from homecare_ai.conversation.repository import ClaimStatus
+
+    st1, _ = store.claim(
+        "owner-img", UUID(conv.id), mid, 0, "Kiểm tra ảnh", fingerprint=fp_a
+    )
+    assert st1 is ClaimStatus.CLAIMED
+    st2, _ = store.claim(
+        "owner-img", UUID(conv.id), mid, 0, "Kiểm tra ảnh", fingerprint=fp_b
+    )
+    assert st2 is ClaimStatus.CONFLICT
+    st3, _ = store.claim(
+        "owner-img", UUID(conv.id), mid, 0, "Kiểm tra ảnh", fingerprint=fp_a
+    )
+    assert st3 is ClaimStatus.REPLAY
+
+    # Binary parts stripped while keeping text context
+    raw_hist = [
+        {
+            "kind": "request",
+            "parts": [
+                {
+                    "part_kind": "user-prompt",
+                    "content": [
+                        "Máy lạnh rò nước",
+                        {
+                            "kind": "binary",
+                            "data": base64.b64encode(b"x").decode(),
+                            "media_type": "image/png",
+                        },
+                    ],
+                }
+            ],
+        }
+    ]
+    cleaned = _strip_binary_parts(raw_hist)
+    assert "binary" not in str(cleaned)
+    assert "Máy lạnh rò nước" in str(cleaned)
+    assert "không lưu dữ liệu nhị phân" in str(cleaned)
+    _ = asyncio
+
+
+def test_diagnostic_agent_receives_image_directly_and_context_clears() -> None:
+    import asyncio
+    import base64
+    from unittest.mock import patch
+
+    from pydantic_ai import BinaryContent
+    from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from homecare_ai.agents.runtime import run_turn
+
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    seen_specialist_prompts: list[object] = []
+
+    def orchestrator_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.function_tools and any(
+            t.name == "delegate_diagnostic" for t in info.function_tools
+        ):
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="delegate_diagnostic",
+                            args={"question": "Phân tích ảnh máy lạnh"},
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "kind": "clarification",
+                            "requested_fields": ["symptoms"],
+                        },
+                    )
+                ]
+            )
+        # Specialist call
+        seen_specialist_prompts.append(messages[0].parts[0].content)  # type: ignore[union-attr]
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "status": "ok",
+                        "summary_vi": "Đã nhận ảnh và phân tích sơ bộ.",
+                    },
+                )
+            ]
+        )
+
+    settings_kwargs: dict[str, Any] = {"_env_file": None}
+    s = Settings(**settings_kwargs)
+    reads = HomeCareContext(
+        HomeCareClients(HomeCareClient(httpx.AsyncClient(base_url="http://test"))),
+        ReferenceRegistry("owner-diag"),
+    )
+    _ = patch
+    res = asyncio.run(
+        run_turn(
+            s,
+            FunctionModel(orchestrator_fn),
+            reads,
+            "Kiểm tra ảnh",
+            [],
+            image_content=(png_bytes, "image/png"),
+        )
+    )
+    assert not res.failed
+    assert reads.image_content is None  # cleared in finally
+    assert len(seen_specialist_prompts) == 1
+    content = seen_specialist_prompts[0]
+    assert isinstance(content, list)
+    assert any(
+        isinstance(part, BinaryContent) and part.media_type == "image/png"
+        for part in content
+    )
+    assert res.message_history is not None
+    assert "iVBORw0KGgo" not in str(res.message_history)
+
+
+def test_plan_multi_device_maintenance_tool_and_ui_blocks() -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from homecare_ai.clients.homecare.client import GatewayResult
+    from homecare_ai.clients.homecare.schemas import PageData, PageMetadata
+    from homecare_ai.tools.household import plan_multi_device_maintenance
+
+    actor = "owner-plan"
+    dev1 = uuid4()
+    dev2 = uuid4()
+    sched1 = uuid4()
+    registry = ReferenceRegistry(actor)
+    clients = HomeCareClients(HomeCareClient(httpx.AsyncClient(base_url="http://test")))
+    page_meta = PageMetadata(page=1, size=20, totalItems=2, totalPages=1)
+    clients.household.list_devices = AsyncMock(
+        return_value=GatewayResult(
+            ReadStatus.OK,
+            data=PageData(
+                items=[
+                    {"id": str(dev1), "name": "Máy lạnh Daikin", "status": "ACTIVE"},
+                    {"id": str(dev2), "name": "Máy giặt LG", "status": "ACTIVE"},
+                ],
+                pagination=page_meta,
+            ),
+        )
+    )
+    clients.household.list_maintenance_schedules = AsyncMock(
+        side_effect=[
+            GatewayResult(
+                ReadStatus.OK,
+                data=PageData(
+                    items=[
+                        {
+                            "id": str(sched1),
+                            "title": "Vệ sinh lưới lọc",
+                            "dueOn": "2026-12-10",
+                            "cadenceMonths": 3,
+                            "status": "SCHEDULED",
+                        }
+                    ],
+                    pagination=page_meta,
+                ),
+            ),
+            GatewayResult(ReadStatus.OK, data=PageData(items=[], pagination=page_meta)),
+        ]
+    )
+    clients.household.list_care_history = AsyncMock(
+        return_value=GatewayResult(
+            ReadStatus.OK,
+            data=PageData(
+                items=[{"title": "Sửa bơm xả", "occurredAt": "2026-08-01T10:00:00Z"}],
+                pagination=page_meta,
+            ),
+        )
+    )
+    reads = HomeCareContext(clients, registry)
+
+    class _FakeCtx:
+        deps = reads
+
+    raw_json = asyncio.run(plan_multi_device_maintenance(_FakeCtx(), horizon_months=6))  # type: ignore[arg-type]
+    import json
+
+    recorded = json.loads(raw_json)
+    assert recorded["operation"] == "maintenance_plan"
+    assert len(recorded["items"]) == 2
+    assert "2026-08-01" in recorded["items"][1]["reason"]
+
+    blocks = build_ui_blocks(
+        [recorded["evidence_ref"]], reads.evidence, registry, actor
+    )
+    assert len(blocks) == 2
+    assert blocks[0]["type"] == "maintenance_plan"
+    assert blocks[0]["device_id"] == str(dev1)
+    assert blocks[0]["resource_id"] == str(sched1)
+    assert blocks[1]["device_id"] == str(dev2)
+    assert blocks[1]["resource_id"] is None
+    assert blocks[1]["missing_information"] == ["Cần chọn ngày đến hạn và chu kỳ"]
+
+
+def test_diagnostic_render_reply_and_evaluate_study_outcomes() -> None:
+    from homecare_ai.agents.outputs import (
+        DiagnosticAssessment,
+        ReplyPlan,
+        render_reply,
+    )
+    from homecare_ai.tools.evidence import ReadResult
+
+    assessment = DiagnosticAssessment(
+        observations=["Lưới lọc máy lạnh bám nhiều bụi"],
+        possible_causes=["Lâu ngày chưa vệ sinh"],
+        uncertainty="low",
+        safety_status="caution",
+        recommended_next_step="Ngắt nguồn và vệ sinh lưới lọc định kỳ",
+    )
+    # 1. Diagnostic answer allowed without Java evidence_refs
+    reply = render_reply(
+        ReplyPlan(kind="answer", evidence_refs=[], diagnostic_assessment=assessment),
+        {},
+    )
+    assert reply.kind == "answer"
+    assert "Lưới lọc máy lạnh bám nhiều bụi" in reply.text
+    assert "không thay thế kiểm tra trực tiếp" in reply.text
+
+    # 2. Non-diagnostic answer still strictly requires evidence_refs
+    with pytest.raises(ValueError, match="requires evidence"):
+        render_reply(ReplyPlan(kind="answer", evidence_refs=[]), {})
+
+    # 3. Diagnostic answer ignores invalid/unrelated evidence_ref instead of showing invalid-param text
+    ev = {"bad-ref": ReadResult(ReadStatus.INVALID, "devices")}
+    reply_inv = render_reply(
+        ReplyPlan(
+            kind="answer", evidence_refs=["bad-ref"], diagnostic_assessment=assessment
+        ),
+        ev,
+    )
+    assert "Tham số hoặc lựa chọn không hợp lệ" not in reply_inv.text
+    assert "Lưới lọc máy lạnh bám nhiều bụi" in reply_inv.text
+
+    # 4. evaluate_study cross-checks Java domain outcomes
+    import sys
+    from pathlib import Path
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import importlib
+
+    es = importlib.import_module("evaluate_study")
+
+    events = [
+        {
+            "study_session_id": "S1",
+            "task_code": "T1",
+            "study_condition": "AI_ASSISTED",
+            "event_type": "task_started",
+            "client_timestamp_ms": 1000,
+        },
+        {
+            "study_session_id": "S1",
+            "task_code": "T1",
+            "study_condition": "AI_ASSISTED",
+            "event_type": "task_finished",
+            "client_timestamp_ms": 5000,
+            "success": True,
+        },
+        {
+            "study_session_id": "S1",
+            "task_code": "T2",
+            "study_condition": "AI_ASSISTED",
+            "event_type": "task_started",
+            "client_timestamp_ms": 6000,
+        },
+        {
+            "study_session_id": "S1",
+            "task_code": "T2",
+            "study_condition": "AI_ASSISTED",
+            "event_type": "task_finished",
+            "client_timestamp_ms": 9000,
+            "success": True,
+        },
+    ]
+    summary = es.summarize_telemetry(
+        events,
+        verified_outcomes={"S1:T1": {"verified": True}, "S1:T2": {"verified": False}},
+    )
+    ai = summary["conditions"]["AI_ASSISTED"]
+    assert ai["tcr"] == 1.0
+    assert ai["tcr_verified"] == 0.5
+    assert ai["unverified_completions"] == 1
+
+
+def test_run_handoff_store_encryption_and_single_use() -> None:
+    import asyncio
+
+    from homecare_ai.stream import RunHandoff, RunHandoffStore
+
+    class _FakeRedis:
+        def __init__(self) -> None:
+            self.data: dict[str, bytes] = {}
+            self.ttls: dict[str, int] = {}
+
+        async def set(self, key: str, value: bytes, ex: int = 0) -> None:
+            self.data[key] = value
+            self.ttls[key] = ex
+
+        async def getdel(self, key: str) -> bytes | None:
+            return self.data.pop(key, None)
+
+        async def delete(self, key: str) -> None:
+            self.data.pop(key, None)
+
+    fake: Any = _FakeRedis()
+    store = RunHandoffStore(fake, "super-secret-gateway-key", ttl_seconds=90)
+    hid = uuid4()
+    secret_jwt = "eyJhbGciOiJFUzI1NiJ9.payload.sig"
+    asyncio.run(
+        store.put(
+            hid,
+            RunHandoff(access_token=secret_jwt, image_content=(b"PNG", "image/png")),
+        )
+    )
+    stored = fake.data[RunHandoffStore.key(hid)]
+    assert secret_jwt.encode() not in stored  # encrypted at rest in Redis
+    assert b"PNG" not in stored
+    assert fake.ttls[RunHandoffStore.key(hid)] == 90
+
+    first = asyncio.run(store.pop(hid))
+    assert first == RunHandoff(
+        access_token=secret_jwt, image_content=(b"PNG", "image/png")
+    )
+    # Single-use: second pop returns None
+    assert asyncio.run(store.pop(hid)) is None
