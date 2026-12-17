@@ -28,7 +28,11 @@ def compute_sus(responses: list[int]) -> float:
     return total * 2.5
 
 
-def summarize_telemetry(events: list[dict[str, Any]]) -> dict[str, Any]:
+def summarize_telemetry(
+    events: list[dict[str, Any]],
+    verified_outcomes: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    outcomes_map = verified_outcomes or {}
     sessions: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for ev in events:
         key = (
@@ -67,6 +71,20 @@ def summarize_telemetry(events: list[dict[str, Any]]) -> dict[str, Any]:
             r.get("event_type") == "task_finished" and r.get("success") is True
             for r in finishes
         )
+        outcome_key = f"{sess_id}:{task_code}"
+        domain_ev_ok = any(
+            r.get("event_type") == "domain_outcome_verified"
+            and r.get("success") is True
+            for r in rows
+        )
+        if outcome_key in outcomes_map:
+            verified_completed: bool | None = bool(
+                outcomes_map[outcome_key].get("verified")
+            )
+        elif domain_ev_ok:
+            verified_completed = True
+        else:
+            verified_completed = None
         interactions = sum(
             1
             for r in rows
@@ -85,6 +103,7 @@ def summarize_telemetry(events: list[dict[str, Any]]) -> dict[str, Any]:
                 "session_id": sess_id,
                 "task_code": task_code,
                 "completed": completed,
+                "verified_completed": verified_completed,
                 "duration_s": duration_s,
                 "interactions": interactions,
             }
@@ -99,12 +118,23 @@ def summarize_telemetry(events: list[dict[str, Any]]) -> dict[str, Any]:
         n = len(records)
         durs = [r["duration_s"] for r in records if r["duration_s"] is not None]
         ints = [r["interactions"] for r in records]
+        verified_rows = [r for r in records if r["verified_completed"] is not None]
+        verified_ok = sum(1 for r in verified_rows if r["verified_completed"] is True)
+        unverified_completions = sum(
+            1 for r in records if r["completed"] and r["verified_completed"] is not True
+        )
         summary["conditions"][cond] = {
             "n": n,
             "completed": sum(1 for r in records if r["completed"]),
             "tcr": round(sum(1 for r in records if r["completed"]) / n, 4)
             if n
             else None,
+            "verified_checked": len(verified_rows),
+            "verified_completed": verified_ok,
+            "tcr_verified": round(verified_ok / len(verified_rows), 4)
+            if verified_rows
+            else None,
+            "unverified_completions": unverified_completions,
             "duration_s_median": statistics.median(durs) if durs else None,
             "duration_s_mean": round(statistics.mean(durs), 2) if durs else None,
             "interactions_mean": round(statistics.mean(ints), 2) if ints else None,
@@ -125,10 +155,21 @@ def main() -> int:
         default=None,
         help="Optional SUS JSON ({participant_id: {MANUAL: [..], AI_ASSISTED: [..]}}).",
     )
+    parser.add_argument(
+        "--outcomes",
+        type=Path,
+        default=None,
+        help="Optional Java domain-outcome JSON ({'session:task': {'verified': true}}).",
+    )
     args = parser.parse_args()
 
     events = json.loads(args.input.read_text(encoding="utf-8"))
-    report = summarize_telemetry(events)
+    outcomes = (
+        json.loads(args.outcomes.read_text(encoding="utf-8"))
+        if args.outcomes is not None
+        else None
+    )
+    report = summarize_telemetry(events, verified_outcomes=outcomes)
     if args.sus is not None:
         sus_raw = json.loads(args.sus.read_text(encoding="utf-8"))
         sus_scores: dict[str, list[float]] = defaultdict(list)

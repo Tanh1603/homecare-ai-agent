@@ -30,6 +30,7 @@ from homecare_ai.agents.outputs import (
 )
 from homecare_ai.config import Settings
 from homecare_ai.observability import current_correlation_id
+from homecare_ai.tools.household import plan_multi_device_maintenance
 from homecare_ai.tools.toolsets import build_toolsets
 
 logger = logging.getLogger(__name__)
@@ -66,8 +67,9 @@ DIAGNOSTIC_SPECIALIST = (
 
 MAINTENANCE_PLANNING_SPECIALIST = (
     "You are the Maintenance Planning Agent. Inspect owned household devices, warranties, "
-    "care history, and existing maintenance schedules. Support multi-device maintenance planning "
-    "(3/6/12-month horizons), overdue detection, prioritization, and reminder proposals. "
+    "care history, and existing maintenance schedules. For multi-device maintenance plans "
+    "(3/6/12-month horizons), call plan_multi_device_maintenance(horizon_months=...) to compute "
+    "a deterministic, prioritized plan from verified devices and schedules. "
     "Never invent manufacturer intervals or prices; mark missing info for clarification."
 )
 
@@ -80,9 +82,13 @@ SERVICE_LIFECYCLE_SPECIALIST = (
 
 ORCHESTRATOR = (
     "You are the HomeCare Orchestrator. Answer simple lookups directly with your read-only tools "
-    "without unnecessary delegation. For complex tasks, delegate to the relevant specialist: "
-    "diagnostic_agent (symptoms/images/safety), maintenance_planning_agent (devices/warranty/planning), "
-    "or service_lifecycle_agent (services/providers/bookings/quotations/orders/returns/reviews). "
+    "without unnecessary delegation. When an image is attached, ALWAYS delegate visual analysis "
+    "to diagnostic_agent via delegate_diagnostic. For multi-device maintenance planning, delegate "
+    "to maintenance_planning_agent. For complex service/lifecycle tasks, delegate to "
+    "service_lifecycle_agent (services/providers/bookings/quotations/orders/returns/reviews). "
+    "For visual diagnosis or diagnostic follow-up advice that does not require a Java data read, "
+    "populate diagnostic_assessment on ReplyPlan with evidence_refs=[] and kind='answer' "
+    "(or safety_escalation for hazards); do NOT call unrelated tools just to attach an evidence_ref. "
     "Validate all specialist evidence before emitting ReplyPlan."
 )
 
@@ -139,6 +145,9 @@ def build_specialist(
         retries=s.llm_retries,
     )
 
+    if role == "maintenance":
+        specialist.tool(sequential=True)(plan_multi_device_maintenance)
+
     @specialist.output_validator
     def validate_specialist(
         ctx: RunContext[HomeCareContext], output: WorkerResult
@@ -183,19 +192,40 @@ def build_agent(s: Settings, model: Model) -> Agent[HomeCareContext, ReplyPlan]:
             render_reply(output, ctx.deps.evidence)
         except ValueError:
             raise ModelRetry(
-                "Return a valid reply plan using only existing relevant evidence references."
+                "Return a valid reply plan using only existing relevant evidence references. "
+                "For visual diagnosis or diagnostic follow-up advice with no Java read, use "
+                "kind='answer', evidence_refs=[], and populate diagnostic_assessment."
             ) from None
         return output
+
+    specialist_status_labels: dict[str, str] = {
+        "diagnostic_agent": "Đang phân tích hình ảnh & triệu chứng…",
+        "maintenance_planning_agent": "Đang lập kế hoạch bảo dưỡng…",
+        "service_lifecycle_agent": "Đang tra cứu dịch vụ & đơn hàng…",
+    }
 
     async def invoke_specialist(
         step: str,
         specialist: Agent[HomeCareContext, WorkerResult],
         ctx: RunContext[HomeCareContext],
         question: str,
+        *,
+        include_image: bool = False,
     ) -> WorkerResult:
+        ctx.deps.emit_status(
+            step,
+            specialist_status_labels.get(step, "Đang xử lý yêu cầu chuyên sâu…"),
+        )
         try:
+            prompt_payload: str | Sequence[str | BinaryContent] = question[:4000]
+            if include_image and ctx.deps.image_content is not None:
+                img_bytes, img_mime = ctx.deps.image_content
+                prompt_payload = [
+                    question[:4000],
+                    BinaryContent(data=img_bytes, media_type=img_mime),
+                ]
             result = await specialist.run(
-                question[:4000],
+                prompt_payload,
                 deps=ctx.deps,
                 usage=ctx.usage,
                 usage_limits=limits(s, ctx.deps.prior_usage),
@@ -219,8 +249,10 @@ def build_agent(s: Settings, model: Model) -> Agent[HomeCareContext, ReplyPlan]:
     async def delegate_diagnostic(
         ctx: RunContext[HomeCareContext], question: str
     ) -> WorkerResult:
-        """Delegate symptom triage, safety assessment, and multimodal visual diagnosis."""
-        return await invoke_specialist("diagnostic_agent", diagnostic, ctx, question)
+        """Delegate symptom triage, safety assessment, and multimodal visual diagnosis (receives attached image directly)."""
+        return await invoke_specialist(
+            "diagnostic_agent", diagnostic, ctx, question, include_image=True
+        )
 
     @primary.tool(sequential=True)
     async def delegate_maintenance_planning(
@@ -305,11 +337,14 @@ async def run_turn(
     plan: ReplyPlan | None = None
     today_vn = datetime.now(VIETNAM_TZ).date().isoformat()
     prompt_text = f"[date_vn={today_vn}] {message}"
-    user_prompt: str | Sequence[str | BinaryContent] = (
-        [prompt_text, BinaryContent(data=image_content[0], media_type=image_content[1])]
+    user_prompt: str = (
+        f"[image_attached=true mime={image_content[1]}] "
+        "Người dùng đã đính kèm 1 hình ảnh thiết bị. Hãy gọi delegate_diagnostic để phân tích trực tiếp hình ảnh. "
+        f"{prompt_text}"
         if image_content is not None
         else prompt_text
     )
+    reads.image_content = image_content
     try:
         if (
             (budget.request_limit is not None and budget.request_limit <= 0)
@@ -329,10 +364,10 @@ async def run_turn(
             )
             reply = render_reply(result.output, reads.evidence)
             plan = result.output
-            # Never persist raw binary image bytes into stored conversation message_history.
+            # Strip any binary image parts before persisting message_history so follow-up turns
+            # preserve safe text context without ever storing raw binary image bytes.
             raw_history = json.loads(result.new_messages_json())
-            if image_content is None:
-                message_history = raw_history
+            message_history = _strip_binary_parts(raw_history)
     except (
         TimeoutError,
         UsageLimitExceeded,
@@ -352,6 +387,8 @@ async def run_turn(
             kind="unavailable",
             text="Chưa thể hoàn thành lượt xử lý. Vui lòng thử lại sau.",
         )
+    finally:
+        reads.image_content = None
     counters: dict[str, Any] = {
         "architecture": ARCHITECTURE_ID,
         "provider": s.llm_provider,
@@ -389,3 +426,43 @@ async def run_turn(
         current_correlation_id(),
     )
     return TurnResult(reply, counters, failed, message_history, plan)
+
+
+_IMAGE_HISTORY_PLACEHOLDER = (
+    "[Người dùng đã gửi 1 hình ảnh thiết bị — không lưu dữ liệu nhị phân]"
+)
+
+
+def _strip_binary_parts(messages: Any) -> list[dict[str, Any]]:
+    """Replace any embedded binary/image content in serialized Pydantic AI history with a text placeholder."""
+    if not isinstance(messages, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        msg_copy = dict(msg)
+        parts = msg_copy.get("parts")
+        if isinstance(parts, list):
+            new_parts: list[Any] = []
+            for part in parts:
+                if not isinstance(part, dict):
+                    new_parts.append(part)
+                    continue
+                part_copy = dict(part)
+                content = part_copy.get("content")
+                if isinstance(content, list):
+                    part_copy["content"] = [
+                        _IMAGE_HISTORY_PLACEHOLDER
+                        if isinstance(item, dict)
+                        and (
+                            item.get("kind") == "binary"
+                            or str(item.get("media_type") or "").startswith("image/")
+                        )
+                        else item
+                        for item in content
+                    ]
+                new_parts.append(part_copy)
+            msg_copy["parts"] = new_parts
+        cleaned.append(msg_copy)
+    return cleaned

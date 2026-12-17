@@ -3,8 +3,10 @@
 import asyncio
 import base64
 import binascii
+import hashlib
+import struct
 from typing import Any, Literal, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 from pydantic_ai import Agent
@@ -46,6 +48,7 @@ from homecare_ai.conversation.schemas import (
     TurnView,
     UiBlock,
 )
+from homecare_ai.stream import RunHandoff, RunHandoffStore
 from homecare_ai.tools.references import ResourceType
 
 _SELECTION_TYPES = {
@@ -61,11 +64,17 @@ class PreparationUnavailable(Exception):
 
 class ConversationService:
     def __init__(
-        self, settings: Settings, model: Model, store: ConversationStore
+        self,
+        settings: Settings,
+        model: Model,
+        store: ConversationStore,
+        *,
+        handoff_store: RunHandoffStore | None = None,
     ) -> None:
         self._settings = settings
         self._model = model
         self._store = store
+        self._handoff_store = handoff_store
         self._agent: Agent[HomeCareContext, ReplyPlan] | None = None
 
     def _get_agent(self) -> Agent[HomeCareContext, ReplyPlan]:
@@ -165,6 +174,9 @@ class ConversationService:
         conversation_id: UUID,
         turn: TurnInput,
         reads: HomeCareContext,
+        *,
+        access_token: str | None = None,
+        correlation_id: str | None = None,
     ) -> TurnView:
         replay = await self.preflight(owner_id, conversation_id, turn)
         if replay is not None:
@@ -177,6 +189,58 @@ class ConversationService:
         prompt = turn.message.strip()
         reads.refs.load_snapshot(conversation.issued_refs)
         model_prompt = _validate_and_format_turn(turn, prompt, reads, owner_id)
+        image_content = _decode_image_attachment(turn)
+        fp = _fingerprint(turn, prompt, image_content)
+
+        # Fast async path (< 1s): store encrypted ephemeral auth+image in Redis before
+        # inserting the outbox row so the background worker executes inference & emits SSE steps.
+        if self._handoff_store is not None and access_token:
+            handoff_id = uuid4()
+            await self._handoff_store.put(
+                handoff_id,
+                RunHandoff(access_token=access_token, image_content=image_content),
+            )
+            confirmed = (
+                {
+                    "province_code": reads.confirmed_area.province_code,
+                    "ward_code": reads.confirmed_area.ward_code,
+                }
+                if reads.confirmed_area is not None
+                else None
+            )
+            pending_prepared: dict[str, Any] = {
+                "pending": True,
+                "handoff_id": str(handoff_id),
+                "owner_id": owner_id,
+                "conversation_id": str(conversation_id),
+                "model_prompt": model_prompt,
+                "confirmed_area": confirmed,
+                "has_image": image_content is not None,
+                "correlation_id": correlation_id,
+            }
+            try:
+                status, row = await asyncio.to_thread(
+                    self._store.enqueue_run,
+                    owner_id,
+                    conversation_id,
+                    turn,
+                    pending_prepared,
+                    fingerprint=fp,
+                )
+            except Exception:
+                await self._handoff_store.delete(handoff_id)
+                raise
+            if status is ClaimStatus.REPLAY and row is not None:
+                await self._handoff_store.delete(handoff_id)
+                return _to_turn_view(row, replayed=True)
+            if status is ClaimStatus.INACCESSIBLE:
+                await self._handoff_store.delete(handoff_id)
+                raise LookupError("conversation is inaccessible")
+            if status is not ClaimStatus.CLAIMED or row is None:
+                await self._handoff_store.delete(handoff_id)
+                raise RuntimeError(status.value)
+            return _to_turn_view(row)
+
         history = await asyncio.to_thread(
             self._store.history, owner_id, conversation_id, 8
         )
@@ -187,7 +251,6 @@ class ConversationService:
             conversation.active_task_id,
         )
         reads.prior_usage = dict(prior_usage)
-        image_content = _decode_image_attachment(turn)
         result = await run_turn(
             self._settings,
             self._model,
@@ -212,7 +275,12 @@ class ConversationService:
             "issued_refs": reads.refs.export(),
         }
         status, row = await asyncio.to_thread(
-            self._store.enqueue_run, owner_id, conversation_id, turn, prepared
+            self._store.enqueue_run,
+            owner_id,
+            conversation_id,
+            turn,
+            prepared,
+            fingerprint=fp,
         )
         if status is ClaimStatus.REPLAY and row is not None:
             return _to_turn_view(row, replayed=True)
@@ -228,7 +296,8 @@ class ConversationService:
         if not isinstance(turn.message, str) or not turn.message.strip():
             raise ValueError("message is required")
         prompt = turn.message.strip()
-        fp = _fingerprint(turn, prompt)
+        image_content = _decode_image_attachment(turn)
+        fp = _fingerprint(turn, prompt, image_content)
         status, replay = await asyncio.to_thread(
             self._store.preflight,
             owner_id,
@@ -266,7 +335,7 @@ class ConversationService:
         image_content = _decode_image_attachment(turn)
         reads.refs.load_snapshot(conversation.issued_refs)
         model_prompt = _validate_and_format_turn(turn, prompt, reads, owner_id)
-        fp = _fingerprint(turn, prompt)
+        fp = _fingerprint(turn, prompt, image_content)
         lease_seconds = max(60, int(self._settings.agent_run_timeout_seconds) + 30)
         status, claimed = await asyncio.to_thread(
             self._store.claim,
@@ -412,7 +481,17 @@ async def _build_turn_ui_blocks(
     return ui_blocks
 
 
-def _fingerprint(turn: TurnInput, prompt: str) -> str:
+def _fingerprint(
+    turn: TurnInput,
+    prompt: str,
+    image_content: tuple[bytes, str] | None = None,
+) -> str:
+    image_sha256 = (
+        hashlib.sha256(image_content[0]).hexdigest()
+        if image_content is not None
+        else None
+    )
+    image_mime_type = image_content[1] if image_content is not None else None
     return turn_fingerprint(
         prompt,
         turn.address_id,
@@ -420,6 +499,8 @@ def _fingerprint(turn: TurnInput, prompt: str) -> str:
         selection_kind=turn.selection_kind,
         selected_ref=turn.selected_ref,
         control_action=turn.control_action,
+        image_sha256=image_sha256,
+        image_mime_type=image_mime_type,
     )
 
 
@@ -547,11 +628,74 @@ def _to_conversation_view(
 
 
 _MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_MAX_IMAGE_DIM = 8192
+_MAX_IMAGE_PIXELS = 25_000_000
 _IMAGE_MAGIC: dict[str, tuple[bytes, ...]] = {
     "image/jpeg": (b"\xff\xd8\xff",),
     "image/png": (b"\x89PNG\r\n\x1a\n",),
     "image/webp": (b"RIFF",),
 }
+_JPEG_SOF_MARKERS = frozenset(
+    {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+)
+
+
+def _extract_image_dimensions(raw: bytes, mime: str) -> tuple[int, int]:
+    """Parse structural headers and dimensions for PNG/JPEG/WEBP without extra deps."""
+    if mime == "image/png":
+        if len(raw) < 33 or raw[12:16] != b"IHDR":
+            raise ValueError("corrupt or incomplete PNG header")
+        if b"IDAT" not in raw or b"IEND" not in raw:
+            raise ValueError("corrupt or truncated PNG image")
+        width, height = struct.unpack(">II", raw[16:24])
+        return width, height
+
+    if mime == "image/jpeg":
+        if len(raw) < 12 or b"\xff\xd9" not in raw[-4:]:
+            raise ValueError("corrupt or truncated JPEG image")
+        pos = 2
+        n = len(raw)
+        while pos + 4 <= n:
+            if raw[pos] != 0xFF:
+                raise ValueError("invalid JPEG marker stream")
+            while pos < n and raw[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                break
+            marker = raw[pos]
+            pos += 1
+            if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7) or marker == 0x01:
+                continue
+            if pos + 2 > n:
+                break
+            seg_len = struct.unpack(">H", raw[pos : pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > n:
+                raise ValueError("corrupt JPEG segment length")
+            if marker in _JPEG_SOF_MARKERS:
+                if seg_len < 7:
+                    raise ValueError("corrupt JPEG frame header")
+                height, width = struct.unpack(">HH", raw[pos + 3 : pos + 7])
+                return width, height
+            pos += seg_len
+        raise ValueError("JPEG image missing frame dimensions")
+
+    if mime == "image/webp":
+        if len(raw) < 30 or raw[8:12] != b"WEBP":
+            raise ValueError("invalid webp image header")
+        chunk = raw[12:16]
+        if chunk == b"VP8 " and raw[23:26] == b"\x9d\x01\x2a":
+            width, height = struct.unpack("<HH", raw[26:30])
+            return width & 0x3FFF, height & 0x3FFF
+        if chunk == b"VP8L" and raw[20] == 0x2F:
+            bits = struct.unpack("<I", raw[21:25])[0]
+            return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+        if chunk == b"VP8X":
+            width = 1 + int.from_bytes(raw[24:27], "little")
+            height = 1 + int.from_bytes(raw[27:30], "little")
+            return width, height
+        raise ValueError("unsupported or corrupt webp image")
+
+    raise ValueError("unsupported image MIME type")
 
 
 def _decode_image_attachment(turn: TurnInput) -> tuple[bytes, str] | None:
@@ -568,8 +712,11 @@ def _decode_image_attachment(turn: TurnInput) -> tuple[bytes, str] | None:
         raise ValueError("image attachment exceeds 5 MB limit")
     if not any(raw.startswith(sig) for sig in _IMAGE_MAGIC[mime]):
         raise ValueError("image bytes do not match declared MIME type")
-    if mime == "image/webp" and raw[8:12] != b"WEBP":
-        raise ValueError("invalid webp image header")
+    width, height = _extract_image_dimensions(raw, mime)
+    if width < 1 or height < 1 or width > _MAX_IMAGE_DIM or height > _MAX_IMAGE_DIM:
+        raise ValueError(f"image dimensions must be between 1 and {_MAX_IMAGE_DIM}px")
+    if width * height > _MAX_IMAGE_PIXELS:
+        raise ValueError("image exceeds maximum pixel count")
     return raw, mime
 
 
