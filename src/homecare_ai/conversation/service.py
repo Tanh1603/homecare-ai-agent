@@ -1,6 +1,8 @@
 """Persisted conversation orchestration; caller supplies verified owner scope."""
 
 import asyncio
+import base64
+import binascii
 from typing import Any, Literal, cast
 from uuid import UUID
 
@@ -11,14 +13,19 @@ from pydantic_ai.models import Model
 
 from homecare_ai.agents.context import HomeCareContext
 from homecare_ai.agents.outputs import (
-    Mode,
     Reply,
     ReplyPlan,
+    build_diagnostic_block,
     build_maintenance_action_block,
     build_saved_address_blocks,
     build_ui_blocks,
 )
-from homecare_ai.agents.runtime import TurnResult, build_agent, run_turn
+from homecare_ai.agents.runtime import (
+    ARCHITECTURE_ID,
+    TurnResult,
+    build_agent,
+    run_turn,
+)
 from homecare_ai.clients.homecare.errors import ReadStatus
 from homecare_ai.config import Settings
 from homecare_ai.conversation.repository import (
@@ -30,7 +37,6 @@ from homecare_ai.conversation.repository import (
     turn_fingerprint,
 )
 from homecare_ai.conversation.schemas import (
-    Condition,
     ConversationMessagesView,
     ConversationView,
     MessageTurnView,
@@ -60,17 +66,15 @@ class ConversationService:
         self._settings = settings
         self._model = model
         self._store = store
-        self._agents: dict[Mode, Agent[HomeCareContext, ReplyPlan]] = {}
+        self._agent: Agent[HomeCareContext, ReplyPlan] | None = None
 
-    def _agent_for(self, mode: Mode) -> Agent[HomeCareContext, ReplyPlan]:
-        cached = self._agents.get(mode)
-        if cached is None:
-            cached = build_agent(self._settings, self._model, mode)
-            self._agents[mode] = cached
-        return cached
+    def _get_agent(self) -> Agent[HomeCareContext, ReplyPlan]:
+        if self._agent is None:
+            self._agent = build_agent(self._settings, self._model)
+        return self._agent
 
-    async def create(self, owner_id: str, condition: Condition) -> ConversationView:
-        row = await asyncio.to_thread(self._store.create, owner_id, condition)
+    async def create(self, owner_id: str) -> ConversationView:
+        row = await asyncio.to_thread(self._store.create, owner_id)
         return _to_conversation_view(row)
 
     async def record_study_events(
@@ -183,16 +187,16 @@ class ConversationService:
             conversation.active_task_id,
         )
         reads.prior_usage = dict(prior_usage)
-        mode = cast(Mode, conversation.condition)
+        image_content = _decode_image_attachment(turn)
         result = await run_turn(
             self._settings,
             self._model,
-            mode,
             reads,
             model_prompt,
             ModelMessagesTypeAdapter.validate_python(history or []),
-            agent=self._agent_for(mode),
+            agent=self._get_agent(),
             prior_usage=prior_usage,
+            image_content=image_content,
         )
         if result.failed or result.plan is None:
             raise PreparationUnavailable("AI preparation unavailable")
@@ -256,15 +260,13 @@ class ConversationService:
         )
         if conversation is None:
             raise LookupError("conversation is inaccessible")
-        if conversation.condition not in ("B", "C", "D"):
-            raise RuntimeError("stored conversation condition is invalid")
         if not isinstance(turn.message, str) or not turn.message.strip():
             raise ValueError("message is required")
         prompt = turn.message.strip()
+        image_content = _decode_image_attachment(turn)
         reads.refs.load_snapshot(conversation.issued_refs)
         model_prompt = _validate_and_format_turn(turn, prompt, reads, owner_id)
         fp = _fingerprint(turn, prompt)
-        mode = cast(Mode, conversation.condition)
         lease_seconds = max(60, int(self._settings.agent_run_timeout_seconds) + 30)
         status, claimed = await asyncio.to_thread(
             self._store.claim,
@@ -296,12 +298,12 @@ class ConversationService:
             result: TurnResult = await run_turn(
                 self._settings,
                 self._model,
-                mode,
                 reads,
                 model_prompt,
                 ModelMessagesTypeAdapter.validate_python(history or []),
-                agent=self._agent_for(mode),
+                agent=self._get_agent(),
                 prior_usage=prior_usage,
+                image_content=image_content,
             )
         except Exception as exc:  # noqa: BLE001 - release claim and keep partial telemetry
             result = TurnResult(
@@ -310,7 +312,7 @@ class ConversationService:
                     text="Chưa thể hoàn thành lượt xử lý. Vui lòng thử lại sau.",
                 ),
                 usage={
-                    "mode": mode,
+                    "architecture": ARCHITECTURE_ID,
                     "http_reads": reads.calls,
                     "error_type": type(exc).__name__,
                 },
@@ -327,7 +329,7 @@ class ConversationService:
                     turn.message_id,
                     "Chưa thể hoàn thành lượt xử lý. Vui lòng thử lại sau.",
                     {
-                        "mode": mode,
+                        "architecture": ARCHITECTURE_ID,
                         "http_reads": reads.calls,
                         "error_type": "Cancelled",
                     },
@@ -387,6 +389,10 @@ async def _build_turn_ui_blocks(
         reads.refs,
         owner_id,
     )
+    if result.plan is not None and result.plan.diagnostic_assessment is not None:
+        diag_block = build_diagnostic_block(result.plan.diagnostic_assessment)
+        if diag_block is not None:
+            ui_blocks.insert(0, diag_block)
     if result.plan is not None and result.plan.proposed_action is not None:
         action_block = build_maintenance_action_block(
             result.plan.proposed_action,
@@ -394,6 +400,8 @@ async def _build_turn_ui_blocks(
             reads.evidence,
             reads.refs,
             owner_id,
+            reply_kind=result.reply.kind,
+            requested_fields=list(result.reply.requested_fields),
         )
         if action_block is not None:
             ui_blocks.insert(0, action_block)
@@ -529,7 +537,6 @@ def _to_conversation_view(
 ) -> ConversationView:
     return ConversationView(
         id=UUID(row.id),
-        condition=cast(Condition, row.condition),
         version=row.version,
         busy=row.busy,
         preview=preview,
@@ -537,6 +544,33 @@ def _to_conversation_view(
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
+
+
+_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_IMAGE_MAGIC: dict[str, tuple[bytes, ...]] = {
+    "image/jpeg": (b"\xff\xd8\xff",),
+    "image/png": (b"\x89PNG\r\n\x1a\n",),
+    "image/webp": (b"RIFF",),
+}
+
+
+def _decode_image_attachment(turn: TurnInput) -> tuple[bytes, str] | None:
+    if not turn.image_base64:
+        return None
+    mime = turn.image_mime_type
+    if mime not in _IMAGE_MAGIC:
+        raise ValueError("image_mime_type must be image/jpeg, image/png, or image/webp")
+    try:
+        raw = base64.b64decode(turn.image_base64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("invalid base64 image attachment") from exc
+    if not raw or len(raw) > _MAX_IMAGE_BYTES:
+        raise ValueError("image attachment exceeds 5 MB limit")
+    if not any(raw.startswith(sig) for sig in _IMAGE_MAGIC[mime]):
+        raise ValueError("image bytes do not match declared MIME type")
+    if mime == "image/webp" and raw[8:12] != b"WEBP":
+        raise ValueError("invalid webp image header")
+    return raw, mime
 
 
 def _usage(value: dict[str, Any]) -> dict[str, int | str]:

@@ -1,4 +1,8 @@
-# Phase 06 analysis plan
+# Analysis Plan (V2 Hybrid — MANUAL vs AI_ASSISTED)
+
+> **Status:** Active (V2 Hybrid) — Rebaselined to **one formal usability study: `MANUAL` vs `AI_ASSISTED`** (comparing Task Completion Rate, Time on Task, interaction counts, and SUS across the two conditions using ISO 9241-11:2018 metrics). Study A (`D−C`) and three-arm `A/B/D` analyses below are **superseded and retained for historical traceability only**. See [research-protocol.md](research-protocol.md) and [evaluation-metrics.md](evaluation-metrics.md).
+
+---
 
 **Lifecycle rebaseline (2026-12-05):** Preserve paired D−C as the Study A controlled comparison and paired A/B/D Study B reporting, but do not freeze the former intake sample, repetitions, SD or MDE. Re-estimate independent scenario-family clusters, outcome rates, external wait and participant workload from lifecycle pilots before G3. Analyze milestone and full-journey completion separately; never count a request-only outcome as a completed journey.
 

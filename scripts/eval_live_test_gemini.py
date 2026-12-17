@@ -559,7 +559,7 @@ async def run_live_gemini_eval(
             hc_ctx, _ = _make_ctx(http, UUID(cust_a["sub"]), tok_a, item["area"])
             t0 = time.perf_counter()
             try:
-                turn = await run_turn(settings, model, "B", hc_ctx, item["prompt"], [])
+                turn = await run_turn(settings, model, hc_ctx, item["prompt"], [])
                 reply_text = turn.reply.text
                 has_uuid = UUID_RE.search(reply_text) is not None
                 kind_ok = turn.reply.kind in item["expect_kinds"]

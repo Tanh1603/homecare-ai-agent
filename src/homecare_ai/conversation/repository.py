@@ -77,7 +77,7 @@ class ConversationRow(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     owner_id: Mapped[str] = mapped_column(String(200), index=True)
-    condition: Mapped[str] = mapped_column(String(1))
+    condition: Mapped[str | None] = mapped_column(String(1), nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=0)
     busy: Mapped[bool] = mapped_column(Boolean, default=False)
     busy_until: Mapped[datetime | None] = mapped_column(
@@ -171,14 +171,14 @@ class ConversationStore:
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self._sessions = sessions
 
-    def create(self, owner_id: str, condition: str) -> ConversationRow:
-        if not owner_id.strip() or condition not in {"B", "C", "D"}:
-            raise ValueError("invalid conversation owner or condition")
+    def create(self, owner_id: str) -> ConversationRow:
+        if not owner_id.strip():
+            raise ValueError("invalid conversation owner")
         now = datetime.now(UTC)
         row = ConversationRow(
             id=str(uuid4()),
             owner_id=owner_id,
-            condition=condition,
+            condition=None,
             version=0,
             busy=False,
             active_task_id=str(uuid4()),
@@ -617,8 +617,6 @@ class ConversationStore:
             )
             if conversation is None:
                 return ClaimStatus.INACCESSIBLE, None
-            if conversation.condition not in {"B", "C", "D"}:
-                return ClaimStatus.CONFLICT, None
             replay = session.scalar(
                 select(TurnRow).where(
                     TurnRow.conversation_id == conversation_key,

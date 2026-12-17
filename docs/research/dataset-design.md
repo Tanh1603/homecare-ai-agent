@@ -1,4 +1,8 @@
-# Phase 06 dataset design
+# Dataset Design (V2 Hybrid — MANUAL vs AI_ASSISTED)
+
+> **Status:** Active (V2 Hybrid) — Rebaselined to **one formal usability study: `MANUAL` vs `AI_ASSISTED`** (paired equivalent task variants across the two conditions, using stable internal `AI_CONDITION=B` for `AI_ASSISTED`). Three-condition `B/C/D` and `A/B/D` dataset splits below are **superseded and retained for historical traceability only**. See [research-protocol.md](research-protocol.md).
+
+---
 
 **Lifecycle rebaseline (2026-12-05):** The 60 held-out intake cases below are historical design inputs, not a frozen count. Add simple read, multi-tool, mutation, multi-stage, complete paid-repair and exception families with fixed-price/warranty branches after the first path. Control independent Organization/Technician actor scripts and reset fixtures across B/C/D. Pilot family dependence, repetitions, case diversity and cost before fixing sample size. Keep held-out ground truth inaccessible to agent tuning.
 

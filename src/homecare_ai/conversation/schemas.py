@@ -6,7 +6,6 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-Condition = Literal["B", "C", "D"]
 StudyCondition = Literal["MANUAL", "AI_ASSISTED"]
 StudyEventType = Literal[
     "task_started",
@@ -27,7 +26,6 @@ StudyEventType = Literal[
 ]
 _ALLOWED_TELEMETRY_KEYS = {
     "action_type",
-    "agent_condition",
     "selection_kind",
     "response_kind",
     "ui_block_count",
@@ -54,6 +52,8 @@ class TurnInput(BaseModel):
     ) = None
     selected_ref: str | None = Field(default=None, max_length=128)
     control_action: Literal["cancel", "edit"] | None = None
+    image_base64: str | None = Field(default=None, max_length=7_000_000)
+    image_mime_type: Literal["image/jpeg", "image/png", "image/webp"] | None = None
 
     @model_validator(mode="after")
     def validate_turn_variant(self) -> "TurnInput":
@@ -82,6 +82,8 @@ class UiBlock(BaseModel):
         "warranty_card",
         "maintenance_card",
         "maintenance_action",
+        "maintenance_plan",
+        "diagnostic_card",
         "booking_card",
         "order_card",
         "quotation_card",
@@ -89,6 +91,7 @@ class UiBlock(BaseModel):
     ]
     selection_ref: str | None = None
     resource_id: UUID | None = None
+    request_id: UUID | None = None
     provider_id: UUID | None = None
     device_id: UUID | None = None
     action: (
@@ -99,6 +102,12 @@ class UiBlock(BaseModel):
     desired_enabled: bool | None = None
     reminder_lead_time_days: int | None = None
     requires_confirmation: bool | None = None
+    observations: list[str] | None = None
+    possible_causes: list[str] | None = None
+    uncertainty: str | None = None
+    safety_status: str | None = None
+    missing_information: list[str] | None = None
+    recommended_next_step: str | None = None
     title: str
     subtitle: str | None = None
     category: str | None = None
@@ -119,7 +128,6 @@ class UiBlock(BaseModel):
 
 class ConversationView(BaseModel):
     id: UUID
-    condition: Condition
     version: int
     busy: bool
     preview: str | None = None

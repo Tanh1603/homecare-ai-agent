@@ -266,7 +266,6 @@ def test_study_telemetry_endpoint_records_valid_and_blocks_pii() -> None:
     settings_kwargs: dict[str, Any] = {
         "_env_file": None,
         "ai_gateway_secret": "test-secret",
-        "ai_condition": "B",
     }
     settings = Settings(**settings_kwargs)
     app = FastAPI()
@@ -306,7 +305,6 @@ def test_study_telemetry_endpoint_records_valid_and_blocks_pii() -> None:
                             "duration_ms": 12500,
                             "success": True,
                             "metadata": {
-                                "agent_condition": "B",
                                 "response_kind": "answer",
                                 "ui_block_count": "2",
                             },
@@ -321,6 +319,7 @@ def test_study_telemetry_endpoint_records_valid_and_blocks_pii() -> None:
             for bad_meta in (
                 {"customer_phone": "0909123456"},
                 {"reply_kind": "answer"},
+                {"agent_condition": "B"},
                 {"arbitrary_note": "free text"},
             ):
                 bad = await client.post(
@@ -434,3 +433,157 @@ def test_hybrid_maintenance_action_block_validation_and_noop() -> None:
     assert c_block["device_id"] == str(device_id)
     assert c_block["cadence_months"] == 3
     assert c_block["due_on"] == "2027-01-20"
+    # Model-supplied spoofed device_label is ignored when not in verified evidence
+    assert c_block["device_label"] is None
+
+    # 5. Verified device_label comes strictly from evidence, never model output
+    other_dev_ref = registry.issue(ResourceType.DEVICE, uuid4())
+    ev_with_dev = {
+        **evidence,
+        "ev-dev": ReadResult(
+            status=ReadStatus.OK,
+            operation="devices",
+            items=({"ref": dev_ref, "name": "Daikin Phòng Khách (Thật)"},),
+        ),
+    }
+    spoofed = ProposedMaintenanceAction(
+        action="set_maintenance_reminder",
+        schedule_ref=sched_ref,
+        device_label="Tủ lạnh giả mạo",
+        desired_enabled=True,
+    )
+    verified_block = build_maintenance_action_block(
+        spoofed, ["ev-sched", "ev-dev"], ev_with_dev, registry, actor
+    )
+    assert verified_block is not None
+    assert verified_block["device_label"] == "Daikin Phòng Khách (Thật)"
+
+    # 6. Mismatched schedule_ref (device A) + device_ref (device B) is rejected
+    mismatched = ProposedMaintenanceAction(
+        action="set_maintenance_reminder",
+        schedule_ref=sched_ref,
+        device_ref=other_dev_ref,
+        desired_enabled=True,
+    )
+    assert (
+        build_maintenance_action_block(
+            mismatched, ["ev-sched"], evidence, registry, actor
+        )
+        is None
+    )
+
+    # 7. Missing cadence_months has NO silent default -> returns None
+    missing_cadence = ProposedMaintenanceAction(
+        action="create_maintenance_schedule",
+        device_ref=dev_ref,
+        title="Vệ sinh",
+        due_on="2027-01-20",
+    )
+    assert (
+        build_maintenance_action_block(
+            missing_cadence, ["ev-sched"], evidence, registry, actor
+        )
+        is None
+    )
+
+    # 8. Never emit actionable cards for safety_escalation or incomplete clarification
+    assert (
+        build_maintenance_action_block(
+            enable,
+            ["ev-sched"],
+            evidence,
+            registry,
+            actor,
+            reply_kind="safety_escalation",
+        )
+        is None
+    )
+    assert (
+        build_maintenance_action_block(
+            enable,
+            ["ev-sched"],
+            evidence,
+            registry,
+            actor,
+            reply_kind="answer",
+            requested_fields=["device"],
+        )
+        is None
+    )
+
+
+def test_deterministic_maintenance_planner_and_image_validation() -> None:
+    import base64
+    from datetime import date
+
+    from homecare_ai.agents.maintenance_planner import (
+        add_months,
+        build_multi_device_plan,
+    )
+    from homecare_ai.agents.outputs import DiagnosticAssessment, build_diagnostic_block
+    from homecare_ai.conversation.service import _decode_image_attachment
+
+    # Leap-year and month-end clamping
+    assert add_months(date(2024, 1, 31), 1) == date(2024, 2, 29)
+    assert add_months(date(2025, 1, 31), 1) == date(2025, 2, 28)
+
+    devices = [
+        {"ref": "d1", "name": "Máy lạnh Daikin", "status": "ACTIVE"},
+        {"ref": "d2", "name": "Máy giặt LG", "status": "ACTIVE"},
+        {"ref": "d3", "name": "Tủ lạnh cũ", "status": "ARCHIVED"},
+    ]
+    schedules = {
+        "d1": [
+            {
+                "ref": "s1",
+                "title": "Vệ sinh lưới lọc",
+                "dueOn": "2026-12-10",
+                "cadenceMonths": 3,
+                "status": "SCHEDULED",
+            }
+        ],
+    }
+    plan = build_multi_device_plan(
+        devices, schedules, today=date(2026, 12, 17), horizon_months=6
+    )
+    assert len(plan) == 2  # Archived d3 excluded
+    assert plan[0]["device_ref"] == "d1"
+    assert plan[0]["priority"] == "HIGH"
+    assert plan[1]["device_ref"] == "d2"
+    assert plan[1]["missing_information"] is True
+    assert plan[1]["cadence_months"] is None
+
+    # Valid PNG accepted; spoofed MIME rejected
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    ok_turn = TurnInput(
+        message_id=uuid4(),
+        expected_version=0,
+        message="Kiểm tra ảnh máy lạnh",
+        image_base64=base64.b64encode(png_bytes).decode("ascii"),
+        image_mime_type="image/png",
+    )
+    decoded = _decode_image_attachment(ok_turn)
+    assert decoded == (png_bytes, "image/png")
+
+    bad_turn = TurnInput(
+        message_id=uuid4(),
+        expected_version=0,
+        message="Ảnh giả",
+        image_base64=base64.b64encode(b"not-a-jpeg").decode("ascii"),
+        image_mime_type="image/jpeg",
+    )
+    with pytest.raises(ValueError, match="MIME"):
+        _decode_image_attachment(bad_turn)
+
+    # Diagnostic block separates observations and possible causes
+    diag = build_diagnostic_block(
+        DiagnosticAssessment(
+            observations=["Dàn lạnh đóng tuyết"],
+            possible_causes=["Thiếu gas hoặc nghẹt lưới lọc"],
+            uncertainty="medium",
+            safety_status="needs_professional_inspection",
+            recommended_next_step="Đặt lịch kỹ thuật viên kiểm tra",
+        )
+    )
+    assert diag is not None
+    assert diag["type"] == "diagnostic_card"

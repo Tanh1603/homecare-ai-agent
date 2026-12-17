@@ -1,4 +1,4 @@
-"""Reusable native Pydantic AI toolsets for HomeCare read capabilities."""
+"""Reusable native Pydantic AI toolsets for HomeCare read-only capabilities."""
 
 from pydantic_ai import FunctionToolset
 
@@ -11,16 +11,13 @@ from homecare_ai.tools.review import REVIEW_TOOLS
 
 
 def build_toolsets() -> dict[str, FunctionToolset[HomeCareContext]]:
-    """Build the shared registry and constrained worker registries."""
+    """Build the shared Orchestrator registry and constrained specialist registries."""
     device_reads = FunctionToolset(
         DEVICE_TOOLS, id="homecare-device-reads", sequential=True
     )
-    service_reads = FunctionToolset(
-        PROVIDER_TOOLS, id="homecare-service-reads", sequential=True
-    )
-    lifecycle_reads = FunctionToolset(
-        [*BOOKING_TOOLS, *REVIEW_TOOLS, *COMMERCE_TOOLS],
-        id="homecare-lifecycle-reads",
+    service_lifecycle_reads = FunctionToolset(
+        [*PROVIDER_TOOLS, *BOOKING_TOOLS, *REVIEW_TOOLS, *COMMERCE_TOOLS],
+        id="homecare-service-lifecycle-reads",
         sequential=True,
     )
     all_reads = FunctionToolset(
@@ -37,6 +34,5 @@ def build_toolsets() -> dict[str, FunctionToolset[HomeCareContext]]:
     return {
         "all_reads": all_reads,
         "device_reads": device_reads,
-        "service_reads": service_reads,
-        "lifecycle_reads": lifecycle_reads,
+        "service_lifecycle_reads": service_lifecycle_reads,
     }

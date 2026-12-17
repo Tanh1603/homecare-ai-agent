@@ -33,7 +33,7 @@ async def test_real_postgres_rabbit_redis_duplicate_delivery_and_replay() -> Non
     engine = create_engine(pg_url)
     Base.metadata.create_all(engine)  # Disposable test DB only; no Alembic task.
     store = ConversationStore(sessionmaker(bind=engine))
-    conversation = store.create("integration-owner", "B")
+    conversation = store.create("integration-owner")
     cid = UUID(conversation.id)
     message = TurnInput(message_id=uuid4(), expected_version=0, message="Xin chào")
     _, queued = store.enqueue_run(
@@ -125,7 +125,7 @@ async def test_real_model_worker_emits_validated_deltas() -> None:
     engine = create_engine(pg_url)
     Base.metadata.create_all(engine)
     store = ConversationStore(sessionmaker(bind=engine))
-    conversation = store.create("model-owner", "B")
+    conversation = store.create("model-owner")
     cid = UUID(conversation.id)
     _, queued = store.enqueue_run(
         "model-owner",
@@ -184,7 +184,7 @@ async def test_two_workers_finish_independent_runs_and_reconcile_missing_termina
     events = RunEventStream(redis, terminal_ttl_seconds=3600)
     runs = []
     for owner in ("owner-a", "owner-b"):
-        conversation = store.create(owner, "B")
+        conversation = store.create(owner)
         cid = UUID(conversation.id)
         _, queued = store.enqueue_run(
             owner,

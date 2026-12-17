@@ -24,7 +24,7 @@ async def test_worker_generates_once_and_persists_exact_stream(tmp_path):
     engine = create_engine(f"sqlite:///{(tmp_path / 'worker.db').as_posix()}")
     Base.metadata.create_all(engine)
     store = ConversationStore(sessionmaker(bind=engine))
-    conversation = store.create("owner", "B")
+    conversation = store.create("owner")
     _, queued = store.enqueue_run(
         "owner",
         UUID(conversation.id),
@@ -67,7 +67,7 @@ async def test_active_cancellation_prevents_successful_message(tmp_path):
     engine = create_engine(f"sqlite:///{(tmp_path / 'cancel.db').as_posix()}")
     Base.metadata.create_all(engine)
     store = ConversationStore(sessionmaker(bind=engine))
-    conversation = store.create("owner", "B")
+    conversation = store.create("owner")
     cid = UUID(conversation.id)
     _, queued = store.enqueue_run(
         "owner",
