@@ -141,6 +141,6 @@ Persists owner-scoped Phase 08 usability study events into `ai_study_telemetry_e
 ```
 
 - **Allowed `event_type`:** `task_started`, `screen_viewed`, `user_action`, `ai_message_sent`, `clarification_selected`, `ai_response_completed`, `native_handoff_opened`, `booking_submitted`, `domain_outcome_verified`, `task_finished`, `task_failed`.
-- **Metadata allowlist:** `selection_kind`, `response_kind`, `ui_block_count`, `card_type`, `source_screen`, `target_screen`, `handoff_target`, `error_category`, `retry_count`. Any other key (including `reply_kind`, `customer_phone`, `token`, `prompt`) returns `422`.
+- **Metadata allowlist:** `agent_condition`, `selection_kind`, `response_kind`, `ui_block_count`, `card_type`, `source_screen`, `target_screen`, `handoff_target`, `error_category`, `retry_count`. Any other key (including `reply_kind`, `customer_phone`, `token`, `prompt`) returns `422`.
 - **Completion & dedup:** Android emits `ai_response_completed` on both SSE `done` and REST reconciliation (`applyAuthoritativeRun`), deduplicated per `run_id` within `AiChatViewModel`.
 - **Known limitations:** Metadata values are bounded strings/primitives (max 120 chars) rather than per-key enums; Android sends telemetry fire-and-forget, so offline events may be dropped.

@@ -304,6 +304,7 @@ def test_study_telemetry_endpoint_records_valid_and_blocks_pii() -> None:
                             "duration_ms": 12500,
                             "success": True,
                             "metadata": {
+                                "agent_condition": "B",
                                 "response_kind": "answer",
                                 "ui_block_count": "2",
                             },
