@@ -28,6 +28,8 @@ from homecare_ai.conversation.schemas import (
     ApiEnvelope,
     ConversationMessagesView,
     ConversationView,
+    StudyTelemetryAck,
+    StudyTelemetryBatchInput,
     TurnInput,
     TurnView,
 )
@@ -442,4 +444,22 @@ async def stream_run(
         frames(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post(
+    "/telemetry/events",
+    response_model=ApiEnvelope[StudyTelemetryAck],
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def record_study_telemetry(
+    batch: StudyTelemetryBatchInput,
+    actor: ActorDep,
+    service: ServiceDep,
+) -> Response:
+    ack = await service.record_study_events(actor.subject, batch.events)
+    return envelope_response(
+        status.HTTP_202_ACCEPTED,
+        "Study telemetry events recorded",
+        ack.model_dump(mode="json"),
     )
