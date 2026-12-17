@@ -1,131 +1,272 @@
-# HomeCare AI — modular service
+# HomeCare AI Agent
 
-## Backend run streaming (2026-12-08)
+Domain-grounded Python AI service (**FastAPI + Pydantic AI + SQLAlchemy + Alembic + RabbitMQ + Redis**) powering the **HomeCare Customer AI Assistant** (Architecture V2 — Controlled Read-Only Workflows & Native UI Handoff).
 
-The backend now has a run-based API, RabbitMQ worker entrypoint, Redis Stream SSE replay, and owner-scoped cancellation. The existing synchronous JSON `/messages` route remains. [REST and SSE contract](docs/api/run-streaming.md) describes the exact events, reconnection rules, and deployment inputs. The [Compose overlay](../homecare-api/compose.ai.yml) runs API and workers from one image; Web and Android chat frontends are separate future work. A live deployment still requires the dedicated AI database migration and environment configuration.
+---
 
-Python modular monolith for HomeCare assistant flows. Java remains authoritative for business rules, authorization, transactions, and persisted outcomes. This repository contains AI-owned conversations, model orchestration, safe read tools, and scoped HomeCare REST clients; it does not invent the still-unverified Gateway identity or Java action APIs.
+## Project Overview
 
-## 1. Kiến trúc và quyết định
+HomeCare AI Agent helps HomeCare customers inspect their household appliances, check warranties and maintenance schedules, search services and spare parts, review bookings, orders, quotations, and returns, and transition smoothly into native Android workflows.
 
-Chọn **modular monolith Python** (FastAPI + Pydantic AI + HTTPX + SQLAlchemy + Alembic), một process AI, thay vì mỗi agent một microservice hoặc tự viết agent framework. Java HomeCare giữ nghiệp vụ, authorization, transaction và trạng thái chính thức. AI chỉ giữ hội thoại, run, evidence, checkpoint. Android gửi customer approval trực tiếp qua Gateway đến Java; không phê duyệt bằng nội dung chat. REST cho AI ingress và AI → Gateway; Java giữ gRPC/RabbitMQ hiện có. Không cần hoàn thiện E-commerce v0.2 ngoài các dependency của hành trình dịch vụ.
+The service follows a strict **read-only + native handoff** boundary:
+- **HomeCare Java microservices** remain the sole authoritative source for domain rules, authorization, inventory, pricing, bookings, quotations, payments, and warranties.
+- **HomeCare AI Agent** executes verified read-only lookups through Spring Cloud Gateway, renders grounded Vietnamese answers with structured UI cards, and hands off write actions (such as booking creation) to native Android screens where the customer confirms directly against Java APIs.
+
+---
+
+## Features
+
+- **21 Typed Read-Only Business Tools** across Household Devices, Service Providers, Bookings/Quotations, Commerce/Orders/Returns, and Reviews.
+- **Evidence-Grounded Vietnamese Renderer** with structured `ReplyPlan` and `presentation_intent` (`summary`, `comparison`, `recommendation`, `clarification`, `status`, `next_step`).
+- **Direct Verified Streaming Pipeline** via PostgreSQL Outbox → RabbitMQ → Worker → Redis Streams → SSE (`Last-Event-ID` replay, cooperative cancellation, no redundant second LLM pass).
+- **9 Validated Native UI Blocks** (`device_choice`, `saved_address_choice`, `service_card`, `product_card`, `warranty_card`, `maintenance_card`, `booking_card`, `order_card`, `quotation_card`) with actor-bound reference resolution and contextual Android booking handoff.
+- **Conversation Persistence & History** with optimistic concurrency (`expected_version`), idempotent `message_id` + payload fingerprinting, cursor pagination (`before_version`), and active-run reconciliation.
+- **Phase 08 Study Telemetry API** (`POST /api/v1/ai/telemetry/events`) separating usability study conditions (`MANUAL` vs `AI_ASSISTED`) from internal agent runtime conditions (`B`, `C`, `D`) with a strict metadata key allowlist.
+
+---
+
+## System Architecture
 
 ```mermaid
 flowchart TD
-  A[Android Manual or Chat] --> G[HomeCare Gateway]
-  G --> J[Java domain services]
-  G -. future scoped ingress .-> API[FastAPI conversation API]
-  API --> C[Conversation store]
-  C --> R[Shared agent runtime B/C/D]
-  R --> L[Model factory: Ollama or OpenAI-compatible]
-  R --> T[Typed read tools]
-  T --> H[HTTPX allowlisted adapters]
-  H --> G
-  J --> D[(Java domain DB)]
-  C --> P[(Dedicated AI PostgreSQL)]
-  R -. future deferred checkpoint .-> X[Java-owned action protocol]
-  X --> G
+  App["Android Customer App"] -->|Bearer JWT| GW["Spring Cloud Gateway"]
+  GW -->|X-Internal-Gateway-Secret + JWT| API["FastAPI AI API (/api/v1/ai/*)"]
+  API --> PG[("AI PostgreSQL\nai_conversations, ai_turns,\nai_run_outbox, ai_study_telemetry_events")]
+  API --> RT["Pydantic AI Runtime\n(B: Single Primary Agent | C/D: Orchestrator + Workers)"]
+  RT --> LLM["LLM Provider\n(Ollama / OpenAI-compatible)"]
+  RT --> Tools["21 Read-Only Tools\n(Actor-Bound Opaque Refs)"]
+  Tools -->|Allowlisted HTTPX| GW
+  RT --> Render["Deterministic Vietnamese Renderer\n+ Validated UI Block Builders"]
+  Render --> PG
+  PG -->|Outbox + Publisher Confirms| MQ["RabbitMQ (ai.runs + DLQ)"]
+  MQ --> W["AI Worker\n(Direct Verified Chunk Streaming)"]
+  W --> Redis["Redis Streams"]
+  Redis -->|SSE + Last-Event-ID| API
+  API -->|SSE| GW
+  GW -->|SSE| App
 ```
 
-**Implemented:** `/health` and `/ready`; environment configuration; fifteen read tools registered through native Pydantic AI `FunctionToolset`; run-local opaque references and bounded evidence; owner-scoped conversation persistence; Alembic migration; B single agent and shared C/D worker runtime. **Not integrated or enabled:** public chat ingress, Gateway actor verification, Java-owned action execution, lifecycle writes, restart recovery, Android assistant, and the actual research runner. Unit tests use local HTTPX mocks and SQLite; they are not live HomeCare evidence.
+- **Database isolation:** AI owns its own PostgreSQL schema (`ai_conversations`, `ai_turns`, `ai_run_outbox`, `ai_study_telemetry_events`) and never queries HomeCare Java databases directly.
+- **Manual independence:** HomeCare's traditional Manual screens communicate directly with Java services through Gateway and remain fully operational if the AI service or LLM provider is unavailable.
 
-## 2. Source layout
+---
+
+## Agent Architecture and Experimental Conditions
+
+One shared Pydantic AI runtime (`src/homecare_ai/agents/runtime.py`) serves three trusted server-configured experimental conditions (`AI_CONDITION`):
+
+| Condition | Runtime Topology | Shared Invariants |
+|---|---|---|
+| **`B`** *(default)* | **Single Primary Agent** (`primary_single`) with direct access to all 21 read-only tools (`all_reads`). | Same model/settings, read tools, `ReplyPlan` schema, deterministic renderer, `ReferenceRegistry`, and shared task usage budget. |
+| **`C`** | **Orchestrator + Generalist Workers** (`primary_workflow` + 4 optional read-only workers using generalist instructions). | Same primary prompt, delegation tools (`device_context`, `symptom_triage`, `service_options`, `lifecycle_context`), tool grants, schemas, and budget ledger. |
+| **`D`** | **Orchestrator + Role-Specialized Workers** (`device_worker`, `triage_worker`, `service_worker`, `lifecycle_worker`). | Identical to `C` in every aspect except worker role instruction text. |
+
+> **Important distinction:** `B`, `C`, and `D` are **internal agent architecture conditions** configured on the server (`AI_CONDITION`). Usability evaluation conditions (`MANUAL` vs `AI_ASSISTED`) are tracked separately in Phase 08 Study Telemetry.
+
+---
+
+## Conversation and Streaming Lifecycle
+
+```mermaid
+sequenceDiagram
+  participant Client as Android Client
+  participant GW as Gateway
+  participant API as FastAPI AI API
+  participant RT as Pydantic AI + Renderer
+  participant PG as AI PostgreSQL
+  participant MQ as RabbitMQ
+  participant W as AI Worker
+  participant Redis as Redis Streams
+
+  Client->>GW: POST /api/v1/ai/conversations/{id}/runs (TurnInput)
+  GW->>API: Forward + X-Internal-Gateway-Secret
+  API->>PG: Preflight (owner, version, idempotency)
+  API->>RT: Run read-only tools -> validate ReplyPlan -> render Vietnamese + build ui_blocks
+  RT-->>API: Verified source_text + ui_blocks
+  API->>PG: Atomic commit (ai_turns + ai_run_outbox)
+  API-->>Client: 202 Accepted (run_id, status=QUEUED)
+
+  W->>PG: Poll outbox -> publish run_id (Publisher Confirms)
+  MQ->>W: Deliver run_id (prefetch=1, manual ack)
+  W->>PG: Claim run with lease (status=RUNNING)
+  W->>Redis: Append status=RUNNING
+  loop Direct verified chunk streaming (no 2nd LLM call)
+    W->>PG: Check cancel_requested
+    W->>Redis: Append delta chunk (word/newline boundary)
+  end
+  W->>PG: Persist final reply (status=COMPLETED)
+  W->>Redis: Append done (reply_kind, requested_fields, ui_blocks)
+
+  Client->>API: GET /runs/{run_id}/stream (optional Last-Event-ID)
+  API->>Redis: Replay + follow live events
+  Redis-->>Client: SSE frames (status, delta, done)
+```
+
+### Direct Verified Streaming Benefits (V2)
+
+In V2, the worker streams `source_text` directly via `stream_direct_verified_reply()` (`agents/streaming_reply.py`) on natural word/newline boundaries instead of invoking a second LLM copy-writer pass:
+- **Lower latency & zero extra token cost:** eliminates the second model inference round-trip per turn while preserving incremental SSE delivery.
+- **Exact data consistency:** every emitted chunk is prefix-verified against the deterministic renderer's `source_text`, guaranteeing concatenated SSE deltas match the durable PostgreSQL `reply`.
+- **Resilience:** preserves single-worker leases, outbox republication, idempotent `message_id` retries, cooperative cancellation (`POST /runs/{run_id}/cancel`), and `Last-Event-ID` reconnection.
+
+*(No fabricated speedup percentages are reported here; benchmark figures require controlled live runtime measurement.)*
+
+---
+
+## Grounded Response and Native UI Integration
+
+1. **Structured `ReplyPlan` & `presentation_intent`:** The model returns a strict `ReplyPlan` (`kind`, `evidence_refs`, `requested_fields`, `presentation_intent` ∈ `{summary, comparison, recommendation, clarification, status, next_step}`)—never free-form business facts or raw UUIDs.
+2. **Deterministic Vietnamese Renderer (`agents/outputs.py`):**
+   - Formats VND currency (`150.000 đ`), ratings (`4,8/5 (120 đánh giá)`), and explicit `0 đ` amounts without falsy fallbacks.
+   - Preserves `inspectionFeePolicy`, `inspectionFeeWarning`, and mandatory warranty disclaimers (*"Hồ sơ bảo hành không đồng nghĩa yêu cầu bảo hành đã được chấp nhận."*).
+   - Enforces fail-closed downgrades (`UNAVAILABLE`/`REAUTH_REQUIRED` → `unavailable`, `EMPTY` → `no_match`, `NEED_INPUT` → `saved_address` clarification, hazard symptoms → `safety_escalation`).
+3. **9 Validated UI Blocks (`ui_blocks`):**
+   - `device_choice`, `saved_address_choice`, `service_card`, `product_card`, `warranty_card`, `maintenance_card`, `booking_card`, `order_card`, `quotation_card`.
+   - Every resource-backed card resolves its opaque reference through `ReferenceRegistry.resolve(..., actor_id)`; `order_card` and `quotation_card` fail closed (`None`) on invalid/cross-actor references.
+4. **Contextual Native Handoff (Android):**
+   - Selecting a `device_choice` persists `confirmedDeviceId` only after `POST /runs` succeeds (and preserves it across network-error retries).
+   - Tapping **"Đặt lịch ngay"** on a `service_card` opens Android's native booking screen pre-populated with `serviceId`, `preferredProviderId`, and `deviceId`, where the native screen re-validates all terms against Java APIs.
+
+---
+
+## Security and Privacy
+
+- **Zero-trust ingress:** Protected endpoints fail closed if `AI_GATEWAY_SECRET`, `AI_JWT_ISSUER`, or `AI_JWKS_URL` is missing; `X-Organization-Id` requests are rejected (`403`).
+- **Actor-bound opaque references:** Java UUIDs are mapped to random run-local refs (`ReferenceRegistry`) bound to `actor_id` before entering model context. Cross-actor or cross-type refs fail closed without calling Gateway.
+- **Address PII isolation:** Saved addresses are resolved server-side via `_resolve_confirmed_area()`. Selecting `saved_address_choice` sends `"[selection:saved_address]"` to the model (never forwarding street addresses, phone numbers, or user-defined address labels).
+- **No token persistence:** Customer Bearer JWTs are used only for live Gateway read calls during `POST /runs` and are never stored in PostgreSQL, RabbitMQ, or Redis.
+- **Study telemetry privacy (`POST /api/v1/ai/telemetry/events`):** Owner-scoped persistence in `ai_study_telemetry_events` with a strict metadata key allowlist (`selection_kind`, `response_kind`, `ui_block_count`, `card_type`, `source_screen`, `target_screen`, `handoff_target`, `error_category`, `retry_count`). Keys outside the allowlist (such as `reply_kind`, `customer_phone`, `token`, `prompt`) are rejected with `422`.
+  - *Known limitation:* Metadata values are currently length-bounded strings/primitives rather than per-key enums, and Android sends telemetry fire-and-forget (events can be dropped on network failure).
+
+---
+
+## Technology Stack
+
+- **Runtime:** Python `3.12.16`, `uv 0.13.8`
+- **Web & Validation:** FastAPI, Uvicorn, Pydantic `>=2.14.4`, `pydantic-settings >=2.16.4`
+- **Agent Framework:** `pydantic-ai-slim[openai] >=2.79.0` (Ollama or OpenAI-compatible endpoints)
+- **HTTP & Auth:** HTTPX, `pyjwt[crypto] >=2.10.1` (Supabase JWKS `ES256`/`RS256`)
+- **Persistence & Messaging:** SQLAlchemy `>=2.1.10`, Alembic `>=1.20.1`, `psycopg[binary] >=3.3.9`, Redis `>=8.2.0` (Streams), `aio-pika >=10.2.3` (RabbitMQ)
+- **Quality & Testing:** Ruff, Pyright, Pytest, `pytest-asyncio >=1.5.0`
+
+---
+
+## Project Structure
 
 ```text
 homecare-ai-agent/
 ├── src/homecare_ai/
-│   ├── main.py, config.py, database.py, observability.py
-│   ├── agents/{model.py,context.py,runtime.py,outputs.py}
-│   ├── clients/homecare/{client.py,errors.py,household.py,provider.py,booking.py,review.py}
-│   ├── conversation/{schemas.py,service.py,repository.py}
-│   └── tools/{toolsets.py,references.py,evidence.py,household.py,provider.py,booking.py,review.py}
-├── migrations/{env.py,versions/0001_conversations.py}
-├── research/          # F10 code deferred; protocol lives under docs/research/
-├── tests/{unit,integration,e2e}/
-├── specs/001-python-service-foundation/{spec.md,plan.md,tasks.md}
-├── pyproject.toml, uv.lock, alembic.ini
-└── architecture.md
+│   ├── main.py, config.py, auth.py, database.py, observability.py
+│   ├── queue.py, stream.py, worker.py
+│   ├── agents/
+│   │   ├── model.py              # Model factory (Ollama / OpenAI-compatible)
+│   │   ├── context.py            # Run evidence store & opaque reference registry
+│   │   ├── runtime.py            # Shared B/C/D Pydantic AI runtime
+│   │   ├── outputs.py            # ReplyPlan, Vietnamese renderer, UI block builders
+│   │   └── streaming_reply.py    # Direct verified chunk streaming
+│   ├── clients/homecare/         # Allowlisted HTTPX clients (household, provider, booking, commerce, review)
+│   ├── conversation/             # FastAPI router (api.py), schemas.py, service.py, repository.py
+│   └── tools/                    # 21 read-only tools, evidence projection, actor-bound refs
+├── migrations/versions/          # Alembic 0001..0004 (conversations -> study_telemetry_events)
+├── scripts/                      # ollama_smoke.py, eval_live_test_gemini.py
+├── docs/                         # Active technical docs, API contracts, research & archives
+└── tests/                        # Unit, hardening/V2 contract, and opt-in integration tests
 ```
 
-The source tree contains implemented modules and required package markers. No public conversation router or action package is exposed until its external contracts are verified.
+---
 
-## 3. Khởi tạo trên Windows
-
-From the existing `homecare-ai-agent` checkout:
+## Installation and Configuration
 
 ```powershell
-cd C:/Projects/homecare/homecare-ai-agent
+cd C:\Projects\homecare\homecare-ai-agent
 if (!(Test-Path .env)) { Copy-Item .env.example .env }
 uv sync --locked
-uv run --locked python --version
-uv run --locked pytest -q
 ```
 
-Dependencies are recorded in `uv.lock`. `uv sync --locked` must succeed before development; no runtime provider call is needed for local unit tests.
+Key environment variables (full template in [.env.example](.env.example)):
 
-```powershell
-ollama pull qwen3.5:9b
-ollama list
-ollama ps
-# Nếu Ollama chưa chạy, khởi động ứng dụng Ollama hoặc ollama serve.
-Invoke-RestMethod http://127.0.0.1:11434/api/tags
-uv run --locked python scripts/ollama_smoke.py
-```
-
-`ollama_smoke.py` checks a synthetic native tool call and structured output against the configured local Ollama model. It refuses non-local endpoints and does not contact HomeCare. There is no synthetic customer chat CLI yet; the application has not been verified against a running Gateway or Java environment.
-
-Health server:
-
-```powershell
-uv run --locked uvicorn homecare_ai.main:app --host 127.0.0.1 --port 8000
-# Terminal khác:
-Invoke-RestMethod http://127.0.0.1:8000/health
-```
-
-## 4. Model-agnostic configuration
-
-`.env` is runtime configuration. `LLM_PROVIDER` selects `ollama` or `openai-compatible`; `agents/model.py` owns the shared factory. No automatic provider fallback is configured. Use an already-installed local model for zero API spending; remote models remain disabled unless explicitly allowed by settings.
-
-| Biến | Ý nghĩa |
+| Variable | Purpose |
 |---|---|
-| `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL` | Nguồn model, model ID bắt buộc, OpenAI-compatible base URL kết thúc `/v1` |
-| `LLM_API_KEY` | Secret nếu cần; không log/đưa vào model context |
-| `LLM_ALLOW_REMOTE` | Mặc định false, không tự cấp quyền gửi dữ liệu hoặc phát sinh phí |
-| `LLM_TEMPERATURE`, `LLM_MAX_OUTPUT_TOKENS`, `LLM_TIMEOUT_SECONDS`, `LLM_RETRIES` | Sampling, giới hạn output, thời gian và retries ở Agent (SDK retries tắt) |
-| `AGENT_REQUEST_LIMIT`, `AGENT_TOTAL_TOKEN_LIMIT`, `AGENT_TOOL_CALL_LIMIT`, `AGENT_RUN_TIMEOUT_SECONDS` | Shared budget trong một run kể cả worker; giới hạn token là số usage do framework ghi nhận, không phải hard spend cap |
-| `AI_GATEWAY_READ_LIMIT` | Giới hạn HTTP reads trong một run |
-| `AI_GATEWAY_URL`, `AI_GATEWAY_TIMEOUT_SECONDS`, `AI_GATEWAY_SECRET` | Trusted Gateway URL, timeout và secret kiểm chứng `X-Internal-Gateway-Secret` |
-| `AI_JWT_ISSUER`, `AI_JWT_AUDIENCE`, `AI_JWKS_URL` | Cấu hình xác thực Supabase JWT (`ES256`/`RS256`); fail-closed nếu thiếu |
-| `AI_DATABASE_URL` | SQLite cho dev cô lập (`sqlite:///...`); PostgreSQL (`postgresql+psycopg://...`) cho runtime thật |
+| `AI_CONDITION` | Server-assigned agent condition: `B` (default), `C`, or `D` |
+| `AI_DATABASE_URL` | `sqlite:///...` (local dev/tests) or `postgresql+psycopg://...` (runtime; loopback-only unless `AI_ALLOW_REMOTE_DATABASE=true`) |
+| `AI_MIGRATION_DATABASE_URL` | Optional distinct PostgreSQL URL for Alembic migrations |
+| `AI_REDIS_URL`, `AI_RABBITMQ_URL` | Redis Streams and RabbitMQ broker URLs |
+| `AI_GATEWAY_URL`, `AI_GATEWAY_SECRET` | HomeCare Gateway base URL and shared `X-Internal-Gateway-Secret` |
+| `AI_JWT_ISSUER`, `AI_JWT_AUDIENCE`, `AI_JWKS_URL` | Supabase JWT verification settings (fail-closed if unset) |
+| `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY` | `ollama` or `openai-compatible`; remote hosts blocked unless `LLM_ALLOW_REMOTE=true` |
+| `AGENT_REQUEST_LIMIT`, `AGENT_TOTAL_TOKEN_LIMIT`, `AGENT_TOOL_CALL_LIMIT` | Per-task shared usage budget |
 
-API đọc/hội thoại hiện được mount dưới `/api/v1/ai/conversations*` (xác thực Bearer JWT, chặn `X-Organization-Id`, trả envelope chuẩn HomeCare `ApiEnvelope`). Các tác vụ write/action vẫn bị khóa ở Java/F06–F07.
+---
 
-## 5. Database
+## Running the Application
 
-The service does not create schemas on startup. Use Alembic for a provisioned database; SQLite is used only by isolated unit tests.
+### 1. Apply Database Migrations
 
 ```powershell
-# Ví dụ với PostgreSQL cô lập đã provision, nhập DSN thật qua environment được bảo vệ.
-# Không copy mật khẩu mẫu vào repo.
-$env:AI_DATABASE_URL='postgresql+psycopg://USER:PASSWORD@HOST:PORT/homecare_ai'
+$env:AI_DATABASE_URL='postgresql+psycopg://USER:PASSWORD@127.0.0.1:5432/homecare_ai'
 uv run --no-sync alembic upgrade head
 ```
 
-Migration hiện tạo hai bảng `conversations` (owner, trusted mode, version, busy) và `turns` (message_id, version, prompt, reply, usage, status). Unique `(conversation_id, message_id)` và `(conversation_id, version)` chống duplicate. Không lưu database Java, customer token, serial number hoặc raw provider payload. Khi vận hành thật, PII trong message/user-visible history vẫn cần retention, access control, encryption và export redaction. Migration được thử bằng SQLite, chưa chạy PostgreSQL. Cần quyền DB riêng, migration role và runtime role, không dùng credentials Java.
-
-## 6. Kiểm thử và commit
+### 2. Start API and Worker
 
 ```powershell
-uv run --locked pytest -q
-uv run --locked ruff check src tests migrations scripts
-uv run --locked ruff format --check src tests migrations scripts
-uv run --locked pyright src migrations tests scripts
+# Terminal 1 — FastAPI HTTP/SSE server
+uv run --no-sync uvicorn homecare_ai.main:app --host 127.0.0.1 --port 8000
+
+# Terminal 2 — RabbitMQ -> Redis Streams background worker
+uv run --no-sync python -m homecare_ai.worker
 ```
 
-The tests exercise deterministic code, local HTTPX mocks and SQLite. They do not claim a live Ollama or HomeCare run. Continue S1 structured-output/tool-calling and shared-usage checks against an installed free local model before runtime acceptance.
+For containerized deployment alongside HomeCare microservices, use the Compose overlay in `../homecare-api/compose.ai.yml`.
 
-## 7. Tài liệu code
+---
 
-- `architecture.md`: module ownership, B/C/D runtime, and F01–F10 gates.
-- `docs/architecture/`: Java ownership, lifecycle contracts, and research gates.
-- `specs/001-python-service-foundation/`: canonical spec, plan, and tasks for this refactor.
+## API Overview
+
+Base prefix: `/api/v1/ai` (all responses wrapped in HomeCare `ApiEnvelope`). Full request/response schemas and SSE wire examples are documented in [docs/api/run-streaming.md](docs/api/run-streaming.md).
+
+| Method & Path | Description |
+|---|---|
+| `GET /health`, `GET /ready` | Liveness and readiness probes |
+| `POST /api/v1/ai/conversations` | Create an owner-scoped conversation |
+| `GET /api/v1/ai/conversations` | List conversations with `preview` and `active_run_id` |
+| `GET /api/v1/ai/conversations/{id}` | Fetch conversation metadata |
+| `GET /api/v1/ai/conversations/{id}/messages` | Paginated ascending turn history (`before_version`, `limit`) with `ui_blocks` |
+| `POST /api/v1/ai/conversations/{id}/runs` | Plan, ground, and enqueue an async run (`202 Accepted`) |
+| `GET /api/v1/ai/conversations/{id}/runs/{run_id}` | Reconcile durable run state and final reply from PostgreSQL |
+| `GET /api/v1/ai/conversations/{id}/runs/{run_id}/stream` | Stream SSE events from Redis Streams (`Last-Event-ID` supported) |
+| `POST /api/v1/ai/conversations/{id}/runs/{run_id}/cancel` | Cooperatively cancel an active run |
+| `POST /api/v1/ai/conversations/{id}/messages` | Synchronous JSON turn endpoint (legacy/fallback) |
+| `POST /api/v1/ai/telemetry/events` | Record privacy-safe Phase 08 study telemetry batch (`202 Accepted`) |
+
+---
+
+## Testing and Quality Checks
+
+Run the exact CI pipeline defined in [.github/workflows/ci.yml](.github/workflows/ci.yml):
+
+```powershell
+uv run --no-sync ruff format --check src tests migrations scripts
+uv run --no-sync ruff check src tests migrations scripts
+uv run --no-sync pyright src tests migrations scripts
+uv run --no-sync pytest -q
+```
+
+- **Unit & contract tests** run offline with HTTPX mocks and SQLite in-memory (no live LLM or Gateway required).
+- **Opt-in integration tests** (skipped by default unless environment variables are provided):
+  - `tests/integration/test_run_backends.py` (`AI_TEST_POSTGRES_URL`, `AI_TEST_RABBITMQ_URL`)
+  - `tests/integration/test_model_streaming.py` (`AI_TEST_OLLAMA=1`)
+  - `tests/integration/test_live_e2e_gateway.py` (`AI_TEST_E2E_GATEWAY_URL`, `AI_TEST_E2E_JWKS_URL`, `AI_TEST_E2E_SEED_MANIFEST`)
+
+---
+
+## Documentation Index
+
+See [docs/README.md](docs/README.md) for the complete index distinguishing **Active**, **Historical**, and **Superseded** documents.
+
+- **API & Streaming Contract:** [docs/api/run-streaming.md](docs/api/run-streaming.md)
+- **System Architecture:** [docs/architecture/system-design.md](docs/architecture/system-design.md)
+- **Agent Design & Conditions:** [docs/architecture/agent-design.md](docs/architecture/agent-design.md)
+- **Read-Only Tool Contracts:** [docs/architecture/tool-contracts.md](docs/architecture/tool-contracts.md)
+- **Research & Experiment Protocol:** [docs/research/experiment-design.md](docs/research/experiment-design.md)
+- **Demo & Thesis Evidence:** [docs/testing/ai-assistant-demo-and-thesis-evidence.md](docs/testing/ai-assistant-demo-and-thesis-evidence.md)
