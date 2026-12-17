@@ -158,7 +158,7 @@ def test_build_ui_blocks_validates_actor_refs_and_never_fabricates_ratings() -> 
 
 def test_conversation_history_endpoint_pagination_preview_and_owner_isolation() -> None:
     store = _make_store()
-    conv = store.create("user-a", "B")
+    conv = store.create("user-a")
     conv_id = UUID(conv.id)
 
     turn1 = TurnInput(
@@ -209,7 +209,6 @@ def test_conversation_history_endpoint_pagination_preview_and_owner_isolation() 
     settings_kwargs: dict[str, Any] = {
         "_env_file": None,
         "ai_gateway_secret": "test-secret",
-        "ai_condition": "B",
     }
     settings = Settings(**settings_kwargs)
     app = FastAPI()

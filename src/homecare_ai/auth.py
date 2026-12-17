@@ -77,8 +77,11 @@ class SupabaseJwtVerifier:
                 algorithms=[algorithm],
                 issuer=self._issuer,
                 audience=self._audience,
+                leeway=60,
                 options={"require": ["exp", "iat", "sub", "iss", "aud"]},
             )
+            if float(claims["exp"]) <= time.time():
+                raise AuthenticationError("invalid bearer token")
         except AuthenticationError:
             raise
         except (jwt.PyJWTError, httpx.HTTPError, ValueError, TypeError) as exc:

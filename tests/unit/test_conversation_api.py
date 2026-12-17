@@ -66,7 +66,6 @@ def _test_settings(tmp_path: Path, **overrides: Any) -> Settings:
     config: dict[str, Any] = {
         "_env_file": None,
         "ai_database_url": f"sqlite:///{db_file.as_posix()}",
-        "ai_condition": "B",
         "ai_jwt_issuer": ISSUER,
         "ai_jwt_audience": AUDIENCE,
         "ai_jwks_url": "https://project.supabase.co/auth/v1/.well-known/jwks.json",
@@ -374,7 +373,7 @@ def test_conversation_endpoints_enforce_auth_ownership_idempotency_and_runs(
         assert body["traceId"] == "corr-ai-1"
         conv = body["data"]
         conv_id = conv["id"]
-        assert conv["condition"] == "B"
+        assert "condition" not in conv
         assert conv["version"] == 0
         assert conv["created_at"] and conv["updated_at"]
 
@@ -623,7 +622,7 @@ async def test_cumulative_budget_and_corrupt_condition_and_cd_modes() -> None:
             HomeCareClients(HomeCareClient(http)), ReferenceRegistry("customer-1")
         )
         # Turn 1 consumes 1 request; turn 2 hits cumulative UsageLimitExceeded
-        conv_b = await service.create("customer-1", "B")
+        conv_b = await service.create("customer-1")
         first = await service.process_turn(
             "customer-1",
             conv_b.id,
@@ -642,38 +641,21 @@ async def test_cumulative_budget_and_corrupt_condition_and_cd_modes() -> None:
         assert second.status == "FAILED"
         assert second.usage["error_type"] == "UsageLimitExceeded"
 
-        # Modes C and D execute cleanly
-        for mode in ("C", "D"):
-            conv_cd = await service.create("customer-1", mode)
-            turn_cd = await service.process_turn(
-                "customer-1",
-                conv_cd.id,
-                TurnInput(
-                    message_id=uuid4(), expected_version=0, message=f"Mode {mode}"
-                ),
-                deps,
-            )
-            assert turn_cd.status == "COMPLETED"
-
-        # Corrupt DB condition rejected before claim(), so busy stays False
+        # Legacy conversations with old condition column remain runnable under unified 1+3 runtime
         from homecare_ai.conversation.repository import ConversationRow
 
-        conv_bad = await service.create("customer-1", "B")
+        conv_legacy = await service.create("customer-1")
         with sessions.begin() as db:
-            row = db.get(ConversationRow, str(conv_bad.id))
+            row = db.get(ConversationRow, str(conv_legacy.id))
             assert row is not None
-            row.condition = "X"
-        with pytest.raises(RuntimeError, match="condition"):
-            await service.process_turn(
-                "customer-1",
-                conv_bad.id,
-                TurnInput(message_id=uuid4(), expected_version=0, message="Bad"),
-                deps,
-            )
-        with sessions() as db:
-            reloaded = db.get(ConversationRow, str(conv_bad.id))
-            assert reloaded is not None
-            assert reloaded.busy is False
+            row.condition = "B"
+        legacy_turn = await service.process_turn(
+            "customer-1",
+            conv_legacy.id,
+            TurnInput(message_id=uuid4(), expected_version=0, message="Legacy turn"),
+            deps,
+        )
+        assert legacy_turn.status == "COMPLETED"
 
     engine.dispose()
 
@@ -704,7 +686,7 @@ async def test_cancelled_turn_releases_busy_lock(
         deps = HomeCareContext(
             HomeCareClients(HomeCareClient(http)), ReferenceRegistry("customer-1")
         )
-        conv = await service.create("customer-1", "B")
+        conv = await service.create("customer-1")
         with pytest.raises(asyncio.CancelledError):
             await service.process_turn(
                 "customer-1",

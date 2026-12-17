@@ -173,11 +173,8 @@ def _area_from_address(row: dict[str, Any]) -> ConfirmedArea | None:
     response_model=ApiEnvelope[ConversationView],
     status_code=status.HTTP_201_CREATED,
 )
-async def create_conversation(
-    request: Request, actor: ActorDep, service: ServiceDep
-) -> Response:
-    settings: Settings = request.app.state.settings
-    created = await service.create(actor.subject, settings.ai_condition)
+async def create_conversation(actor: ActorDep, service: ServiceDep) -> Response:
+    created = await service.create(actor.subject)
     return envelope_response(
         status.HTTP_201_CREATED,
         "Conversation created",

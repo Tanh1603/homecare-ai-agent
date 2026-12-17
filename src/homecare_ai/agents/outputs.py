@@ -6,7 +6,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from homecare_ai.tools.evidence import ReadResult
 from homecare_ai.tools.references import ReferenceRegistry, ResourceType
 
-Mode = Literal["B", "C", "D"]
 FieldName = Literal[
     "device",
     "symptoms",
@@ -62,6 +61,21 @@ class ProposedMaintenanceAction(BaseModel):
         return cleaned
 
 
+SafetyStatus = Literal["safe", "caution", "needs_professional_inspection", "hazard"]
+
+
+class DiagnosticAssessment(BaseModel):
+    """Structured multimodal/symptom assessment without invented confidence scores."""
+
+    model_config = ConfigDict(extra="forbid")
+    observations: list[str] = Field(default_factory=list, max_length=6)
+    possible_causes: list[str] = Field(default_factory=list, max_length=6)
+    uncertainty: Literal["low", "medium", "high"] = "medium"
+    safety_status: SafetyStatus = "needs_professional_inspection"
+    missing_information: list[str] = Field(default_factory=list, max_length=6)
+    recommended_next_step: str | None = Field(default=None, max_length=300)
+
+
 class ReplyPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: ReplyKind
@@ -70,6 +84,7 @@ class ReplyPlan(BaseModel):
     requested_fields: list[FieldName] = Field(default_factory=list, max_length=4)
     presentation_intent: PresentationIntent | None = None
     proposed_action: ProposedMaintenanceAction | None = None
+    diagnostic_assessment: DiagnosticAssessment | None = None
 
 
 class Reply(BaseModel):
@@ -82,7 +97,7 @@ class Reply(BaseModel):
 
 
 class WorkerResult(BaseModel):
-    """Typed non-authoritative evidence summary returned by C/D read-only workers."""
+    """Typed non-authoritative evidence summary returned by read-only specialist agents."""
 
     model_config = ConfigDict(extra="forbid")
     status: Literal[
@@ -97,6 +112,8 @@ class WorkerResult(BaseModel):
     evidence_refs: list[str] = Field(default_factory=list, max_length=4)
     unmet_fields: list[FieldName] = Field(default_factory=list, max_length=4)
     uncertainty: str | None = Field(default=None, max_length=300)
+    recommended_next_step: str | None = Field(default=None, max_length=300)
+    safety_status: SafetyStatus | None = None
 
 
 QUESTIONS: dict[FieldName, str] = {
@@ -755,10 +772,17 @@ def _row_to_ui_block(
             )
             if p
         ]
+        request_ref = _str_or_none(row.get("requestRef"))
+        request_id = (
+            registry.resolve(request_ref, ResourceType.SERVICE_REQUEST, actor_id)
+            if request_ref is not None
+            else None
+        )
         return {
             "type": "quotation_card",
             "selection_ref": ref,
             "resource_id": str(rid),
+            "request_id": str(request_id) if request_id is not None else None,
             "title": title,
             "subtitle": " · ".join(sub_parts) if sub_parts else None,
             "status": _str_or_none(row.get("status")),
@@ -823,14 +847,40 @@ def _find_schedule_row(
     return None
 
 
+def _find_device_label(
+    device_ref: str | None,
+    evidence_refs: list[str],
+    evidence: dict[str, ReadResult],
+) -> str | None:
+    """Resolve displayed device label strictly from verified evidence (never model output)."""
+    if not device_ref:
+        return None
+    for ref in evidence_refs:
+        record = evidence.get(ref)
+        if record is None or record.operation not in {"devices", "device_details"}:
+            continue
+        for row in record.items:
+            if row.get("ref") == device_ref or record.operation == "device_details":
+                name = _str_or_none(row.get("name"))
+                if name:
+                    return name
+    return None
+
+
 def build_maintenance_action_block(
     proposed: ProposedMaintenanceAction,
     evidence_refs: list[str],
     evidence: dict[str, ReadResult],
     registry: ReferenceRegistry,
     actor_id: str,
+    *,
+    reply_kind: str = "answer",
+    requested_fields: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Build a fail-closed, actor-bound in-chat maintenance confirmation card."""
+    if reply_kind != "answer" or requested_fields:
+        return None
+
     if proposed.action == "set_maintenance_reminder":
         if not proposed.schedule_ref or proposed.desired_enabled is None:
             return None
@@ -849,15 +899,18 @@ def build_maintenance_action_block(
         )
         if current_enabled is not None and current_enabled == proposed.desired_enabled:
             return None
-        device_ref = proposed.device_ref or _str_or_none(matched_row.get("deviceRef"))
-        device_id = (
-            registry.resolve(device_ref, ResourceType.DEVICE, actor_id)
-            if device_ref is not None
-            else None
-        )
+        evidence_device_ref = _str_or_none(matched_row.get("deviceRef"))
+        if evidence_device_ref is None:
+            return None
+        if proposed.device_ref and proposed.device_ref != evidence_device_ref:
+            return None
+        device_id = registry.resolve(evidence_device_ref, ResourceType.DEVICE, actor_id)
         if device_id is None:
             return None
         schedule_title = _str_or_none(matched_row.get("title")) or "Lịch bảo dưỡng"
+        verified_label = _find_device_label(
+            evidence_device_ref, evidence_refs, evidence
+        )
         return {
             "type": "maintenance_action",
             "action": "set_maintenance_reminder",
@@ -869,7 +922,7 @@ def build_maintenance_action_block(
                 else "Tắt nhắc bảo dưỡng"
             ),
             "subtitle": schedule_title,
-            "device_label": _str_or_none(proposed.device_label),
+            "device_label": verified_label,
             "current_enabled": current_enabled,
             "desired_enabled": proposed.desired_enabled,
             "requires_confirmation": True,
@@ -878,18 +931,26 @@ def build_maintenance_action_block(
     if proposed.action == "create_maintenance_schedule":
         title = _str_or_none(proposed.title)
         due_on = _str_or_none(proposed.due_on)
-        if not proposed.device_ref or not title or not due_on:
+        if (
+            not proposed.device_ref
+            or not title
+            or not due_on
+            or proposed.cadence_months is None
+        ):
             return None
         device_id = registry.resolve(proposed.device_ref, ResourceType.DEVICE, actor_id)
         if device_id is None:
             return None
+        verified_label = _find_device_label(
+            proposed.device_ref, evidence_refs, evidence
+        )
         return {
             "type": "maintenance_action",
             "action": "create_maintenance_schedule",
             "device_id": str(device_id),
             "title": title,
-            "device_label": _str_or_none(proposed.device_label),
-            "cadence_months": proposed.cadence_months or 6,
+            "device_label": verified_label,
+            "cadence_months": proposed.cadence_months,
             "due_on": due_on,
             "desired_enabled": (
                 True if proposed.desired_enabled is None else proposed.desired_enabled
@@ -903,3 +964,22 @@ def build_maintenance_action_block(
         }
 
     return None
+
+
+def build_diagnostic_block(assessment: DiagnosticAssessment) -> dict[str, Any] | None:
+    """Build a structured multimodal diagnostic card (no invented confidence scores)."""
+    observations = [o.strip() for o in assessment.observations if o.strip()]
+    causes = [c.strip() for c in assessment.possible_causes if c.strip()]
+    missing = [m.strip() for m in assessment.missing_information if m.strip()]
+    if not observations and not causes:
+        return None
+    return {
+        "type": "diagnostic_card",
+        "title": "Đánh giá sơ bộ thiết bị",
+        "observations": observations,
+        "possible_causes": causes,
+        "uncertainty": assessment.uncertainty,
+        "safety_status": assessment.safety_status,
+        "missing_information": missing,
+        "recommended_next_step": _str_or_none(assessment.recommended_next_step),
+    }

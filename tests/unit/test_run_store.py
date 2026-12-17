@@ -20,7 +20,7 @@ def test_enqueue_run_is_atomic_idempotent_and_owner_scoped() -> None:
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine)
     store = ConversationStore(sessions)
-    conversation = store.create("customer-1", "B")
+    conversation = store.create("customer-1")
     cid = UUID(conversation.id)
     mid = uuid4()
     turn = TurnInput(message_id=mid, expected_version=0, message="Kiểm tra máy lạnh")
@@ -50,7 +50,7 @@ def test_worker_claim_and_finalization_are_single_owner() -> None:
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     store = ConversationStore(sessionmaker(bind=engine))
-    conversation = store.create("customer-1", "B")
+    conversation = store.create("customer-1")
     _, queued = store.enqueue_run(
         "customer-1",
         UUID(conversation.id),
@@ -75,7 +75,7 @@ def test_queued_cancellation_and_outbox_publication_are_idempotent() -> None:
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     store = ConversationStore(sessionmaker(bind=engine))
-    conversation = store.create("customer-1", "B")
+    conversation = store.create("customer-1")
     cid = UUID(conversation.id)
     _, queued = store.enqueue_run(
         "customer-1",
@@ -102,7 +102,7 @@ def test_expired_queued_run_cannot_execute_after_new_turn() -> None:
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine)
     store = ConversationStore(sessions)
-    conversation = store.create("customer-1", "B")
+    conversation = store.create("customer-1")
     cid = UUID(conversation.id)
     _, queued = store.enqueue_run(
         "customer-1",
@@ -131,7 +131,7 @@ def test_expired_worker_lease_is_failed_without_regeneration() -> None:
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine)
     store = ConversationStore(sessions)
-    conversation = store.create("customer-1", "B")
+    conversation = store.create("customer-1")
     cid = UUID(conversation.id)
     _, queued = store.enqueue_run(
         "customer-1",
