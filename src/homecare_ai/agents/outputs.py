@@ -270,6 +270,12 @@ def _format_service_row(row: dict[str, object]) -> str | None:
     fee = _int_or_none(row.get("inspectionFee"))
     if fee is not None:
         parts.append(f"Phí kiểm tra: {_format_vnd(fee)}")
+    fee_policy = _str_or_none(row.get("inspectionFeePolicy"))
+    if fee_policy:
+        parts.append(f"Chính sách phí kiểm tra: {fee_policy}")
+    fee_warning = _str_or_none(row.get("inspectionFeeWarning"))
+    if fee_warning:
+        parts.append(f"Lưu ý phí kiểm tra: {fee_warning}")
     duration = _int_or_none(row.get("durationMinutes"))
     if duration is not None:
         parts.append(f"Thời lượng: {duration} phút")
@@ -632,6 +638,10 @@ def _row_to_ui_block(
             else None
         )
         title = _str_or_none(row.get("serviceName")) or "Lịch hẹn dịch vụ"
+        quoted = _int_or_none(row.get("quotedPrice"))
+        price_vnd = (
+            quoted if quoted is not None else _int_or_none(row.get("agreedFixedPrice"))
+        )
         return {
             "type": "booking_card",
             "selection_ref": ref,
@@ -639,8 +649,7 @@ def _row_to_ui_block(
             "title": title,
             "subtitle": _str_or_none(row.get("providerName")),
             "status": _str_or_none(row.get("status")),
-            "price_vnd": _int_or_none(row.get("quotedPrice"))
-            or _int_or_none(row.get("agreedFixedPrice")),
+            "price_vnd": price_vnd,
             "scheduled_start": _str_or_none(row.get("preferredStart")),
         }
 
@@ -651,6 +660,8 @@ def _row_to_ui_block(
             if ref is not None
             else None
         )
+        if rid is None:
+            return None
         title = _str_or_none(row.get("merchantName")) or "Đơn hàng"
         sub_parts = [
             p
@@ -663,7 +674,7 @@ def _row_to_ui_block(
         return {
             "type": "order_card",
             "selection_ref": ref,
-            "resource_id": str(rid) if rid is not None else None,
+            "resource_id": str(rid),
             "title": title,
             "subtitle": " · ".join(sub_parts) if sub_parts else None,
             "status": _str_or_none(row.get("status")),
@@ -677,6 +688,8 @@ def _row_to_ui_block(
             if ref is not None
             else None
         )
+        if rid is None:
+            return None
         version = _int_or_none(row.get("version"))
         base_title = (
             "Báo giá điều chỉnh"
@@ -695,12 +708,11 @@ def _row_to_ui_block(
         return {
             "type": "quotation_card",
             "selection_ref": ref,
-            "resource_id": str(rid) if rid is not None else None,
+            "resource_id": str(rid),
             "title": title,
             "subtitle": " · ".join(sub_parts) if sub_parts else None,
             "status": _str_or_none(row.get("status")),
-            "price_vnd": _int_or_none(row.get("totalDueAfterCredit"))
-            or _int_or_none(row.get("itemsTotal")),
+            "price_vnd": _int_or_none(row.get("totalDueAfterCredit")),
         }
 
     return None

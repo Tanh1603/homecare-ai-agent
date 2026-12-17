@@ -195,16 +195,7 @@ class ConversationService:
         )
         if result.failed or result.plan is None:
             raise PreparationUnavailable("AI preparation unavailable")
-        ui_blocks = build_ui_blocks(
-            list(result.reply.evidence_refs),
-            reads.evidence,
-            reads.refs,
-            owner_id,
-        )
-        if not ui_blocks and "saved_address" in result.reply.requested_fields:
-            listed = await reads.clients.household.list_addresses()
-            if listed.status is ReadStatus.OK and listed.data:
-                ui_blocks = build_saved_address_blocks(listed.data)
+        ui_blocks = await _build_turn_ui_blocks(result, reads, owner_id)
         prepared = {
             "source_text": bound_reply(result.reply.text),
             "reply_kind": result.reply.kind,
@@ -349,16 +340,7 @@ class ConversationService:
                 )
             )
             raise
-        ui_blocks = build_ui_blocks(
-            list(result.reply.evidence_refs),
-            reads.evidence,
-            reads.refs,
-            owner_id,
-        )
-        if not ui_blocks and "saved_address" in result.reply.requested_fields:
-            listed = await reads.clients.household.list_addresses()
-            if listed.status is ReadStatus.OK and listed.data:
-                ui_blocks = build_saved_address_blocks(listed.data)
+        ui_blocks = await _build_turn_ui_blocks(result, reads, owner_id)
         reply_meta: dict[str, Any] = {
             "kind": result.reply.kind,
             "requested_fields": list(result.reply.requested_fields),
@@ -394,6 +376,22 @@ class ConversationService:
         )
 
 
+async def _build_turn_ui_blocks(
+    result: TurnResult, reads: HomeCareContext, owner_id: str
+) -> list[dict[str, Any]]:
+    ui_blocks = build_ui_blocks(
+        list(result.reply.evidence_refs),
+        reads.evidence,
+        reads.refs,
+        owner_id,
+    )
+    if not ui_blocks and "saved_address" in result.reply.requested_fields:
+        listed = await reads.clients.household.list_addresses()
+        if listed.status is ReadStatus.OK and listed.data:
+            ui_blocks = build_saved_address_blocks(listed.data)
+    return ui_blocks
+
+
 def _fingerprint(turn: TurnInput, prompt: str) -> str:
     return turn_fingerprint(
         prompt,
@@ -421,7 +419,7 @@ def _validate_and_format_turn(
     if turn.selection_kind == "saved_address":
         if turn.address_id is None:
             raise ValueError("address_id is required for saved_address selection")
-        return f"[selection:saved_address] {prompt}"
+        return "[selection:saved_address]"
     rtype = _SELECTION_TYPES[turn.selection_kind]
     if (
         not turn.selected_ref
