@@ -29,6 +29,30 @@ async def validated_text_deltas(
         raise ValueError("incomplete model output")
 
 
+async def stream_direct_verified_reply(
+    source_text: str, *, chunk_size: int = 80
+) -> AsyncIterator[str]:
+    """Stream already-verified source text directly in natural chunks without a second LLM call."""
+    if not source_text or len(source_text) > 12000:
+        raise ValueError("invalid source text")
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    idx = 0
+    total = len(source_text)
+    while idx < total:
+        end = min(idx + chunk_size, total)
+        if end < total:
+            # Prefer breaking on a newline or space so Vietnamese words stay intact.
+            split_at = max(
+                source_text.rfind("\n", idx + 1, end + 1),
+                source_text.rfind(" ", idx + 1, end + 1),
+            )
+            if split_at > idx:
+                end = split_at + 1
+        yield source_text[idx:end]
+        idx = end
+
+
 async def stream_verified_reply(
     settings: Settings, model: Model, source_text: str
 ) -> AsyncIterator[str]:

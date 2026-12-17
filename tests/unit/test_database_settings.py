@@ -7,21 +7,25 @@ from homecare_ai.config import Settings
 
 
 def test_rejects_remote_database_url_without_explicit_permission() -> None:
+    opts: dict[str, Any] = {
+        "_env_file": None,
+        "ai_database_url": "postgresql+psycopg://user:pass@db.example.com:5432/ai",
+        "llm_base_url": AnyHttpUrl("http://127.0.0.1:11434/v1"),
+    }
     with pytest.raises(ValidationError, match="loopback"):
-        Settings(
-            ai_database_url="postgresql+psycopg://user:pass@db.example.com:5432/ai",
-            llm_base_url=AnyHttpUrl("http://127.0.0.1:11434/v1"),
-        )
+        Settings(**opts)
 
 
 def test_allows_loopback_postgres_and_distinct_migration_url() -> None:
-    settings = Settings(
-        ai_database_url="postgresql+psycopg://app:secret@127.0.0.1:55432/homecare_ai_dev",
-        ai_migration_database_url=SecretStr(
+    opts: dict[str, Any] = {
+        "_env_file": None,
+        "ai_database_url": "postgresql+psycopg://app:secret@127.0.0.1:55432/homecare_ai_dev",
+        "ai_migration_database_url": SecretStr(
             "postgresql+psycopg://migrator:secret@127.0.0.1:55432/homecare_ai_dev"
         ),
-        llm_base_url=AnyHttpUrl("http://127.0.0.1:11434/v1"),
-    )
+        "llm_base_url": AnyHttpUrl("http://127.0.0.1:11434/v1"),
+    }
+    settings = Settings(**opts)
 
     assert settings.migration_database_url.endswith("/homecare_ai_dev")
 

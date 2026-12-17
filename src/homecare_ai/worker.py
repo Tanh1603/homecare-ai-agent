@@ -8,8 +8,7 @@ from uuid import UUID, uuid4
 import aio_pika
 from redis.asyncio import Redis
 
-from homecare_ai.agents.model import create_model
-from homecare_ai.agents.streaming_reply import stream_verified_reply
+from homecare_ai.agents.streaming_reply import stream_direct_verified_reply
 from homecare_ai.config import Settings, get_settings
 from homecare_ai.conversation.repository import ConversationStore
 from homecare_ai.database import create_session_factory
@@ -124,11 +123,10 @@ async def run_worker(settings: Settings) -> None:
     channel = await rabbit.channel(publisher_confirms=True)
     await channel.set_qos(prefetch_count=1)
     queue = await declare_run_queue(channel)
-    model = create_model(settings)
     worker_id = str(uuid4())
 
     async def writer(source: str) -> AsyncIterator[str]:
-        async for delta in stream_verified_reply(settings, model, source):
+        async for delta in stream_direct_verified_reply(source):
             yield delta
 
     publisher = asyncio.create_task(_publish_loop(store, channel))

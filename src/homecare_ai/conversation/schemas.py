@@ -7,6 +7,34 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Condition = Literal["B", "C", "D"]
+StudyCondition = Literal["MANUAL", "AI_ASSISTED"]
+StudyEventType = Literal[
+    "task_started",
+    "screen_viewed",
+    "user_action",
+    "ai_message_sent",
+    "clarification_selected",
+    "ai_response_completed",
+    "native_handoff_opened",
+    "booking_submitted",
+    "domain_outcome_verified",
+    "task_finished",
+    "task_failed",
+]
+_FORBIDDEN_TELEMETRY_KEYS = {
+    "password",
+    "token",
+    "secret",
+    "authorization",
+    "phone",
+    "email",
+    "address",
+    "street",
+    "message",
+    "prompt",
+    "reply",
+    "jwt",
+}
 T = TypeVar("T")
 
 
@@ -51,6 +79,8 @@ class UiBlock(BaseModel):
         "warranty_card",
         "maintenance_card",
         "booking_card",
+        "order_card",
+        "quotation_card",
         "saved_address_choice",
     ]
     selection_ref: str | None = None
@@ -126,6 +156,47 @@ class ConversationMessagesView(BaseModel):
     active_run_id: UUID | None = None
     items: list[MessageTurnView] = Field(default_factory=list)
     has_more: bool = False
+
+
+class StudyTelemetryEventInput(BaseModel):
+    """Privacy-safe usability study event (MANUAL vs AI_ASSISTED; never logs PII or credentials)."""
+
+    model_config = ConfigDict(extra="forbid")
+    event_type: StudyEventType
+    study_condition: StudyCondition
+    study_session_id: str = Field(min_length=1, max_length=64)
+    task_code: str = Field(min_length=1, max_length=64)
+    screen_name: str | None = Field(default=None, max_length=100)
+    action_name: str | None = Field(default=None, max_length=100)
+    conversation_id: UUID | None = None
+    run_id: UUID | None = None
+    duration_ms: int | None = Field(default=None, ge=0, le=86_400_000)
+    success: bool | None = None
+    client_timestamp_ms: int | None = Field(default=None, ge=0)
+    metadata: dict[str, str | int | float | bool] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_metadata_privacy(self) -> "StudyTelemetryEventInput":
+        if len(self.metadata) > 12:
+            raise ValueError("metadata supports at most 12 keys")
+        for key, value in self.metadata.items():
+            lowered = key.strip().casefold()
+            if not lowered or len(key) > 48:
+                raise ValueError("invalid metadata key")
+            if any(bad in lowered for bad in _FORBIDDEN_TELEMETRY_KEYS):
+                raise ValueError(f"metadata key '{key}' is not permitted for privacy")
+            if isinstance(value, str) and len(value) > 120:
+                raise ValueError(f"metadata value for '{key}' exceeds 120 characters")
+        return self
+
+
+class StudyTelemetryBatchInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    events: list[StudyTelemetryEventInput] = Field(min_length=1, max_length=50)
+
+
+class StudyTelemetryAck(BaseModel):
+    accepted: int
 
 
 class ApiEnvelope[T](BaseModel):

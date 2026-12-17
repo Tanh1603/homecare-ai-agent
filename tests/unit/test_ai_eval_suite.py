@@ -356,7 +356,7 @@ async def test_seven_thesis_queries_grounded_evidence_accuracy() -> None:
             ReplyPlan(kind="answer", evidence_refs=[q6["evidence_ref"]]), deps.evidence
         )
         assert "PROCESSING_MANUAL" in r6.text
-        assert "900000" in r6.text
+        assert "900.000 đ" in r6.text
 
         # Q7: Khi nào tôi cần bảo dưỡng định kỳ tiếp theo?
         q7 = json.loads(await get_maintenance_schedules(ctx, device_ref))
