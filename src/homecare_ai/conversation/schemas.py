@@ -22,6 +22,7 @@ StudyEventType = Literal[
     "task_failed",
 ]
 _ALLOWED_TELEMETRY_KEYS = {
+    "agent_condition",
     "selection_kind",
     "response_kind",
     "ui_block_count",
