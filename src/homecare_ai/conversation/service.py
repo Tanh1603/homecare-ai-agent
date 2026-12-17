@@ -14,6 +14,7 @@ from homecare_ai.agents.outputs import (
     Mode,
     Reply,
     ReplyPlan,
+    build_maintenance_action_block,
     build_saved_address_blocks,
     build_ui_blocks,
 )
@@ -379,12 +380,23 @@ class ConversationService:
 async def _build_turn_ui_blocks(
     result: TurnResult, reads: HomeCareContext, owner_id: str
 ) -> list[dict[str, Any]]:
+    refs = list(result.reply.evidence_refs)
     ui_blocks = build_ui_blocks(
-        list(result.reply.evidence_refs),
+        refs,
         reads.evidence,
         reads.refs,
         owner_id,
     )
+    if result.plan is not None and result.plan.proposed_action is not None:
+        action_block = build_maintenance_action_block(
+            result.plan.proposed_action,
+            refs,
+            reads.evidence,
+            reads.refs,
+            owner_id,
+        )
+        if action_block is not None:
+            ui_blocks.insert(0, action_block)
     if not ui_blocks and "saved_address" in result.reply.requested_fields:
         listed = await reads.clients.household.list_addresses()
         if listed.status is ReadStatus.OK and listed.data:

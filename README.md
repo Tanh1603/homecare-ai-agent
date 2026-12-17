@@ -8,9 +8,12 @@ Domain-grounded Python AI service (**FastAPI + Pydantic AI + SQLAlchemy + Alembi
 
 HomeCare AI Agent helps HomeCare customers inspect their household appliances, check warranties and maintenance schedules, search services and spare parts, review bookings, orders, quotations, and returns, and transition smoothly into native Android workflows.
 
-The service follows a strict **read-only + native handoff** boundary:
+The service implements a **unified Hybrid AI Chat** with three interaction strategies — users never select a separate mode:
+1. **Grounded Answer:** read-only domain lookups rendered deterministically in Vietnamese with verified citations and UI cards.
+2. **Confirmed In-chat Action:** simple maintenance operations (`set_maintenance_reminder`, `create_maintenance_schedule`) presented as editable/confirmable cards inside chat; **never executed autonomously** — Android calls the existing Java API only after explicit user tap (with `Idempotency-Key` protection on schedule creation).
+3. **Contextual Native Handoff:** complex transactions (service booking, quotation review/approval, orders, payments, refunds) handed off to native Android screens with pre-validated context (`serviceId`, `preferredProviderId`, `confirmedDeviceId`), returning cleanly to the same conversation.
+
 - **HomeCare Java microservices** remain the sole authoritative source for domain rules, authorization, inventory, pricing, bookings, quotations, payments, and warranties.
-- **HomeCare AI Agent** executes verified read-only lookups through Spring Cloud Gateway, renders grounded Vietnamese answers with structured UI cards, and hands off write actions (such as booking creation) to native Android screens where the customer confirms directly against Java APIs.
 
 ---
 

@@ -16,7 +16,9 @@ from sqlalchemy.pool import StaticPool
 
 from homecare_ai.agents.context import HomeCareContext
 from homecare_ai.agents.outputs import (
+    ProposedMaintenanceAction,
     ReplyPlan,
+    build_maintenance_action_block,
     build_saved_address_blocks,
     build_ui_blocks,
     render_reply,
@@ -345,3 +347,90 @@ def test_study_telemetry_endpoint_records_valid_and_blocks_pii() -> None:
         assert len(rows) == 2
         assert {r.event_type for r in rows} == {"task_started", "ai_response_completed"}
         assert all(r.owner_id == "user-study" for r in rows)
+
+
+def test_hybrid_maintenance_action_block_validation_and_noop() -> None:
+    actor = "user-hybrid"
+    registry = ReferenceRegistry(actor)
+    device_id = uuid4()
+    schedule_id = uuid4()
+    dev_ref = registry.issue(ResourceType.DEVICE, device_id)
+    sched_ref = registry.issue(ResourceType.MAINTENANCE_SCHEDULE, schedule_id)
+
+    evidence = {
+        "ev-sched": ReadResult(
+            status=ReadStatus.OK,
+            operation="maintenance_schedules",
+            items=(
+                {
+                    "ref": sched_ref,
+                    "deviceRef": dev_ref,
+                    "title": "Vệ sinh lưới lọc",
+                    "cadenceMonths": 3,
+                    "dueOn": "2027-01-20",
+                    "reminderEnabled": False,
+                },
+            ),
+        )
+    }
+
+    # 1. Enable reminder -> emits confirmation card
+    enable = ProposedMaintenanceAction(
+        action="set_maintenance_reminder",
+        schedule_ref=sched_ref,
+        device_label="Máy lạnh phòng khách",
+        desired_enabled=True,
+    )
+    block = build_maintenance_action_block(
+        enable, ["ev-sched"], evidence, registry, actor
+    )
+    assert block is not None
+    assert block["type"] == "maintenance_action"
+    assert block["resource_id"] == str(schedule_id)
+    assert block["device_id"] == str(device_id)
+    assert block["current_enabled"] is False
+    assert block["desired_enabled"] is True
+    assert block["requires_confirmation"] is True
+
+    # 2. Already disabled -> no mutation card + Vietnamese no-op notice
+    disable = ProposedMaintenanceAction(
+        action="set_maintenance_reminder",
+        schedule_ref=sched_ref,
+        desired_enabled=False,
+    )
+    assert (
+        build_maintenance_action_block(disable, ["ev-sched"], evidence, registry, actor)
+        is None
+    )
+    reply = render_reply(
+        ReplyPlan(kind="answer", evidence_refs=["ev-sched"], proposed_action=disable),
+        evidence,
+    )
+    assert "đang được tắt" in reply.text
+
+    # 3. Cross-actor / forged ref fails closed
+    assert (
+        build_maintenance_action_block(
+            enable, ["ev-sched"], evidence, registry, "other-actor"
+        )
+        is None
+    )
+
+    # 4. Create schedule -> emits editable confirmation card
+    create = ProposedMaintenanceAction(
+        action="create_maintenance_schedule",
+        device_ref=dev_ref,
+        device_label="Máy lạnh phòng khách",
+        title="Vệ sinh máy lạnh",
+        cadence_months=3,
+        due_on="2027-01-20",
+        reminder_lead_time_days=5,
+    )
+    c_block = build_maintenance_action_block(
+        create, ["ev-sched"], evidence, registry, actor
+    )
+    assert c_block is not None
+    assert c_block["action"] == "create_maintenance_schedule"
+    assert c_block["device_id"] == str(device_id)
+    assert c_block["cadence_months"] == 3
+    assert c_block["due_on"] == "2027-01-20"

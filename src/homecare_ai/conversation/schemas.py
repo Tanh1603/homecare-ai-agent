@@ -15,13 +15,18 @@ StudyEventType = Literal[
     "ai_message_sent",
     "clarification_selected",
     "ai_response_completed",
+    "in_chat_action_confirmed",
+    "in_chat_action_completed",
+    "in_chat_action_failed",
     "native_handoff_opened",
+    "native_handoff_returned",
     "booking_submitted",
     "domain_outcome_verified",
     "task_finished",
     "task_failed",
 ]
 _ALLOWED_TELEMETRY_KEYS = {
+    "action_type",
     "agent_condition",
     "selection_kind",
     "response_kind",
@@ -76,6 +81,7 @@ class UiBlock(BaseModel):
         "product_card",
         "warranty_card",
         "maintenance_card",
+        "maintenance_action",
         "booking_card",
         "order_card",
         "quotation_card",
@@ -84,6 +90,15 @@ class UiBlock(BaseModel):
     selection_ref: str | None = None
     resource_id: UUID | None = None
     provider_id: UUID | None = None
+    device_id: UUID | None = None
+    action: (
+        Literal["set_maintenance_reminder", "create_maintenance_schedule"] | None
+    ) = None
+    device_label: str | None = None
+    current_enabled: bool | None = None
+    desired_enabled: bool | None = None
+    reminder_lead_time_days: int | None = None
+    requires_confirmation: bool | None = None
     title: str
     subtitle: str | None = None
     category: str | None = None

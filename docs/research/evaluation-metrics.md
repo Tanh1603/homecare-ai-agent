@@ -1,8 +1,8 @@
-# Evaluation Metrics & Scoring Rubric (V2)
+# Evaluation Metrics & Scoring Rubric (V2 Hybrid)
 
-> **Status:** Active (V2) — Aligned with [research-protocol.md](research-protocol.md) and ISO 9241-11:2018 (Effectiveness, Efficiency, Satisfaction). Supersedes metrics relying on the deferred Java `ActionProposal` ledger.
+> **Status:** Active (V2 Hybrid) — Aligned with [research-protocol.md](research-protocol.md) (`MANUAL` vs `AI_ASSISTED`, single formal usability study) and ISO 9241-11:2018 (Effectiveness, Efficiency, Satisfaction). Study A (`B`/`C`/`D` formal comparison) and Java `ActionProposal` ledger metrics are removed from active formal requirements.
 
-## 1. Study A Metrics (`B` vs `C` vs `D` — Automated)
+## 1. Engineering Quality & Grounding Checks (Internal, Pre-Pilot)
 
 | Dimension | Metric | Data Source | Definition |
 |---|---|---|---|
