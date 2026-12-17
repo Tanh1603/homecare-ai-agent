@@ -21,19 +21,16 @@ StudyEventType = Literal[
     "task_finished",
     "task_failed",
 ]
-_FORBIDDEN_TELEMETRY_KEYS = {
-    "password",
-    "token",
-    "secret",
-    "authorization",
-    "phone",
-    "email",
-    "address",
-    "street",
-    "message",
-    "prompt",
-    "reply",
-    "jwt",
+_ALLOWED_TELEMETRY_KEYS = {
+    "selection_kind",
+    "response_kind",
+    "ui_block_count",
+    "card_type",
+    "source_screen",
+    "target_screen",
+    "handoff_target",
+    "error_category",
+    "retry_count",
 }
 T = TypeVar("T")
 
@@ -180,11 +177,8 @@ class StudyTelemetryEventInput(BaseModel):
         if len(self.metadata) > 12:
             raise ValueError("metadata supports at most 12 keys")
         for key, value in self.metadata.items():
-            lowered = key.strip().casefold()
-            if not lowered or len(key) > 48:
-                raise ValueError("invalid metadata key")
-            if any(bad in lowered for bad in _FORBIDDEN_TELEMETRY_KEYS):
-                raise ValueError(f"metadata key '{key}' is not permitted for privacy")
+            if key not in _ALLOWED_TELEMETRY_KEYS:
+                raise ValueError(f"metadata key '{key}' is not in the study allowlist")
             if isinstance(value, str) and len(value) > 120:
                 raise ValueError(f"metadata value for '{key}' exceeds 120 characters")
         return self
