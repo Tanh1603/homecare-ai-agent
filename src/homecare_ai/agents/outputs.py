@@ -1,6 +1,7 @@
+from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from homecare_ai.tools.evidence import ReadResult
 from homecare_ai.tools.references import ReferenceRegistry, ResourceType
@@ -35,6 +36,32 @@ PresentationIntent = Literal[
 ]
 
 
+class ProposedMaintenanceAction(BaseModel):
+    """Typed in-chat action proposal; requires explicit user confirmation in Android."""
+
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["set_maintenance_reminder", "create_maintenance_schedule"]
+    schedule_ref: str | None = Field(default=None, max_length=128)
+    device_ref: str | None = Field(default=None, max_length=128)
+    device_label: str | None = Field(default=None, max_length=120)
+    desired_enabled: bool | None = None
+    title: str | None = Field(default=None, max_length=160)
+    cadence_months: int | None = Field(default=None, ge=1, le=60)
+    due_on: str | None = Field(default=None, max_length=16)
+    reminder_lead_time_days: int | None = Field(default=None, ge=0, le=30)
+
+    @field_validator("due_on")
+    @classmethod
+    def validate_due_on_iso(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        date.fromisoformat(cleaned)
+        return cleaned
+
+
 class ReplyPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: ReplyKind
@@ -42,6 +69,7 @@ class ReplyPlan(BaseModel):
     requested_field: FieldName | None = None
     requested_fields: list[FieldName] = Field(default_factory=list, max_length=4)
     presentation_intent: PresentationIntent | None = None
+    proposed_action: ProposedMaintenanceAction | None = None
 
 
 class Reply(BaseModel):
@@ -426,6 +454,28 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
         blocks.append(
             "Bạn có thể mở thẻ bên dưới để xem chi tiết hoặc tiếp tục thao tác trực tiếp trên ứng dụng."
         )
+    if (
+        plan.proposed_action is not None
+        and plan.proposed_action.action == "set_maintenance_reminder"
+        and plan.proposed_action.desired_enabled is not None
+    ):
+        matched_row = _find_schedule_row(
+            plan.proposed_action.schedule_ref, refs, evidence
+        )
+        current_enabled = (
+            matched_row.get("reminderEnabled")
+            if isinstance(matched_row, dict)
+            and isinstance(matched_row.get("reminderEnabled"), bool)
+            else None
+        )
+        if (
+            current_enabled is not None
+            and current_enabled == plan.proposed_action.desired_enabled
+        ):
+            state_label = "đang được bật" if current_enabled else "đang được tắt"
+            blocks.append(
+                f"Nhắc nhở bảo dưỡng cho lịch này hiện {state_label}, nên không cần thay đổi thêm."
+            )
     return Reply(
         kind=effective_kind,
         text="\n\n".join(blocks),
@@ -754,3 +804,102 @@ def build_saved_address_blocks(
             }
         )
     return blocks
+
+
+def _find_schedule_row(
+    schedule_ref: str | None,
+    evidence_refs: list[str],
+    evidence: dict[str, ReadResult],
+) -> dict[str, Any] | None:
+    if not schedule_ref:
+        return None
+    for ref in evidence_refs:
+        record = evidence.get(ref)
+        if record is None or record.operation != "maintenance_schedules":
+            continue
+        for row in record.items:
+            if row.get("ref") == schedule_ref:
+                return row
+    return None
+
+
+def build_maintenance_action_block(
+    proposed: ProposedMaintenanceAction,
+    evidence_refs: list[str],
+    evidence: dict[str, ReadResult],
+    registry: ReferenceRegistry,
+    actor_id: str,
+) -> dict[str, Any] | None:
+    """Build a fail-closed, actor-bound in-chat maintenance confirmation card."""
+    if proposed.action == "set_maintenance_reminder":
+        if not proposed.schedule_ref or proposed.desired_enabled is None:
+            return None
+        schedule_id = registry.resolve(
+            proposed.schedule_ref, ResourceType.MAINTENANCE_SCHEDULE, actor_id
+        )
+        if schedule_id is None:
+            return None
+        matched_row = _find_schedule_row(proposed.schedule_ref, evidence_refs, evidence)
+        if matched_row is None:
+            return None
+        current_enabled = (
+            matched_row.get("reminderEnabled")
+            if isinstance(matched_row.get("reminderEnabled"), bool)
+            else None
+        )
+        if current_enabled is not None and current_enabled == proposed.desired_enabled:
+            return None
+        device_ref = proposed.device_ref or _str_or_none(matched_row.get("deviceRef"))
+        device_id = (
+            registry.resolve(device_ref, ResourceType.DEVICE, actor_id)
+            if device_ref is not None
+            else None
+        )
+        if device_id is None:
+            return None
+        schedule_title = _str_or_none(matched_row.get("title")) or "Lịch bảo dưỡng"
+        return {
+            "type": "maintenance_action",
+            "action": "set_maintenance_reminder",
+            "resource_id": str(schedule_id),
+            "device_id": str(device_id),
+            "title": (
+                "Bật nhắc bảo dưỡng"
+                if proposed.desired_enabled
+                else "Tắt nhắc bảo dưỡng"
+            ),
+            "subtitle": schedule_title,
+            "device_label": _str_or_none(proposed.device_label),
+            "current_enabled": current_enabled,
+            "desired_enabled": proposed.desired_enabled,
+            "requires_confirmation": True,
+        }
+
+    if proposed.action == "create_maintenance_schedule":
+        title = _str_or_none(proposed.title)
+        due_on = _str_or_none(proposed.due_on)
+        if not proposed.device_ref or not title or not due_on:
+            return None
+        device_id = registry.resolve(proposed.device_ref, ResourceType.DEVICE, actor_id)
+        if device_id is None:
+            return None
+        return {
+            "type": "maintenance_action",
+            "action": "create_maintenance_schedule",
+            "device_id": str(device_id),
+            "title": title,
+            "device_label": _str_or_none(proposed.device_label),
+            "cadence_months": proposed.cadence_months or 6,
+            "due_on": due_on,
+            "desired_enabled": (
+                True if proposed.desired_enabled is None else proposed.desired_enabled
+            ),
+            "reminder_lead_time_days": (
+                7
+                if proposed.reminder_lead_time_days is None
+                else proposed.reminder_lead_time_days
+            ),
+            "requires_confirmation": True,
+        }
+
+    return None

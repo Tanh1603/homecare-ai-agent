@@ -108,6 +108,7 @@ All UI blocks are deterministically built from verified tool evidence (or authen
 | `booking_card` | Show booking status | `selection_ref`, `resource_id`, `title`, `subtitle` (provider), `status`, `price_vnd` (explicit `is not None` check for `quotedPrice`), `scheduled_start` |
 | `order_card` | Show commerce order summary | `selection_ref`, `resource_id`, `title` (merchant), `subtitle` (`method · paymentStatus`), `status`, `price_vnd`. **Fail-closed** if `resource_id` cannot be resolved for `actor_id`. |
 | `quotation_card` | Show quotation / revised quotation | `selection_ref`, `resource_id`, `title`, `subtitle`, `status`, `price_vnd` (`totalDueAfterCredit` only, preserves `0`). **Fail-closed** if `resource_id` cannot be resolved for `actor_id`. |
+| `maintenance_action` | **In-chat Action** confirmation card | `action` (`set_maintenance_reminder` \| `create_maintenance_schedule`), `resource_id` (schedule UUID), `device_id`, `device_label`, `current_enabled`, `desired_enabled`, `cadence_months`, `due_on`, `reminder_lead_time_days`, `requires_confirmation: true`. **Never auto-executed**; Android invokes existing Java API only after explicit tap, using `Idempotency-Key` for schedule creation. |
 
 ### Contextual Handoff (Android)
 
@@ -140,7 +141,7 @@ Persists owner-scoped Phase 08 usability study events into `ai_study_telemetry_e
 }
 ```
 
-- **Allowed `event_type`:** `task_started`, `screen_viewed`, `user_action`, `ai_message_sent`, `clarification_selected`, `ai_response_completed`, `native_handoff_opened`, `booking_submitted`, `domain_outcome_verified`, `task_finished`, `task_failed`.
-- **Metadata allowlist:** `agent_condition`, `selection_kind`, `response_kind`, `ui_block_count`, `card_type`, `source_screen`, `target_screen`, `handoff_target`, `error_category`, `retry_count`. Any other key (including `reply_kind`, `customer_phone`, `token`, `prompt`) returns `422`.
+- **Allowed `event_type`:** `task_started`, `screen_viewed`, `user_action`, `ai_message_sent`, `clarification_selected`, `ai_response_completed`, `in_chat_action_confirmed`, `in_chat_action_completed`, `in_chat_action_failed`, `native_handoff_opened`, `native_handoff_returned`, `booking_submitted`, `domain_outcome_verified`, `task_finished`, `task_failed`.
+- **Metadata allowlist:** `action_type`, `agent_condition`, `selection_kind`, `response_kind`, `ui_block_count`, `card_type`, `source_screen`, `target_screen`, `handoff_target`, `error_category`, `retry_count`. Any other key (including `reply_kind`, `customer_phone`, `token`, `prompt`) returns `422`.
 - **Completion & dedup:** Android emits `ai_response_completed` on both SSE `done` and REST reconciliation (`applyAuthoritativeRun`), deduplicated per `run_id` within `AiChatViewModel`.
 - **Known limitations:** Metadata values are bounded strings/primitives (max 120 chars) rather than per-key enums; Android sends telemetry fire-and-forget, so offline events may be dropped.

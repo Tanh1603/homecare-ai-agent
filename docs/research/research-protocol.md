@@ -1,34 +1,21 @@
-# Research Protocol (V2 — Read-Only + Native UI Handoff)
+# Research Protocol (V2 Hybrid — MANUAL vs AI_ASSISTED)
 
-> **Status:** Active (V2) — Rebaselined for the implemented HomeCare AI Architecture V2 (read-only tools + deterministic Vietnamese renderer + contextual Android native handoff). Autonomous Java `ActionProposal` write execution is **deferred** and out of scope for this protocol.
+> **Status:** Active (V2 Hybrid) — Rebaselined for the unified **HomeCare Hybrid AI Agent** (Grounded Answer + Confirmed In-chat Action + Contextual Native UI Handoff). **Study A** (`B` vs `C` vs `D` architectural variant comparison) is **removed from active formal research requirements**; internal `B`/`C`/`D` runtime configurations remain in code for engineering compatibility, with **`B` (Single Primary Agent)** selected as the stable `AI_ASSISTED` configuration for the pilot study. Autonomous Java `ActionProposal` write execution remains **deferred**.
 
 ## 1. Research Question
 
-How does integrating a domain-grounded AI Agent (read-only tools + contextual native UI handoff) into a household appliance management and care application affect **task effectiveness**, **interaction efficiency**, and **user satisfaction** (ISO 9241-11:2018) compared to traditional manual app usage?
+How does integrating a domain-grounded **Hybrid AI Agent** (read-only tools, explicit in-chat confirmation for simple maintenance actions, and contextual native UI handoff for complex transactions) into a household appliance management and care application affect **task effectiveness**, **interaction efficiency**, and **user satisfaction** (ISO 9241-11:2018) compared to traditional manual app usage?
 
-## 2. Two-Study Evaluation Design
+## 2. Formal Usability Study Design (`MANUAL` vs `AI_ASSISTED`)
 
-### Study A — Automated AI Architecture Comparison (`B` vs `C` vs `D`)
+Within-subject comparison on the same Android Customer app and isolated HomeCare DEV backend:
 
-Compares internal server-configured runtime topologies (`AI_CONDITION`) on identical held-out Vietnamese scenarios against an isolated HomeCare backend, sharing the same LLM provider/model/settings, 21 read-only tools, `ReplyPlan` schema, deterministic renderer, and task usage ledger:
-
-| Condition | Runtime Topology | Primary Difference |
+| Study Condition | Internal `AI_CONDITION` | User Flow |
 |---|---|---|
-| **`B`** | Single Primary Agent (`primary_single`) | Direct access to all 21 read-only tools. |
-| **`C`** | Orchestrator + Generalist Workers (`primary_workflow`) | Optional delegation to 4 workers with shared generalist instructions. |
-| **`D`** | Orchestrator + Role-Specialized Workers (`primary_workflow`) | Identical to `C` except worker role instructions (`device`, `triage`, `service`, `lifecycle`). |
+| **`MANUAL`** | *(not used)* | Traditional Android screens directly calling Java APIs via Gateway. |
+| **`AI_ASSISTED`** | `B` *(stable Single Primary Agent)* | Unified AI Chat → Grounded Answer, Confirmed In-chat Action (`set_maintenance_reminder`, `create_maintenance_schedule`), or Contextual Native Handoff (booking, quotation, order/payment/refund). |
 
-### Study B — Human Usability Study (`MANUAL` vs `AI_ASSISTED`)
-
-Within-subject comparison on the same Android Customer app and isolated HomeCare backend:
-
-| Study Arm | Telemetry `study_condition` | Metadata `agent_condition` | User Flow |
-|---|---|---|---|
-| **A (Manual)** | `MANUAL` | *(omitted)* | Traditional Android screens directly calling Java APIs via Gateway. |
-| **B (AI Single Agent)** | `AI_ASSISTED` | `B` | AI Assistant screen → verified cards → native Android handoff (e.g., booking create) → user confirms in native UI. |
-| **D (AI Specialized Multi-Agent)** | `AI_ASSISTED` | `D` | Same UI and native handoff; backend configured with `AI_CONDITION=D`. |
-
-> **Critical separation:** `study_condition` (`MANUAL` | `AI_ASSISTED`) records the usability-study arm; `agent_condition` (`B` | `D`) distinguishes the two AI-assisted arms in `ai_study_telemetry_events.event_meta` and the study manifest.
+> **Separation of concerns:** `study_condition` (`MANUAL` | `AI_ASSISTED`) is the sole formal experimental factor. Study telemetry is **disabled (inert)** for ordinary users unless explicitly started via `StudySessionRegistry.start(...)` and is automatically cleared on logout/account switch (`TokenSessionManager.clearSession()`).
 
 ## 3. Instrumentation & Ground-Truth Linkage
 

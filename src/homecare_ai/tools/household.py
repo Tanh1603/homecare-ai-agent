@@ -160,7 +160,15 @@ async def get_maintenance_schedules(
     def project(item: Any) -> dict[str, Any]:
         if not isinstance(item, dict):
             raise TypeError("invalid maintenance schedule")
+        raw_id = optional_text(item.get("id"))
+        schedule_ref = None
+        if raw_id is not None:
+            schedule_ref = ctx.deps.refs.issue(
+                ResourceType.MAINTENANCE_SCHEDULE, UUID(raw_id)
+            )
         return {
+            "ref": schedule_ref,
+            "deviceRef": device_ref,
             "title": optional_text(item.get("title")),
             "cadenceMonths": optional_int(item.get("cadenceMonths")),
             "dueOn": optional_text(item.get("dueOn")),
@@ -168,6 +176,7 @@ async def get_maintenance_schedules(
             "reminderEnabled": bool(item.get("reminderEnabled"))
             if item.get("reminderEnabled") is not None
             else None,
+            "reminderLeadTimeDays": optional_int(item.get("reminderLeadTimeDays")),
             "lastServicedAt": optional_text(item.get("lastServicedAt")),
             "completedAt": optional_text(item.get("completedAt")),
         }
