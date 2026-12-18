@@ -192,10 +192,23 @@ async def process_run(
                 agent=agent,
             )
             if resolved is None:
-                await asyncio.to_thread(
+                stopped = await asyncio.to_thread(
                     store.stop_run, run_id, worker_id, cancelled=False
                 )
-                await events.append(run_id, "error", {"status": "FAILED"})
+                if stopped:
+                    persisted = await asyncio.to_thread(store.get_run_status, run_id)
+                    if persisted == "CANCELLED":
+                        await events.append(
+                            run_id, "cancelled", {"status": "CANCELLED"}
+                        )
+                    else:
+                        await events.append(run_id, "error", {"status": "FAILED"})
+                return
+            if await asyncio.to_thread(store.is_cancel_requested, run_id, worker_id):
+                await asyncio.to_thread(
+                    store.stop_run, run_id, worker_id, cancelled=True
+                )
+                await events.append(run_id, "cancelled", {"status": "CANCELLED"})
                 return
             prepared = resolved
             prepared_override = resolved
@@ -265,7 +278,11 @@ async def process_run(
         )
         if stopped:
             try:
-                await events.append(run_id, "error", {"status": "FAILED"})
+                persisted = await asyncio.to_thread(store.get_run_status, run_id)
+                if persisted == "CANCELLED":
+                    await events.append(run_id, "cancelled", {"status": "CANCELLED"})
+                else:
+                    await events.append(run_id, "error", {"status": "FAILED"})
             except Exception as terminal_exc:  # noqa: BLE001 - GET reconciles PostgreSQL
                 logger.warning(
                     "Terminal run event unavailable run_id=%s error_type=%s",

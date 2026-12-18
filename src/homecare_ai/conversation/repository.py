@@ -547,6 +547,11 @@ class ConversationStore:
                 conversation.updated_at = now
             return True
 
+    def get_run_status(self, run_id: UUID) -> str | None:
+        with self._sessions() as session:
+            row = session.get(TurnRow, str(run_id))
+            return row.status if row is not None else None
+
     def expire_stale_runs(self, limit: int = 25) -> int:
         now = datetime.now(UTC)
         expired = 0

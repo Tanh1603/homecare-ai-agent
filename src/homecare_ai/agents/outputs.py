@@ -1,3 +1,4 @@
+import re
 from datetime import date
 from typing import Any, Literal
 
@@ -423,10 +424,51 @@ def _format_diagnostic_text(assessment: DiagnosticAssessment) -> str:
     return "\n".join(parts)
 
 
+_SAFETY_ESCALATION_TEXT = (
+    "Nếu có khói, mùi khét hoặc dấu hiệu điện nguy hiểm, hãy tránh tiếp xúc thiết bị "
+    "và liên hệ kỹ thuật viên; ngắt nguồn chỉ khi có thể làm an toàn."
+)
+_UNVERIFIED_DIAGNOSTIC_CLAIM_RE = re.compile(
+    r"(?:\b\d[\d.,]*\s*(?:k|nghìn|ngàn|triệu)?\s*(?:đ|₫|vnd|vnđ)\b"
+    r"|chắc chắn được bảo hành|được chấp thuận bảo hành|miễn phí 100%"
+    r"|còn lịch trống lúc|đang trống lịch|đã xác nhận đặt lịch)",
+    re.IGNORECASE,
+)
+
+
+def _assert_diagnostic_no_unverified_business_claims(
+    assessment: DiagnosticAssessment,
+) -> None:
+    texts = [
+        *assessment.observations,
+        *assessment.possible_causes,
+        *(
+            [assessment.recommended_next_step]
+            if assessment.recommended_next_step
+            else []
+        ),
+    ]
+    for item in texts:
+        if _UNVERIFIED_DIAGNOSTIC_CLAIM_RE.search(item):
+            raise ValueError(
+                "Diagnostic assessment cannot assert unverified prices, warranty approvals, or slot availability"
+            )
+
+
 def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
     refs = plan.evidence_refs
     if len(set(refs)) != len(refs) or any(ref not in evidence for ref in refs):
         raise ValueError("Invalid evidence references")
+    # Deterministic safety policy: hazard ALWAYS overrides LLM reply_kind.
+    if (
+        plan.diagnostic_assessment is not None
+        and plan.diagnostic_assessment.safety_status == "hazard"
+    ):
+        return Reply(
+            kind="safety_escalation",
+            text=_SAFETY_ESCALATION_TEXT,
+            presentation_intent=plan.presentation_intent,
+        )
     fields = list(dict.fromkeys(plan.requested_fields))
     if plan.requested_field is not None and plan.requested_field not in fields:
         fields.append(plan.requested_field)
@@ -449,7 +491,7 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
             raise ValueError("Unexpected evidence")
         return Reply(
             kind=plan.kind,
-            text="Nếu có khói, mùi khét hoặc dấu hiệu điện nguy hiểm, hãy tránh tiếp xúc thiết bị và liên hệ kỹ thuật viên; ngắt nguồn chỉ khi có thể làm an toàn.",
+            text=_SAFETY_ESCALATION_TEXT,
             presentation_intent=plan.presentation_intent,
         )
     if plan.kind == "abstention":
@@ -479,6 +521,7 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
             and plan.diagnostic_assessment is not None
             and diag_block is not None
         ):
+            _assert_diagnostic_no_unverified_business_claims(plan.diagnostic_assessment)
             return Reply(
                 kind="answer",
                 text=_format_diagnostic_text(plan.diagnostic_assessment),
@@ -514,6 +557,7 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
         and diag_block is not None
         and all(status in {"INVALID", "INACCESSIBLE"} for status in statuses)
     ):
+        _assert_diagnostic_no_unverified_business_claims(plan.diagnostic_assessment)
         return Reply(
             kind="answer",
             text=_format_diagnostic_text(plan.diagnostic_assessment),
@@ -891,14 +935,17 @@ def _row_to_ui_block(
             if row.get("missing_information") is True
             else []
         )
+        is_unverified = row.get("unverified") is True
         return {
             "type": "maintenance_plan",
             "title": title,
-            "device_id": str(dev_id),
+            "device_id": None if is_unverified else str(dev_id),
             "device_label": _str_or_none(row.get("device_name")),
             "resource_id": str(sched_id) if sched_id is not None else None,
             "subtitle": _str_or_none(row.get("reason")),
-            "status": _str_or_none(row.get("priority")),
+            "status": "UNVERIFIED"
+            if is_unverified
+            else _str_or_none(row.get("priority")),
             "due_on": _str_or_none(row.get("proposed_due_on")),
             "cadence_months": _int_or_none(row.get("cadence_months")),
             "missing_information": missing_info,
