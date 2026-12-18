@@ -531,7 +531,10 @@ def test_address_id_resolves_confirmed_area_or_rejects_foreign_address(
         )
         assert ok_resp.status_code == 201
         assert ok_resp.json()["data"]["reply_kind"] == "unavailable"
-        assert seen_requests == [
+        user_scoped = [
+            req for req in seen_requests if req[0] != "/api/v1/service-categories"
+        ]
+        assert user_scoped == [
             (f"/api/v1/addresses/{valid_addr}", f"Bearer {cust1_token}", "corr-addr")
         ]
 

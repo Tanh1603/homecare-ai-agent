@@ -31,6 +31,7 @@ from homecare_ai.agents.outputs import (
 from homecare_ai.config import Settings
 from homecare_ai.observability import current_correlation_id
 from homecare_ai.tools.household import plan_multi_device_maintenance
+from homecare_ai.tools.provider import ServiceCategoryCache
 from homecare_ai.tools.toolsets import build_toolsets
 
 logger = logging.getLogger(__name__)
@@ -164,7 +165,11 @@ def build_specialist(
     return specialist
 
 
-def build_agent(s: Settings, model: Model) -> Agent[HomeCareContext, ReplyPlan]:
+def build_agent(
+    s: Settings,
+    model: Model,
+    category_cache: ServiceCategoryCache | None = None,
+) -> Agent[HomeCareContext, ReplyPlan]:
     """Build the fixed HomeCare Orchestrator + 3 Specialist Agents runtime."""
     toolsets = build_toolsets()
     diagnostic = build_specialist(s, model, "diagnostic", toolsets)
@@ -185,6 +190,14 @@ def build_agent(s: Settings, model: Model) -> Agent[HomeCareContext, ReplyPlan]:
         },
         retries=s.llm_retries,
     )
+
+    cache = category_cache or ServiceCategoryCache()
+
+    async def active_service_categories(ctx: RunContext[HomeCareContext]) -> str:
+        return await cache.get_instructions(ctx.deps.clients.provider)
+
+    primary.instructions(active_service_categories)
+    service_lifecycle.instructions(active_service_categories)
 
     @primary.output_validator
     def validate_plan(ctx: RunContext[HomeCareContext], output: ReplyPlan) -> ReplyPlan:
