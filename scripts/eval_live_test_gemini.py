@@ -3,7 +3,7 @@ r"""Live AI Agent evaluation against isolated TEST (homecare-e2e) fixtures + Gem
 Uses:
 - Deterministic TEST fixtures provisioned in homecare-e2e (http://127.0.0.1:18080, JWKS http://127.0.0.1:18090)
   for reproducible read-tool grounding, boundary, and cross-customer security checks.
-- Live Gemini API (gemini-2.5-flash) configured in homecare-ai-agent/.env (never Ollama, never logs secrets)
+- Live Gemini API (configured via `LLM_MODEL` in homecare-ai-agent/.env, e.g. `gemini-3.1-flash-lite`; never logs secrets)
   for end-to-end Vietnamese customer turns via homecare_ai.agents.runtime.run_turn.
 
 Usage (from homecare-ai-agent/):

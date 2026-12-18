@@ -1,6 +1,6 @@
 # Experiment Design (V2 Hybrid — MANUAL vs AI_ASSISTED)
 
-> **Status:** Active (V2 Hybrid) — Rebaselined to **one formal usability study: `MANUAL` vs `AI_ASSISTED`**. The earlier Study A (`B`/`C`/`D` 720–1,080 runs) and three-arm `A/B/D` human study below are **superseded and removed from active formal requirements**. Internal `AI_CONDITION` (`B`/`C`/`D`) configurations remain in code for engineering compatibility only; **`B` (Single Primary Agent)** is selected as the stable `AI_ASSISTED` pilot configuration. See [research-protocol.md](research-protocol.md) for the active protocol.
+> **Status:** Active — Rebaselined to **one formal usability study: `MANUAL` vs `AI_ASSISTED`** using the fixed **`multi_agent_1x3`** architecture (1 `homecare_orchestrator` + 3 specialists: `diagnostic_agent`, `maintenance_planning_agent`, `service_lifecycle_agent`). The earlier historical draft below (`Study A`, `Study B`, `B`/`C`/`D`, `A/B/D`, 720–1,080 runs) is **superseded and archived for traceability only**. See [research-protocol.md](research-protocol.md) and [usability-study-runbook-vi.md](usability-study-runbook-vi.md) for the active protocol.
 
 ---
 

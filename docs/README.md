@@ -18,8 +18,9 @@ This index classifies repository documentation into **Active (V2)**, **Research 
 
 | Document | Scope |
 |---|---|
-| [research/experiment-design.md](research/experiment-design.md) | Study A (`B`/`C`/`D` runtime evaluation) and Study B (`MANUAL` vs `AI_ASSISTED` usability study) |
+| [research/experiment-design.md](research/experiment-design.md) | Active header for `MANUAL` vs `AI_ASSISTED` (`multi_agent_1x3`) + archived legacy draft |
 | [research/research-protocol.md](research/research-protocol.md) | Study procedures, controls, and ethics guidelines |
+| [research/usability-study-runbook-vi.md](research/usability-study-runbook-vi.md) | Quy trình & bộ tài liệu thực nghiệm người dùng thật (Consent, đối trọng, Bộ A/B, SUS 10 câu, checklist) |
 | [research/dataset-design.md](research/dataset-design.md) | Evaluation scenarios and fixture design |
 | [research/evaluation-metrics.md](research/evaluation-metrics.md) | Effectiveness, efficiency, and satisfaction metrics (ISO 9241-11:2018) |
 | [research/analysis-plan.md](research/analysis-plan.md) | Statistical analysis and transcript audit plan |

@@ -1,6 +1,6 @@
-# Research Protocol (V2 Hybrid — MANUAL vs AI_ASSISTED)
+# Research Protocol (Multi-Agent Hybrid — MANUAL vs AI_ASSISTED)
 
-> **Status:** Active (V2 Hybrid) — Rebaselined for the unified **HomeCare Hybrid AI Agent** (Grounded Answer + Confirmed In-chat Action + Contextual Native UI Handoff). **Study A** (`B` vs `C` vs `D` architectural variant comparison) is **removed from active formal research requirements**; internal `B`/`C`/`D` runtime configurations remain in code for engineering compatibility, with **`B` (Single Primary Agent)** selected as the stable `AI_ASSISTED` configuration for the pilot study. Autonomous Java `ActionProposal` write execution remains **deferred**.
+> **Status:** Active — Unified **HomeCare Multi-Agent Hybrid (`multi_agent_1x3`)** architecture (1 `homecare_orchestrator` + 3 specialists: `diagnostic_agent`, `maintenance_planning_agent`, `service_lifecycle_agent`), serving Grounded Answer + Confirmed In-chat Action + Contextual Native UI Handoff. There is **one** formal usability study: `MANUAL` vs `AI_ASSISTED`. Legacy `B`/`C`/`D` runtime variants and multi-study splits (`Study A`/`Study B`) have been removed from active requirements. Autonomous Java write execution remains **disabled**.
 
 ## 1. Research Question
 
@@ -10,10 +10,10 @@ How does integrating a domain-grounded **Hybrid AI Agent** (read-only tools, exp
 
 Within-subject comparison on the same Android Customer app and isolated HomeCare DEV backend:
 
-| Study Condition | Internal `AI_CONDITION` | User Flow |
+| Study Condition | Runtime Architecture | User Flow |
 |---|---|---|
 | **`MANUAL`** | *(not used)* | Traditional Android screens directly calling Java APIs via Gateway. |
-| **`AI_ASSISTED`** | `B` *(stable Single Primary Agent)* | Unified AI Chat → Grounded Answer, Confirmed In-chat Action (`set_maintenance_reminder`, `create_maintenance_schedule`), or Contextual Native Handoff (booking, quotation, order/payment/refund). |
+| **`AI_ASSISTED`** | `multi_agent_1x3` *(Orchestrator + 3 specialists)* | Unified AI Chat → Grounded Answer, Confirmed In-chat Action (`set_maintenance_reminder`, `create_maintenance_schedule`), or Contextual Native Handoff (booking, quotation, order/payment/refund). |
 
 > **Separation of concerns:** `study_condition` (`MANUAL` | `AI_ASSISTED`) is the sole formal experimental factor. Study telemetry is **disabled (inert)** for ordinary users unless explicitly started via `StudySessionRegistry.start(...)` and is automatically cleared on logout/account switch (`TokenSessionManager.clearSession()`).
 

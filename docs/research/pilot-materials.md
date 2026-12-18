@@ -36,4 +36,4 @@ Alternate participant order to mitigate learning effects:
 - [ ] Verify `homecare-api` (`./dev.sh all`), `homecare-ai-agent` (API + Worker), and `emulator-5554` are healthy.
 - [ ] Start study session with `MANUAL` or `AI_ASSISTED`; verify `StudySessionRegistry.clear()` runs on logout/switch.
 - [ ] Collect SUS (10 items, 1–5 Likert) after each condition block.
-- [ ] Export telemetry JSON and run `uv run --no-sync python scripts/evaluate_study.py --input export.json --sus sus.json`.
+- [ ] Export telemetry JSON and run `uv run --no-sync python scripts/evaluate_study.py --input export.json --outcomes outcomes.json --sus sus.json`.
