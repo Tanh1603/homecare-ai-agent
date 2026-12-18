@@ -44,6 +44,9 @@ def summarize_telemetry(
             sessions[key].append(ev)
 
     by_condition: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    conds_per_task: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for sess_id, task_code, cond in sessions:
+        conds_per_task[(sess_id, task_code)].add(cond)
     incomplete = 0
     for (sess_id, task_code, cond), rows in sessions.items():
         starts = [
@@ -74,7 +77,11 @@ def summarize_telemetry(
         outcome_key = f"{sess_id}:{cond}:{task_code}"
         legacy_key = f"{sess_id}:{task_code}"
         matched_entry = outcomes_map.get(outcome_key)
-        if matched_entry is None and legacy_key in outcomes_map:
+        if (
+            matched_entry is None
+            and legacy_key in outcomes_map
+            and len(conds_per_task[(sess_id, task_code)]) == 1
+        ):
             matched_entry = outcomes_map[legacy_key]
         domain_ev_ok = any(
             r.get("event_type") == "domain_outcome_verified"
