@@ -3,7 +3,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from time import perf_counter
@@ -37,6 +37,32 @@ from homecare_ai.tools.toolsets import build_toolsets
 logger = logging.getLogger(__name__)
 ARCHITECTURE_ID = "multi_agent_1x3"
 VIETNAM_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+_RATE_LIMIT_BACKOFF_SECONDS: tuple[float, ...] = (2.0, 4.0)
+
+
+async def _run_with_429_retry[T](
+    call: Callable[[], Awaitable[T]],
+    *,
+    delays: Sequence[float] = _RATE_LIMIT_BACKOFF_SECONDS,
+) -> T:
+    """Retry upstream LLM HTTP 429 rate limits with short exponential backoff."""
+    attempt = 0
+    while True:
+        try:
+            return await call()
+        except ModelHTTPError as exc:
+            if exc.status_code != 429 or attempt >= len(delays):
+                raise
+            delay = delays[attempt]
+            attempt += 1
+            logger.warning(
+                "Upstream LLM 429 rate limit; retrying attempt=%d delay_s=%.1f correlation_id=%s",
+                attempt,
+                delay,
+                current_correlation_id(),
+            )
+            await asyncio.sleep(delay)
+
 
 COMMON = """You help HomeCare customers in Vietnamese. Understand Vietnamese with or without
 diacritics, common abbreviations, follow-up pronouns, and task corrections.
@@ -84,8 +110,11 @@ SERVICE_LIFECYCLE_SPECIALIST = (
 ORCHESTRATOR = (
     "You are the HomeCare Orchestrator. Answer simple lookups directly with your read-only tools "
     "without unnecessary delegation. When an image is attached, ALWAYS delegate visual analysis "
-    "to diagnostic_agent via delegate_diagnostic. For multi-device maintenance planning, delegate "
-    "to maintenance_planning_agent. For complex service/lifecycle tasks, delegate to "
+    "to diagnostic_agent via delegate_diagnostic. For ANY multi-device or time-horizon maintenance "
+    "planning request (e.g., 3, 6, or 12 months, 'lập kế hoạch bảo dưỡng', 'tất cả thiết bị'), "
+    "ALWAYS delegate to maintenance_planning_agent via delegate_maintenance_planning instead of "
+    "calling get_maintenance_schedules directly, so the client receives structured "
+    "maintenance_plan cards. For complex service/lifecycle tasks, delegate to "
     "service_lifecycle_agent (services/providers/bookings/quotations/orders/returns/reviews). "
     "For visual diagnosis or diagnostic follow-up advice that does not require a Java data read, "
     "populate diagnostic_assessment on ReplyPlan with evidence_refs=[] and kind='answer' "
@@ -237,11 +266,13 @@ def build_agent(
                     question[:4000],
                     BinaryContent(data=img_bytes, media_type=img_mime),
                 ]
-            result = await specialist.run(
-                prompt_payload,
-                deps=ctx.deps,
-                usage=ctx.usage,
-                usage_limits=limits(s, ctx.deps.prior_usage),
+            result = await _run_with_429_retry(
+                lambda: specialist.run(
+                    prompt_payload,
+                    deps=ctx.deps,
+                    usage=ctx.usage,
+                    usage_limits=limits(s, ctx.deps.prior_usage),
+                )
             )
             usable = result.output.status in {
                 "ok",
@@ -368,12 +399,14 @@ async def run_turn(
         ):
             raise UsageLimitExceeded("Task budget exhausted across previous turns")
         async with asyncio.timeout(s.agent_run_timeout_seconds):
-            result = await active_agent.run(
-                user_prompt,
-                deps=reads,
-                message_history=history,
-                usage=usage,
-                usage_limits=budget,
+            result = await _run_with_429_retry(
+                lambda: active_agent.run(
+                    user_prompt,
+                    deps=reads,
+                    message_history=history,
+                    usage=usage,
+                    usage_limits=budget,
+                )
             )
             reply = render_reply(result.output, reads.evidence)
             plan = result.output
