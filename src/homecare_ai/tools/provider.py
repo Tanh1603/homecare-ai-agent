@@ -1,5 +1,6 @@
 """Model-facing catalog discovery and confirmed-area provider reads."""
 
+import re
 from typing import Any
 from uuid import UUID
 
@@ -21,6 +22,7 @@ from homecare_ai.tools.evidence import (
 from homecare_ai.tools.references import ResourceType
 
 MAX_CATALOG_PAGE_SIZE = 50
+_CATEGORY_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
 
 def _offering(
@@ -64,7 +66,26 @@ async def search_services(
     page: int = 1,
     size: int = 20,
 ) -> str:
-    """Browse active published service offerings."""
+    """Browse active published service offerings (1-based ``page``).
+
+    Args:
+        category: Optional canonical uppercase category code ONLY (e.g.
+            ``AC_CLEANING_MAINTENANCE``, ``AC_REPAIR_INSTALL``,
+            ``ELECTRICAL_REPAIR``, ``PLUMBING``, ``APPLIANCE_REPAIR``,
+            ``WATER_HEATER_GAS``, ``WASHER_CLEANING_REPAIR``,
+            ``FRIDGE_REPAIR_MAINTENANCE``, ``WATER_PURIFIER_SERVICE``,
+            ``AIR_PURIFIER_MAINTENANCE``, ``KITCHEN_APPLIANCE_INSTALL``,
+            ``VACUUM_ROBOT_SERVICE``, ``FAN_CEILING_INSTALL``,
+            ``DRYER_INSTALL_SERVICE``, ``HOME_SAFETY_INSPECTION``,
+            ``EMERGENCY_HOME_REPAIR``). Never pass Vietnamese or free-text
+            phrases here.
+        query: Optional free-text search keywords in Vietnamese or English
+            (e.g. ``"vệ sinh máy lạnh"``). Use this when the user describes a
+            service in natural language.
+        provider_ref: Optional provider reference issued earlier in the turn.
+        page: 1-based page number (default 1).
+        size: Page size (1..50, default 20).
+    """
     if not valid_page(page, size) or size > MAX_CATALOG_PAGE_SIZE:
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
     if category is not None and not category.strip():
@@ -72,6 +93,8 @@ async def search_services(
     if query is not None and not query.strip():
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
     clean_category = category.strip() if category else None
+    if clean_category is not None and not _CATEGORY_CODE_RE.fullmatch(clean_category):
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
     clean_query = query.strip() if query else None
     provider_id = None
     if provider_ref is not None:
@@ -99,8 +122,17 @@ async def search_services(
 async def find_eligible_providers(
     ctx: RunContext[HomeCareContext], category: str
 ) -> str:
-    """Find qualified offerings for a confirmed area without claiming availability."""
+    """Find qualified offerings for a confirmed area without claiming availability.
+
+    Args:
+        category: Required canonical uppercase category code (e.g.
+            ``AC_CLEANING_MAINTENANCE``, ``AC_REPAIR_INSTALL``, ``PLUMBING``).
+            Never pass Vietnamese or free-text phrases here.
+    """
     if not isinstance(category, str) or not category.strip():
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "eligible_services"))
+    clean_category = category.strip()
+    if not _CATEGORY_CODE_RE.fullmatch(clean_category):
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "eligible_services"))
     area = ctx.deps.confirmed_area
     if area is None or not (
@@ -108,13 +140,13 @@ async def find_eligible_providers(
     ):
         return ctx.deps.record(ReadResult(ReadStatus.NEED_INPUT, "eligible_services"))
     result = await ctx.deps.clients.provider.find_eligible_services(
-        category.strip(), area
+        clean_category, area
     )
     return ctx.deps.record(
         project_list(
             result,
             "eligible_services",
-            lambda item: _offering(item, ctx, category.strip()),
+            lambda item: _offering(item, ctx, clean_category),
             maximum=100,
         )
     )
