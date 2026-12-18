@@ -465,7 +465,9 @@ async def _build_turn_ui_blocks(
             b for b in ui_blocks if b.get("type") in {"service_card", "diagnostic_card"}
         ]
     if result.plan is not None and result.plan.diagnostic_assessment is not None:
-        diag_block = build_diagnostic_block(result.plan.diagnostic_assessment)
+        diag_block = build_diagnostic_block(
+            result.plan.diagnostic_assessment, force_hazard=is_safety_escalation
+        )
         if diag_block is not None:
             ui_blocks.insert(0, diag_block)
     if (

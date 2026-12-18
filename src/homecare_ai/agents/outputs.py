@@ -442,6 +442,7 @@ def _assert_diagnostic_no_unverified_business_claims(
     texts = [
         *assessment.observations,
         *assessment.possible_causes,
+        *assessment.missing_information,
         *(
             [assessment.recommended_next_step]
             if assessment.recommended_next_step
@@ -469,6 +470,10 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
             text=_SAFETY_ESCALATION_TEXT,
             presentation_intent=plan.presentation_intent,
         )
+    # Single centralized grounding check for non-hazard diagnostic_assessment across ALL
+    # branches (no evidence, invalid evidence, and valid evidence-backed answers).
+    if plan.diagnostic_assessment is not None and plan.kind != "safety_escalation":
+        _assert_diagnostic_no_unverified_business_claims(plan.diagnostic_assessment)
     fields = list(dict.fromkeys(plan.requested_fields))
     if plan.requested_field is not None and plan.requested_field not in fields:
         fields.append(plan.requested_field)
@@ -521,7 +526,6 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
             and plan.diagnostic_assessment is not None
             and diag_block is not None
         ):
-            _assert_diagnostic_no_unverified_business_claims(plan.diagnostic_assessment)
             return Reply(
                 kind="answer",
                 text=_format_diagnostic_text(plan.diagnostic_assessment),
@@ -557,7 +561,6 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
         and diag_block is not None
         and all(status in {"INVALID", "INACCESSIBLE"} for status in statuses)
     ):
-        _assert_diagnostic_no_unverified_business_claims(plan.diagnostic_assessment)
         return Reply(
             kind="answer",
             text=_format_diagnostic_text(plan.diagnostic_assessment),
@@ -1128,20 +1131,36 @@ def build_maintenance_action_block(
     return None
 
 
-def build_diagnostic_block(assessment: DiagnosticAssessment) -> dict[str, Any] | None:
-    """Build a structured multimodal diagnostic card (no invented confidence scores)."""
+def build_diagnostic_block(
+    assessment: DiagnosticAssessment, *, force_hazard: bool = False
+) -> dict[str, Any] | None:
+    """Build a structured multimodal diagnostic card (no invented confidence scores).
+
+    When ``safety_status == "hazard"`` (or ``force_hazard=True``), ``recommended_next_step``
+    is deterministically replaced by ``_SAFETY_ESCALATION_TEXT`` so the UI card can never
+    contradict the safety escalation reply.
+    """
+    is_hazard = force_hazard or assessment.safety_status == "hazard"
+    if not is_hazard:
+        _assert_diagnostic_no_unverified_business_claims(assessment)
     observations = [o.strip() for o in assessment.observations if o.strip()]
     causes = [c.strip() for c in assessment.possible_causes if c.strip()]
     missing = [m.strip() for m in assessment.missing_information if m.strip()]
-    if not observations and not causes:
+    if not observations and not causes and not is_hazard:
         return None
     return {
         "type": "diagnostic_card",
-        "title": "Đánh giá sơ bộ thiết bị",
+        "title": "Cảnh báo an toàn thiết bị"
+        if is_hazard
+        else "Đánh giá sơ bộ thiết bị",
         "observations": observations,
         "possible_causes": causes,
         "uncertainty": assessment.uncertainty,
-        "safety_status": assessment.safety_status,
+        "safety_status": "hazard" if is_hazard else assessment.safety_status,
         "missing_information": missing,
-        "recommended_next_step": _str_or_none(assessment.recommended_next_step),
+        "recommended_next_step": (
+            _SAFETY_ESCALATION_TEXT
+            if is_hazard
+            else _str_or_none(assessment.recommended_next_step)
+        ),
     }

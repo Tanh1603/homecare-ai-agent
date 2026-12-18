@@ -1210,3 +1210,185 @@ def test_phase_06_3_hazard_override_grounding_planner_errors_and_worker_sync() -
     )
     assert store.get_run_status(run2_id) == "CANCELLED"
     assert emitted[-1] == ("cancelled", {"status": "CANCELLED"})
+
+
+def test_hazard_card_override_uniform_grounding_pagination_and_legacy_outcome() -> None:
+    import asyncio
+    import importlib
+    import json
+    import sys
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+
+    from homecare_ai.agents.outputs import (
+        _SAFETY_ESCALATION_TEXT,
+        DiagnosticAssessment,
+        ReplyPlan,
+        build_diagnostic_block,
+        render_reply,
+    )
+    from homecare_ai.agents.runtime import TurnResult
+    from homecare_ai.clients.homecare.client import GatewayResult
+    from homecare_ai.clients.homecare.schemas import PageData, PageMetadata
+    from homecare_ai.conversation.service import _build_turn_ui_blocks
+    from homecare_ai.tools.evidence import ReadResult
+    from homecare_ai.tools.household import plan_multi_device_maintenance
+
+    # 1. Must fix 01: hazard card recommended_next_step is overridden with deterministic safety text
+    unsafe_hazard = DiagnosticAssessment(
+        observations=["Ổ cắm cháy đen"],
+        possible_causes=["Quá tải"],
+        uncertainty="low",
+        safety_status="hazard",
+        recommended_next_step="Tự quấn băng keo điện rồi dùng tiếp",
+    )
+    actor = "owner-h2"
+    reads = HomeCareContext(
+        HomeCareClients(HomeCareClient(httpx.AsyncClient(base_url="http://test"))),
+        ReferenceRegistry(actor),
+    )
+    plan = ReplyPlan(
+        kind="answer", evidence_refs=[], diagnostic_assessment=unsafe_hazard
+    )
+    reply = render_reply(plan, {})
+    assert reply.kind == "safety_escalation"
+    assert reply.text == _SAFETY_ESCALATION_TEXT
+    assert "băng keo" not in reply.text
+    blocks = asyncio.run(
+        _build_turn_ui_blocks(TurnResult(reply, {}, False, None, plan), reads, actor)
+    )
+    assert len(blocks) == 1
+    assert blocks[0]["title"] == "Cảnh báo an toàn thiết bị"
+    assert blocks[0]["safety_status"] == "hazard"
+    assert blocks[0]["recommended_next_step"] == _SAFETY_ESCALATION_TEXT
+    assert "băng keo" not in blocks[0]["recommended_next_step"]
+
+    # force_hazard also overrides caution assessment
+    caution = DiagnosticAssessment(
+        observations=["Mùi khét nhẹ"],
+        possible_causes=["Chạm dây"],
+        uncertainty="medium",
+        safety_status="caution",
+        recommended_next_step="Thử bật lại xem sao",
+    )
+    forced = build_diagnostic_block(caution, force_hazard=True)
+    assert forced is not None
+    assert forced["safety_status"] == "hazard"
+    assert forced["recommended_next_step"] == _SAFETY_ESCALATION_TEXT
+
+    # 2. Fix 02: grounding enforced EVEN when valid evidence_refs are present & on missing_information
+    valid_ev = {
+        "ev-ok": ReadResult(ReadStatus.OK, "devices", ({"ref": "d1", "name": "AC"},))
+    }
+    price_with_ev = DiagnosticAssessment(
+        observations=["Máy lạnh mát yếu"],
+        possible_causes=["Hết gas"],
+        uncertainty="medium",
+        safety_status="caution",
+        recommended_next_step="Nạp gas khoảng 350.000 đ",
+    )
+    with pytest.raises(ValueError, match="unverified"):
+        render_reply(
+            ReplyPlan(
+                kind="answer",
+                evidence_refs=["ev-ok"],
+                diagnostic_assessment=price_with_ev,
+            ),
+            valid_ev,
+        )
+    missing_info_claim = DiagnosticAssessment(
+        observations=["Máy giặt báo lỗi"],
+        possible_causes=["Cảm biến"],
+        uncertainty="high",
+        safety_status="caution",
+        missing_information=["Kiểm tra xem có chắc chắn được bảo hành không"],
+    )
+    with pytest.raises(ValueError, match="unverified"):
+        render_reply(
+            ReplyPlan(
+                kind="answer",
+                evidence_refs=["ev-ok"],
+                diagnostic_assessment=missing_info_claim,
+            ),
+            valid_ev,
+        )
+    with pytest.raises(ValueError, match="unverified"):
+        build_diagnostic_block(missing_info_claim)
+
+    # 3. Pagination > 5 pages stops at 5 and sets truncated=True
+    p_clients = HomeCareClients(
+        HomeCareClient(httpx.AsyncClient(base_url="http://test"))
+    )
+    p_clients.household.list_devices = AsyncMock(
+        side_effect=lambda page, size, status: GatewayResult(
+            ReadStatus.OK,
+            data=PageData(
+                items=[{"id": str(uuid4()), "name": f"AC {page}", "status": "ACTIVE"}],
+                pagination=PageMetadata(
+                    page=page, size=20, totalItems=140, totalPages=7
+                ),
+            ),
+        )
+    )
+    p_clients.household.list_maintenance_schedules = AsyncMock(
+        return_value=GatewayResult(ReadStatus.EMPTY)
+    )
+    p_clients.household.list_care_history = AsyncMock(
+        return_value=GatewayResult(ReadStatus.EMPTY)
+    )
+    p_reads = HomeCareContext(p_clients, ReferenceRegistry(actor))
+
+    class _Ctx:
+        deps = p_reads
+
+    raw_trunc = json.loads(asyncio.run(plan_multi_device_maintenance(_Ctx(), 6)))  # type: ignore[arg-type]
+    assert p_clients.household.list_devices.await_count == 5
+    assert raw_trunc["truncated"] is True
+
+    # 4. Legacy outcome key is NOT shared across conditions when both MANUAL & AI_ASSISTED exist
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    es = importlib.import_module("evaluate_study")
+    dual_events = [
+        {
+            "study_session_id": "S9",
+            "task_code": "T1",
+            "study_condition": "MANUAL",
+            "event_type": "task_started",
+            "client_timestamp_ms": 1000,
+        },
+        {
+            "study_session_id": "S9",
+            "task_code": "T1",
+            "study_condition": "MANUAL",
+            "event_type": "task_finished",
+            "client_timestamp_ms": 2000,
+            "success": True,
+        },
+        {
+            "study_session_id": "S9",
+            "task_code": "T1",
+            "study_condition": "AI_ASSISTED",
+            "event_type": "task_started",
+            "client_timestamp_ms": 3000,
+        },
+        {
+            "study_session_id": "S9",
+            "task_code": "T1",
+            "study_condition": "AI_ASSISTED",
+            "event_type": "task_finished",
+            "client_timestamp_ms": 4000,
+            "success": True,
+        },
+    ]
+    res_legacy = es.summarize_telemetry(
+        dual_events, verified_outcomes={"S9:T1": {"verified": True}}
+    )
+    assert res_legacy["conditions"]["MANUAL"]["unverified"] == 1
+    assert res_legacy["conditions"]["AI_ASSISTED"]["unverified"] == 1
+    res_scoped = es.summarize_telemetry(
+        dual_events, verified_outcomes={"S9:AI_ASSISTED:T1": {"verified": True}}
+    )
+    assert res_scoped["conditions"]["MANUAL"]["unverified"] == 1
+    assert res_scoped["conditions"]["AI_ASSISTED"]["verified_completed"] == 1
