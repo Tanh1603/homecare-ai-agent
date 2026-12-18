@@ -201,6 +201,35 @@ async def test_whitespace_category_and_blank_status_validation() -> None:
         bookings_out = json.loads(await list_bookings(tool_context, status="   "))
         assert bookings_out["status"] == ReadStatus.INVALID.value
 
+        before_calls = len(seen_paths)
+        bad_cat = json.loads(
+            await search_services(tool_context, category="vệ sinh máy lạnh")
+        )
+        assert bad_cat["status"] == ReadStatus.INVALID.value
+        bad_elig = json.loads(
+            await find_eligible_providers(tool_context, "vệ sinh máy lạnh")
+        )
+        assert bad_elig["status"] == ReadStatus.INVALID.value
+        assert len(seen_paths) == before_calls
+
+        query_out = json.loads(
+            await search_services(tool_context, query=" vệ sinh máy lạnh ")
+        )
+        assert query_out["status"] == ReadStatus.EMPTY.value
+        assert seen_paths[-1] == (
+            "/api/v1/services",
+            {
+                "q": "vệ sinh máy lạnh",
+                "page": "1",
+                "size": "20",
+                "includeInactive": "false",
+            },
+        )
+        assert (
+            search_services.__doc__
+            and "AC_CLEANING_MAINTENANCE" in search_services.__doc__
+        )
+
 
 def test_render_reply_skips_none_and_formats_nested_booking_fields() -> None:
     evidence = {
