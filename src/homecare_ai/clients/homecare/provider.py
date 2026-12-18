@@ -57,3 +57,9 @@ class ProviderClient:
         return parse_list(
             await self._transport.get("/api/v1/services/eligible", params), maximum=100
         )
+
+    async def list_service_categories(self) -> GatewayResult[list[dict[str, Any]]]:
+        return parse_list(
+            await self._transport.get("/api/v1/service-categories", count_call=False),
+            maximum=200,
+        )

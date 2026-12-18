@@ -55,20 +55,26 @@ class HomeCareClient:
         params: dict[str, str | int] | None = None,
         *,
         allow_missing: bool = False,
+        count_call: bool = True,
     ) -> GatewayResult[Any]:
         if not _valid_path(path) or not _valid_params(params):
             return GatewayResult(ReadStatus.INVALID)
         started = perf_counter()
         retries = 0
         response: httpx.Response | None = None
-        while self._calls < self._read_limit:
-            self._calls += 1
+        while (not count_call and retries <= _MAX_TRANSIENT_RETRIES) or (
+            count_call and self._calls < self._read_limit
+        ):
+            if count_call:
+                self._calls += 1
             try:
                 response = await self._client.get(
                     path, params=params, headers=self._headers
                 )
             except httpx.RequestError:
-                if retries >= _MAX_TRANSIENT_RETRIES or self._calls >= self._read_limit:
+                if retries >= _MAX_TRANSIENT_RETRIES or (
+                    count_call and self._calls >= self._read_limit
+                ):
                     return GatewayResult(
                         ReadStatus.UNAVAILABLE,
                         retries=retries,
@@ -78,7 +84,9 @@ class HomeCareClient:
                 await asyncio.sleep(0.05 * retries)
                 continue
             if response.status_code in _TRANSIENT_STATUSES:
-                if retries >= _MAX_TRANSIENT_RETRIES or self._calls >= self._read_limit:
+                if retries >= _MAX_TRANSIENT_RETRIES or (
+                    count_call and self._calls >= self._read_limit
+                ):
                     return GatewayResult(
                         ReadStatus.UNAVAILABLE,
                         trace_id=response.headers.get("X-Correlation-Id"),

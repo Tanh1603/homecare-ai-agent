@@ -227,7 +227,12 @@ async def test_whitespace_category_and_blank_status_validation() -> None:
         )
         assert (
             search_services.__doc__
-            and "AC_CLEANING_MAINTENANCE" in search_services.__doc__
+            and "AC_CLEANING_MAINTENANCE" not in search_services.__doc__
+            and "query" in search_services.__doc__
+        )
+        assert (
+            find_eligible_providers.__doc__
+            and "AC_CLEANING_MAINTENANCE" not in find_eligible_providers.__doc__
         )
 
 

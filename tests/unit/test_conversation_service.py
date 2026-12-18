@@ -33,7 +33,9 @@ async def test_conversation_service_resumes_native_pydantic_history() -> None:
         store,
     )
 
-    async def fail_if_requested(_: Request) -> Response:
+    async def fail_if_requested(request: Request) -> Response:
+        if request.url.path == "/api/v1/service-categories":
+            return Response(200, json={"success": True, "data": []})
         raise AssertionError("the test turn does not need a HomeCare read")
 
     async with AsyncClient(

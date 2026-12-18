@@ -1,6 +1,9 @@
 """Model-facing catalog discovery and confirmed-area provider reads."""
 
+import asyncio
 import re
+from collections.abc import Callable
+from time import monotonic
 from typing import Any
 from uuid import UUID
 
@@ -8,6 +11,7 @@ from pydantic_ai import RunContext
 
 from homecare_ai.agents.context import HomeCareContext
 from homecare_ai.clients.homecare.errors import ReadStatus
+from homecare_ai.clients.homecare.provider import ProviderClient
 from homecare_ai.tools.evidence import (
     ReadResult,
     nonnegative_int,
@@ -23,6 +27,105 @@ from homecare_ai.tools.references import ResourceType
 
 MAX_CATALOG_PAGE_SIZE = 50
 _CATEGORY_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_DEFAULT_CATEGORY_TTL_SECONDS = 300.0
+_DEFAULT_CATEGORY_FAILURE_TTL_SECONDS = 30.0
+_DEFAULT_CATEGORY_TIMEOUT_SECONDS = 3.0
+
+
+class ServiceCategoryCache:
+    """In-memory TTL cache for active service categories with single-flight refresh."""
+
+    def __init__(
+        self,
+        ttl_seconds: float = _DEFAULT_CATEGORY_TTL_SECONDS,
+        timeout_seconds: float = _DEFAULT_CATEGORY_TIMEOUT_SECONDS,
+        failure_ttl_seconds: float = _DEFAULT_CATEGORY_FAILURE_TTL_SECONDS,
+        clock: Callable[[], float] = monotonic,
+    ) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._timeout_seconds = timeout_seconds
+        self._failure_ttl_seconds = failure_ttl_seconds
+        self._clock = clock
+        self._lock = asyncio.Lock()
+        self._entries: tuple[tuple[str, str], ...] = ()
+        self._expires_at = 0.0
+        self._loaded = False
+
+    def clear(self) -> None:
+        self._entries = ()
+        self._expires_at = 0.0
+        self._loaded = False
+
+    async def get_instructions(self, provider: ProviderClient) -> str:
+        if self._loaded and self._clock() < self._expires_at:
+            return _format_category_instructions(self._entries)
+        async with self._lock:
+            if self._loaded and self._clock() < self._expires_at:
+                return _format_category_instructions(self._entries)
+            try:
+                result = await asyncio.wait_for(
+                    provider.list_service_categories(),
+                    timeout=self._timeout_seconds,
+                )
+            except (TimeoutError, RuntimeError):
+                self._cache_failure()
+                return ""
+            if result.status is not ReadStatus.OK or not result.data:
+                if result.status is ReadStatus.EMPTY:
+                    self._entries = ()
+                    self._expires_at = self._clock() + self._ttl_seconds
+                    self._loaded = True
+                else:
+                    self._cache_failure()
+                return ""
+            entries = _extract_active_categories(result.data)
+            self._entries = entries
+            self._expires_at = self._clock() + self._ttl_seconds
+            self._loaded = True
+            return _format_category_instructions(entries)
+
+    def _cache_failure(self) -> None:
+        self._entries = ()
+        self._expires_at = self._clock() + self._failure_ttl_seconds
+        self._loaded = True
+
+
+def _extract_active_categories(
+    items: list[dict[str, Any]],
+) -> tuple[tuple[str, str], ...]:
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("active", True) is False:
+            continue
+        raw_code = item.get("code")
+        raw_name = item.get("name")
+        if not isinstance(raw_code, str) or not isinstance(raw_name, str):
+            continue
+        code = raw_code.strip()
+        name = raw_name.strip()
+        if (
+            not code
+            or not name
+            or code in seen
+            or not _CATEGORY_CODE_RE.fullmatch(code)
+        ):
+            continue
+        seen.add(code)
+        out.append((code, name))
+    return tuple(out)
+
+
+def _format_category_instructions(entries: tuple[tuple[str, str], ...]) -> str:
+    if not entries:
+        return ""
+    lines = "\n".join(f"- {code}: {name}" for code, name in entries)
+    return (
+        "Active service categories (use the uppercase code for `category`, "
+        "or pass Vietnamese/free-text keywords in `query`):\n" + lines
+    )
 
 
 def _offering(
@@ -69,19 +172,12 @@ async def search_services(
     """Browse active published service offerings (1-based ``page``).
 
     Args:
-        category: Optional canonical uppercase category code ONLY (e.g.
-            ``AC_CLEANING_MAINTENANCE``, ``AC_REPAIR_INSTALL``,
-            ``ELECTRICAL_REPAIR``, ``PLUMBING``, ``APPLIANCE_REPAIR``,
-            ``WATER_HEATER_GAS``, ``WASHER_CLEANING_REPAIR``,
-            ``FRIDGE_REPAIR_MAINTENANCE``, ``WATER_PURIFIER_SERVICE``,
-            ``AIR_PURIFIER_MAINTENANCE``, ``KITCHEN_APPLIANCE_INSTALL``,
-            ``VACUUM_ROBOT_SERVICE``, ``FAN_CEILING_INSTALL``,
-            ``DRYER_INSTALL_SERVICE``, ``HOME_SAFETY_INSPECTION``,
-            ``EMERGENCY_HOME_REPAIR``). Never pass Vietnamese or free-text
-            phrases here.
+        category: Optional canonical uppercase category code from the active
+            service categories list in your instructions. Never pass Vietnamese
+            or free-text phrases here.
         query: Optional free-text search keywords in Vietnamese or English
             (e.g. ``"vệ sinh máy lạnh"``). Use this when the user describes a
-            service in natural language.
+            service in natural language or when no category list is available.
         provider_ref: Optional provider reference issued earlier in the turn.
         page: 1-based page number (default 1).
         size: Page size (1..50, default 20).
@@ -125,9 +221,10 @@ async def find_eligible_providers(
     """Find qualified offerings for a confirmed area without claiming availability.
 
     Args:
-        category: Required canonical uppercase category code (e.g.
-            ``AC_CLEANING_MAINTENANCE``, ``AC_REPAIR_INSTALL``, ``PLUMBING``).
-            Never pass Vietnamese or free-text phrases here.
+        category: Required canonical uppercase category code from the active
+            service categories list in your instructions (or from a prior
+            ``search_services`` result). Never pass Vietnamese or free-text
+            phrases here.
     """
     if not isinstance(category, str) or not category.strip():
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "eligible_services"))
