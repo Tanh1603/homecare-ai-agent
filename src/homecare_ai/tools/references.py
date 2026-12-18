@@ -9,6 +9,7 @@ from uuid import UUID
 
 class ResourceType(StrEnum):
     DEVICE = "device"
+    MAINTENANCE_SCHEDULE = "maintenance_schedule"
     SERVICE_REQUEST = "service_request"
     BOOKING = "booking"
     OFFERING = "offering"

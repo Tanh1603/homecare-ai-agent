@@ -8,9 +8,12 @@ Domain-grounded Python AI service (**FastAPI + Pydantic AI + SQLAlchemy + Alembi
 
 HomeCare AI Agent helps HomeCare customers inspect their household appliances, check warranties and maintenance schedules, search services and spare parts, review bookings, orders, quotations, and returns, and transition smoothly into native Android workflows.
 
-The service follows a strict **read-only + native handoff** boundary:
+The service implements a **unified Hybrid AI Chat** with three interaction strategies — users never select a separate mode:
+1. **Grounded Answer:** read-only domain lookups rendered deterministically in Vietnamese with verified citations and UI cards.
+2. **Confirmed In-chat Action:** simple maintenance operations (`set_maintenance_reminder`, `create_maintenance_schedule`) presented as editable/confirmable cards inside chat; **never executed autonomously** — Android calls the existing Java API only after explicit user tap (with `Idempotency-Key` protection on schedule creation).
+3. **Contextual Native Handoff:** complex transactions (service booking, quotation review/approval, orders, payments, refunds) handed off to native Android screens with pre-validated context (`serviceId`, `preferredProviderId`, `confirmedDeviceId`), returning cleanly to the same conversation.
+
 - **HomeCare Java microservices** remain the sole authoritative source for domain rules, authorization, inventory, pricing, bookings, quotations, payments, and warranties.
-- **HomeCare AI Agent** executes verified read-only lookups through Spring Cloud Gateway, renders grounded Vietnamese answers with structured UI cards, and hands off write actions (such as booking creation) to native Android screens where the customer confirms directly against Java APIs.
 
 ---
 
@@ -32,7 +35,7 @@ flowchart TD
   App["Android Customer App"] -->|Bearer JWT| GW["Spring Cloud Gateway"]
   GW -->|X-Internal-Gateway-Secret + JWT| API["FastAPI AI API (/api/v1/ai/*)"]
   API --> PG[("AI PostgreSQL\nai_conversations, ai_turns,\nai_run_outbox, ai_study_telemetry_events")]
-  API --> RT["Pydantic AI Runtime\n(B: Single Primary Agent | C/D: Orchestrator + Workers)"]
+  API --> RT["Pydantic AI Runtime\n(multi_agent_1x3: 1 Orchestrator + 3 Specialists)"]
   RT --> LLM["LLM Provider\n(Ollama / OpenAI-compatible)"]
   RT --> Tools["21 Read-Only Tools\n(Actor-Bound Opaque Refs)"]
   Tools -->|Allowlisted HTTPX| GW
@@ -51,17 +54,18 @@ flowchart TD
 
 ---
 
-## Agent Architecture and Experimental Conditions
+## Agent Architecture (1 Orchestrator + 3 Specialists)
 
-One shared Pydantic AI runtime (`src/homecare_ai/agents/runtime.py`) serves three trusted server-configured experimental conditions (`AI_CONDITION`):
+One fixed production Pydantic AI runtime (`src/homecare_ai/agents/runtime.py`, `architecture = "multi_agent_1x3"`) — no `B/C/D` selector, no `AI_CONDITION` environment variable, and no LangGraph/CrewAI dependency:
 
-| Condition | Runtime Topology | Shared Invariants |
-|---|---|---|
-| **`B`** *(default)* | **Single Primary Agent** (`primary_single`) with direct access to all 21 read-only tools (`all_reads`). | Same model/settings, read tools, `ReplyPlan` schema, deterministic renderer, `ReferenceRegistry`, and shared task usage budget. |
-| **`C`** | **Orchestrator + Generalist Workers** (`primary_workflow` + 4 optional read-only workers using generalist instructions). | Same primary prompt, delegation tools (`device_context`, `symptom_triage`, `service_options`, `lifecycle_context`), tool grants, schemas, and budget ledger. |
-| **`D`** | **Orchestrator + Role-Specialized Workers** (`device_worker`, `triage_worker`, `service_worker`, `lifecycle_worker`). | Identical to `C` in every aspect except worker role instruction text. |
+| Agent | Name | Toolset | Role |
+|---|---|---|---|
+| **HomeCare Orchestrator** | `homecare_orchestrator` | `all_reads` (21 tools) | Answers simple lookups directly without unnecessary delegation; delegates complex tasks to specialists; validates evidence and emits `ReplyPlan`. |
+| **Diagnostic Agent** | `diagnostic_agent` | None (context + image) | Text symptom analysis, multimodal image assessment (in-memory `BinaryContent`, no invented confidence scores), hazard escalation. |
+| **Maintenance Planning Agent** | `maintenance_planning_agent` | `device_reads` (5 tools) | Device inventory, warranty, care history, multi-device planning (deterministic `maintenance_planner.py`), reminder proposals. |
+| **Service & Lifecycle Agent** | `service_lifecycle_agent` | `service_lifecycle_reads` (16 tools) | Service catalog, providers, parts, compatibility, requests, quotations, bookings, payments, reviews, orders, returns. |
 
-> **Important distinction:** `B`, `C`, and `D` are **internal agent architecture conditions** configured on the server (`AI_CONDITION`). Usability evaluation conditions (`MANUAL` vs `AI_ASSISTED`) are tracked separately in Phase 08 Study Telemetry.
+> **Usability study condition:** The sole formal study factor is `study_condition` (`MANUAL` vs `AI_ASSISTED`) in Phase 08 telemetry. Legacy `AI_CONDITION`, `agent_condition`, `B/C/D`, and `Study A/B` naming have been removed.
 
 ---
 

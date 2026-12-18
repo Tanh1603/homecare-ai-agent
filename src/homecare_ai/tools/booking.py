@@ -41,11 +41,14 @@ def _request(item: Any, ctx: RunContext[HomeCareContext]) -> dict[str, Any]:
     }
 
 
-def _quotation(item: Any, ctx: RunContext[HomeCareContext]) -> dict[str, Any]:
+def _quotation(
+    item: Any, ctx: RunContext[HomeCareContext], *, request_ref: str | None = None
+) -> dict[str, Any]:
     if not isinstance(item, dict):
         raise TypeError("invalid quotation")
     return {
         "ref": ctx.deps.refs.issue(ResourceType.QUOTATION, UUID(text(item["id"]))),
+        "requestRef": request_ref,
         "quoteKind": optional_text(item.get("quoteKind")),
         "version": nonnegative_int(item["version"]),
         "currency": text(item["currency"]),
@@ -133,7 +136,7 @@ async def list_quotations(ctx: RunContext[HomeCareContext], request_ref: str) ->
         project_list(
             await ctx.deps.clients.booking.list_quotations(request_id),
             "quotations",
-            lambda item: _quotation(item, ctx),
+            lambda item: _quotation(item, ctx, request_ref=request_ref),
         )
     )
 

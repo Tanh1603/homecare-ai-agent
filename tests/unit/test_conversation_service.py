@@ -42,7 +42,7 @@ async def test_conversation_service_resumes_native_pydantic_history() -> None:
         deps = HomeCareContext(
             HomeCareClients(HomeCareClient(http)), ReferenceRegistry("customer-1")
         )
-        conversation = await service.create("customer-1", "B")
+        conversation = await service.create("customer-1")
         await service.process_turn(
             "customer-1",
             conversation.id,

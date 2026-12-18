@@ -1,4 +1,10 @@
-# Phase 06 experiment design and pilot
+# Experiment Design (V2 Hybrid — MANUAL vs AI_ASSISTED)
+
+> **Status:** Active (V2 Hybrid) — Rebaselined to **one formal usability study: `MANUAL` vs `AI_ASSISTED`**. The earlier Study A (`B`/`C`/`D` 720–1,080 runs) and three-arm `A/B/D` human study below are **superseded and removed from active formal requirements**. Internal `AI_CONDITION` (`B`/`C`/`D`) configurations remain in code for engineering compatibility only; **`B` (Single Primary Agent)** is selected as the stable `AI_ASSISTED` pilot configuration. See [research-protocol.md](research-protocol.md) for the active protocol.
+
+---
+
+*(Historical Phase 06 draft retained below for traceability only.)*
 
 **2026-12-05 lifecycle rebaseline:** Pilot the complete service journey and independent external actor scripts before fixing scenario count, repetitions, budgets, reset cadence, reviewer time or participant tasks. The 720–1,080 intake-run and 18-participant workload estimates below are historical, not approved study targets. Study A compares B/C/D; Study B compares A/B/D in the same Android/backend. G1/G2/G3 still apply.
 

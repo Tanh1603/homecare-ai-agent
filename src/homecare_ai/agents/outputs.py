@@ -1,11 +1,12 @@
+import re
+from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from homecare_ai.tools.evidence import ReadResult
 from homecare_ai.tools.references import ReferenceRegistry, ResourceType
 
-Mode = Literal["B", "C", "D"]
 FieldName = Literal[
     "device",
     "symptoms",
@@ -35,6 +36,47 @@ PresentationIntent = Literal[
 ]
 
 
+class ProposedMaintenanceAction(BaseModel):
+    """Typed in-chat action proposal; requires explicit user confirmation in Android."""
+
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["set_maintenance_reminder", "create_maintenance_schedule"]
+    schedule_ref: str | None = Field(default=None, max_length=128)
+    device_ref: str | None = Field(default=None, max_length=128)
+    device_label: str | None = Field(default=None, max_length=120)
+    desired_enabled: bool | None = None
+    title: str | None = Field(default=None, max_length=160)
+    cadence_months: int | None = Field(default=None, ge=1, le=60)
+    due_on: str | None = Field(default=None, max_length=16)
+    reminder_lead_time_days: int | None = Field(default=None, ge=0, le=30)
+
+    @field_validator("due_on")
+    @classmethod
+    def validate_due_on_iso(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        date.fromisoformat(cleaned)
+        return cleaned
+
+
+SafetyStatus = Literal["safe", "caution", "needs_professional_inspection", "hazard"]
+
+
+class DiagnosticAssessment(BaseModel):
+    """Structured multimodal/symptom assessment without invented confidence scores."""
+
+    model_config = ConfigDict(extra="forbid")
+    observations: list[str] = Field(default_factory=list, max_length=6)
+    possible_causes: list[str] = Field(default_factory=list, max_length=6)
+    uncertainty: Literal["low", "medium", "high"] = "medium"
+    safety_status: SafetyStatus = "needs_professional_inspection"
+    missing_information: list[str] = Field(default_factory=list, max_length=6)
+    recommended_next_step: str | None = Field(default=None, max_length=300)
+
+
 class ReplyPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: ReplyKind
@@ -42,6 +84,8 @@ class ReplyPlan(BaseModel):
     requested_field: FieldName | None = None
     requested_fields: list[FieldName] = Field(default_factory=list, max_length=4)
     presentation_intent: PresentationIntent | None = None
+    proposed_action: ProposedMaintenanceAction | None = None
+    diagnostic_assessment: DiagnosticAssessment | None = None
 
 
 class Reply(BaseModel):
@@ -54,7 +98,7 @@ class Reply(BaseModel):
 
 
 class WorkerResult(BaseModel):
-    """Typed non-authoritative evidence summary returned by C/D read-only workers."""
+    """Typed non-authoritative evidence summary returned by read-only specialist agents."""
 
     model_config = ConfigDict(extra="forbid")
     status: Literal[
@@ -69,6 +113,8 @@ class WorkerResult(BaseModel):
     evidence_refs: list[str] = Field(default_factory=list, max_length=4)
     unmet_fields: list[FieldName] = Field(default_factory=list, max_length=4)
     uncertainty: str | None = Field(default=None, max_length=300)
+    recommended_next_step: str | None = Field(default=None, max_length=300)
+    safety_status: SafetyStatus | None = None
 
 
 QUESTIONS: dict[FieldName, str] = {
@@ -87,6 +133,7 @@ LABELS = {
     "care_history": "Lịch sử chăm sóc",
     "warranties": "Hồ sơ bảo hành",
     "maintenance_schedules": "Lịch bảo dưỡng định kỳ",
+    "maintenance_plan": "Kế hoạch bảo dưỡng",
     "services": "Dịch vụ",
     "eligible_services": "Dịch vụ phù hợp khu vực",
     "requests": "Yêu cầu dịch vụ",
@@ -311,7 +358,35 @@ def _format_product_row(row: dict[str, object]) -> str | None:
     )
 
 
+def _format_maintenance_plan_row(row: dict[str, object]) -> str | None:
+    title = _str_or_none(row.get("title"))
+    device_name = _str_or_none(row.get("device_name"))
+    if not title and not device_name:
+        return None
+    priority_map = {"HIGH": "Ưu tiên cao", "MEDIUM": "Trung bình", "LOW": "Thấp"}
+    priority = priority_map.get(str(row.get("priority") or "").upper())
+    parts = [title or device_name or "Bảo dưỡng"]
+    if device_name and device_name not in parts[0]:
+        parts.append(device_name)
+    if priority:
+        parts.append(priority)
+    due_on = _str_or_none(row.get("proposed_due_on"))
+    if due_on:
+        parts.append(f"Hạn: {due_on}")
+    cadence = _int_or_none(row.get("cadence_months"))
+    if cadence is not None:
+        parts.append(f"Chu kỳ: {cadence} tháng")
+    reason = _str_or_none(row.get("reason"))
+    if reason:
+        parts.append(reason)
+    return " · ".join(parts)
+
+
 def _format_natural_row(operation: str, row: dict[str, object]) -> str:
+    if operation == "maintenance_plan":
+        rendered = _format_maintenance_plan_row(row)
+        if rendered:
+            return rendered
     if operation in {"services", "eligible_services"}:
         rendered = _format_service_row(row)
         if rendered:
@@ -323,10 +398,82 @@ def _format_natural_row(operation: str, row: dict[str, object]) -> str:
     return _format_fields(row)
 
 
+def _format_diagnostic_text(assessment: DiagnosticAssessment) -> str:
+    """Render a grounded Vietnamese summary from a structured DiagnosticAssessment."""
+    parts: list[str] = ["Đánh giá sơ bộ thiết bị"]
+    obs = [o.strip() for o in assessment.observations if o.strip()]
+    causes = [c.strip() for c in assessment.possible_causes if c.strip()]
+    missing = [m.strip() for m in assessment.missing_information if m.strip()]
+    if obs:
+        parts.append("• Quan sát: " + "; ".join(obs))
+    if causes:
+        parts.append("• Nguyên nhân có thể: " + "; ".join(causes))
+    if assessment.uncertainty:
+        unc_map = {"low": "Thấp", "medium": "Trung bình", "high": "Cao"}
+        parts.append(
+            f"• Mức độ chưa chắc chắn: {unc_map.get(assessment.uncertainty, assessment.uncertainty)}"
+        )
+    if missing:
+        parts.append("• Thông tin cần bổ sung: " + "; ".join(missing))
+    next_step = _str_or_none(assessment.recommended_next_step)
+    if next_step:
+        parts.append(f"• Bước tiếp theo gợi ý: {next_step}")
+    parts.append(
+        "Đây là đánh giá sơ bộ, không thay thế kiểm tra trực tiếp của kỹ thuật viên."
+    )
+    return "\n".join(parts)
+
+
+_SAFETY_ESCALATION_TEXT = (
+    "Nếu có khói, mùi khét hoặc dấu hiệu điện nguy hiểm, hãy tránh tiếp xúc thiết bị "
+    "và liên hệ kỹ thuật viên; ngắt nguồn chỉ khi có thể làm an toàn."
+)
+_UNVERIFIED_DIAGNOSTIC_CLAIM_RE = re.compile(
+    r"(?:\b\d[\d.,]*\s*(?:k|nghìn|ngàn|triệu)?\s*(?:đ|₫|vnd|vnđ)\b"
+    r"|chắc chắn được bảo hành|được chấp thuận bảo hành|miễn phí 100%"
+    r"|còn lịch trống lúc|đang trống lịch|đã xác nhận đặt lịch)",
+    re.IGNORECASE,
+)
+
+
+def _assert_diagnostic_no_unverified_business_claims(
+    assessment: DiagnosticAssessment,
+) -> None:
+    texts = [
+        *assessment.observations,
+        *assessment.possible_causes,
+        *assessment.missing_information,
+        *(
+            [assessment.recommended_next_step]
+            if assessment.recommended_next_step
+            else []
+        ),
+    ]
+    for item in texts:
+        if _UNVERIFIED_DIAGNOSTIC_CLAIM_RE.search(item):
+            raise ValueError(
+                "Diagnostic assessment cannot assert unverified prices, warranty approvals, or slot availability"
+            )
+
+
 def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
     refs = plan.evidence_refs
     if len(set(refs)) != len(refs) or any(ref not in evidence for ref in refs):
         raise ValueError("Invalid evidence references")
+    # Deterministic safety policy: hazard ALWAYS overrides LLM reply_kind.
+    if (
+        plan.diagnostic_assessment is not None
+        and plan.diagnostic_assessment.safety_status == "hazard"
+    ):
+        return Reply(
+            kind="safety_escalation",
+            text=_SAFETY_ESCALATION_TEXT,
+            presentation_intent=plan.presentation_intent,
+        )
+    # Single centralized grounding check for non-hazard diagnostic_assessment across ALL
+    # branches (no evidence, invalid evidence, and valid evidence-backed answers).
+    if plan.diagnostic_assessment is not None and plan.kind != "safety_escalation":
+        _assert_diagnostic_no_unverified_business_claims(plan.diagnostic_assessment)
     fields = list(dict.fromkeys(plan.requested_fields))
     if plan.requested_field is not None and plan.requested_field not in fields:
         fields.append(plan.requested_field)
@@ -349,7 +496,7 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
             raise ValueError("Unexpected evidence")
         return Reply(
             kind=plan.kind,
-            text="Nếu có khói, mùi khét hoặc dấu hiệu điện nguy hiểm, hãy tránh tiếp xúc thiết bị và liên hệ kỹ thuật viên; ngắt nguồn chỉ khi có thể làm an toàn.",
+            text=_SAFETY_ESCALATION_TEXT,
             presentation_intent=plan.presentation_intent,
         )
     if plan.kind == "abstention":
@@ -368,7 +515,22 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
             text="Mình chưa đủ thông tin đáng tin cậy để trả lời hoặc thực hiện yêu cầu này.",
             presentation_intent=plan.presentation_intent,
         )
+    diag_block = (
+        build_diagnostic_block(plan.diagnostic_assessment)
+        if plan.diagnostic_assessment is not None
+        else None
+    )
     if not refs:
+        if (
+            plan.kind == "answer"
+            and plan.diagnostic_assessment is not None
+            and diag_block is not None
+        ):
+            return Reply(
+                kind="answer",
+                text=_format_diagnostic_text(plan.diagnostic_assessment),
+                presentation_intent=plan.presentation_intent or "next_step",
+            )
         raise ValueError(f"{plan.kind} requires evidence")
     statuses = [evidence[ref].status for ref in refs]
     if all(status in {"UNAVAILABLE", "REAUTH_REQUIRED"} for status in statuses):
@@ -393,8 +555,21 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
         )
     if plan.kind == "no_match":
         raise ValueError("no_match requires confirmed empty evidence")
+    if (
+        plan.kind == "answer"
+        and plan.diagnostic_assessment is not None
+        and diag_block is not None
+        and all(status in {"INVALID", "INACCESSIBLE"} for status in statuses)
+    ):
+        return Reply(
+            kind="answer",
+            text=_format_diagnostic_text(plan.diagnostic_assessment),
+            presentation_intent=plan.presentation_intent or "next_step",
+        )
     effective_kind = plan.kind
     blocks: list[str] = []
+    if plan.diagnostic_assessment is not None and diag_block is not None:
+        blocks.append(_format_diagnostic_text(plan.diagnostic_assessment))
     if plan.presentation_intent and plan.presentation_intent in _INTENT_LEAD_INS:
         blocks.append(_INTENT_LEAD_INS[plan.presentation_intent])
     has_actionable_catalog = False
@@ -426,6 +601,28 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
         blocks.append(
             "Bạn có thể mở thẻ bên dưới để xem chi tiết hoặc tiếp tục thao tác trực tiếp trên ứng dụng."
         )
+    if (
+        plan.proposed_action is not None
+        and plan.proposed_action.action == "set_maintenance_reminder"
+        and plan.proposed_action.desired_enabled is not None
+    ):
+        matched_row = _find_schedule_row(
+            plan.proposed_action.schedule_ref, refs, evidence
+        )
+        current_enabled = (
+            matched_row.get("reminderEnabled")
+            if isinstance(matched_row, dict)
+            and isinstance(matched_row.get("reminderEnabled"), bool)
+            else None
+        )
+        if (
+            current_enabled is not None
+            and current_enabled == plan.proposed_action.desired_enabled
+        ):
+            state_label = "đang được bật" if current_enabled else "đang được tắt"
+            blocks.append(
+                f"Nhắc nhở bảo dưỡng cho lịch này hiện {state_label}, nên không cần thay đổi thêm."
+            )
     return Reply(
         kind=effective_kind,
         text="\n\n".join(blocks),
@@ -705,14 +902,56 @@ def _row_to_ui_block(
             )
             if p
         ]
+        request_ref = _str_or_none(row.get("requestRef"))
+        request_id = (
+            registry.resolve(request_ref, ResourceType.SERVICE_REQUEST, actor_id)
+            if request_ref is not None
+            else None
+        )
         return {
             "type": "quotation_card",
             "selection_ref": ref,
             "resource_id": str(rid),
+            "request_id": str(request_id) if request_id is not None else None,
             "title": title,
             "subtitle": " · ".join(sub_parts) if sub_parts else None,
             "status": _str_or_none(row.get("status")),
             "price_vnd": _int_or_none(row.get("totalDueAfterCredit")),
+        }
+
+    if operation == "maintenance_plan":
+        title = _str_or_none(row.get("title"))
+        device_ref = _str_or_none(row.get("device_ref"))
+        if not title or device_ref is None:
+            return None
+        dev_id = registry.resolve(device_ref, ResourceType.DEVICE, actor_id)
+        if dev_id is None:
+            return None
+        sched_ref = _str_or_none(row.get("schedule_ref"))
+        sched_id = (
+            registry.resolve(sched_ref, ResourceType.MAINTENANCE_SCHEDULE, actor_id)
+            if sched_ref is not None
+            else None
+        )
+        missing_info = (
+            ["Cần chọn ngày đến hạn và chu kỳ"]
+            if row.get("missing_information") is True
+            else []
+        )
+        is_unverified = row.get("unverified") is True
+        return {
+            "type": "maintenance_plan",
+            "title": title,
+            "device_id": None if is_unverified else str(dev_id),
+            "device_label": _str_or_none(row.get("device_name")),
+            "resource_id": str(sched_id) if sched_id is not None else None,
+            "subtitle": _str_or_none(row.get("reason")),
+            "status": "UNVERIFIED"
+            if is_unverified
+            else _str_or_none(row.get("priority")),
+            "due_on": _str_or_none(row.get("proposed_due_on")),
+            "cadence_months": _int_or_none(row.get("cadence_months")),
+            "missing_information": missing_info,
         }
 
     return None
@@ -754,3 +993,174 @@ def build_saved_address_blocks(
             }
         )
     return blocks
+
+
+def _find_schedule_row(
+    schedule_ref: str | None,
+    evidence_refs: list[str],
+    evidence: dict[str, ReadResult],
+) -> dict[str, Any] | None:
+    if not schedule_ref:
+        return None
+    for ref in evidence_refs:
+        record = evidence.get(ref)
+        if record is None or record.operation != "maintenance_schedules":
+            continue
+        for row in record.items:
+            if row.get("ref") == schedule_ref:
+                return row
+    return None
+
+
+def _find_device_label(
+    device_ref: str | None,
+    evidence_refs: list[str],
+    evidence: dict[str, ReadResult],
+) -> str | None:
+    """Resolve displayed device label strictly from verified evidence (never model output)."""
+    if not device_ref:
+        return None
+    for ref in evidence_refs:
+        record = evidence.get(ref)
+        if record is None or record.operation not in {"devices", "device_details"}:
+            continue
+        for row in record.items:
+            if row.get("ref") == device_ref or record.operation == "device_details":
+                name = _str_or_none(row.get("name"))
+                if name:
+                    return name
+    return None
+
+
+def build_maintenance_action_block(
+    proposed: ProposedMaintenanceAction,
+    evidence_refs: list[str],
+    evidence: dict[str, ReadResult],
+    registry: ReferenceRegistry,
+    actor_id: str,
+    *,
+    reply_kind: str = "answer",
+    requested_fields: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Build a fail-closed, actor-bound in-chat maintenance confirmation card."""
+    if reply_kind != "answer" or requested_fields:
+        return None
+
+    if proposed.action == "set_maintenance_reminder":
+        if not proposed.schedule_ref or proposed.desired_enabled is None:
+            return None
+        schedule_id = registry.resolve(
+            proposed.schedule_ref, ResourceType.MAINTENANCE_SCHEDULE, actor_id
+        )
+        if schedule_id is None:
+            return None
+        matched_row = _find_schedule_row(proposed.schedule_ref, evidence_refs, evidence)
+        if matched_row is None:
+            return None
+        current_enabled = (
+            matched_row.get("reminderEnabled")
+            if isinstance(matched_row.get("reminderEnabled"), bool)
+            else None
+        )
+        if current_enabled is not None and current_enabled == proposed.desired_enabled:
+            return None
+        evidence_device_ref = _str_or_none(matched_row.get("deviceRef"))
+        if evidence_device_ref is None:
+            return None
+        if proposed.device_ref and proposed.device_ref != evidence_device_ref:
+            return None
+        device_id = registry.resolve(evidence_device_ref, ResourceType.DEVICE, actor_id)
+        if device_id is None:
+            return None
+        schedule_title = _str_or_none(matched_row.get("title")) or "Lịch bảo dưỡng"
+        verified_label = _find_device_label(
+            evidence_device_ref, evidence_refs, evidence
+        )
+        return {
+            "type": "maintenance_action",
+            "action": "set_maintenance_reminder",
+            "resource_id": str(schedule_id),
+            "device_id": str(device_id),
+            "title": (
+                "Bật nhắc bảo dưỡng"
+                if proposed.desired_enabled
+                else "Tắt nhắc bảo dưỡng"
+            ),
+            "subtitle": schedule_title,
+            "device_label": verified_label,
+            "current_enabled": current_enabled,
+            "desired_enabled": proposed.desired_enabled,
+            "requires_confirmation": True,
+        }
+
+    if proposed.action == "create_maintenance_schedule":
+        title = _str_or_none(proposed.title)
+        due_on = _str_or_none(proposed.due_on)
+        if (
+            not proposed.device_ref
+            or not title
+            or not due_on
+            or proposed.cadence_months is None
+        ):
+            return None
+        device_id = registry.resolve(proposed.device_ref, ResourceType.DEVICE, actor_id)
+        if device_id is None:
+            return None
+        verified_label = _find_device_label(
+            proposed.device_ref, evidence_refs, evidence
+        )
+        return {
+            "type": "maintenance_action",
+            "action": "create_maintenance_schedule",
+            "device_id": str(device_id),
+            "title": title,
+            "device_label": verified_label,
+            "cadence_months": proposed.cadence_months,
+            "due_on": due_on,
+            "desired_enabled": (
+                True if proposed.desired_enabled is None else proposed.desired_enabled
+            ),
+            "reminder_lead_time_days": (
+                7
+                if proposed.reminder_lead_time_days is None
+                else proposed.reminder_lead_time_days
+            ),
+            "requires_confirmation": True,
+        }
+
+    return None
+
+
+def build_diagnostic_block(
+    assessment: DiagnosticAssessment, *, force_hazard: bool = False
+) -> dict[str, Any] | None:
+    """Build a structured multimodal diagnostic card (no invented confidence scores).
+
+    When ``safety_status == "hazard"`` (or ``force_hazard=True``), ``recommended_next_step``
+    is deterministically replaced by ``_SAFETY_ESCALATION_TEXT`` so the UI card can never
+    contradict the safety escalation reply.
+    """
+    is_hazard = force_hazard or assessment.safety_status == "hazard"
+    if not is_hazard:
+        _assert_diagnostic_no_unverified_business_claims(assessment)
+    observations = [o.strip() for o in assessment.observations if o.strip()]
+    causes = [c.strip() for c in assessment.possible_causes if c.strip()]
+    missing = [m.strip() for m in assessment.missing_information if m.strip()]
+    if not observations and not causes and not is_hazard:
+        return None
+    return {
+        "type": "diagnostic_card",
+        "title": "Cảnh báo an toàn thiết bị"
+        if is_hazard
+        else "Đánh giá sơ bộ thiết bị",
+        "observations": observations,
+        "possible_causes": causes,
+        "uncertainty": assessment.uncertainty,
+        "safety_status": "hazard" if is_hazard else assessment.safety_status,
+        "missing_information": missing,
+        "recommended_next_step": (
+            _SAFETY_ESCALATION_TEXT
+            if is_hazard
+            else _str_or_none(assessment.recommended_next_step)
+        ),
+    }

@@ -49,8 +49,10 @@ def turn_fingerprint(
     selection_kind: str | None = None,
     selected_ref: str | None = None,
     control_action: str | None = None,
+    image_sha256: str | None = None,
+    image_mime_type: str | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "prompt": prompt,
         "address_id": str(address_id) if address_id is not None else None,
         "turn_type": turn_type,
@@ -58,6 +60,9 @@ def turn_fingerprint(
         "selected_ref": selected_ref,
         "control_action": control_action,
     }
+    if image_sha256 is not None:
+        payload["image_sha256"] = image_sha256
+        payload["image_mime_type"] = image_mime_type
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -77,7 +82,7 @@ class ConversationRow(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     owner_id: Mapped[str] = mapped_column(String(200), index=True)
-    condition: Mapped[str] = mapped_column(String(1))
+    condition: Mapped[str | None] = mapped_column(String(1), nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=0)
     busy: Mapped[bool] = mapped_column(Boolean, default=False)
     busy_until: Mapped[datetime | None] = mapped_column(
@@ -171,14 +176,14 @@ class ConversationStore:
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self._sessions = sessions
 
-    def create(self, owner_id: str, condition: str) -> ConversationRow:
-        if not owner_id.strip() or condition not in {"B", "C", "D"}:
-            raise ValueError("invalid conversation owner or condition")
+    def create(self, owner_id: str) -> ConversationRow:
+        if not owner_id.strip():
+            raise ValueError("invalid conversation owner")
         now = datetime.now(UTC)
         row = ConversationRow(
             id=str(uuid4()),
             owner_id=owner_id,
-            condition=condition,
+            condition=None,
             version=0,
             busy=False,
             active_task_id=str(uuid4()),
@@ -355,8 +360,10 @@ class ConversationStore:
         conversation_id: UUID,
         turn: TurnInput,
         prepared_context: dict[str, Any],
+        *,
+        fingerprint: str | None = None,
     ) -> tuple[ClaimStatus, TurnRow | None]:
-        fingerprint = turn_fingerprint(
+        resolved_fp = fingerprint or turn_fingerprint(
             turn.message.strip(),
             turn.address_id,
             turn_type=turn.turn_type,
@@ -371,7 +378,7 @@ class ConversationStore:
             turn.expected_version,
             turn.message.strip(),
             address_id=turn.address_id,
-            fingerprint=fingerprint,
+            fingerprint=resolved_fp,
             new_task=turn.new_task,
             lease_seconds=900,
             queued=True,
@@ -445,7 +452,14 @@ class ConversationStore:
             session.expunge(row)
             return row
 
-    def finish_run(self, run_id: UUID, worker_id: str, reply: str) -> bool:
+    def finish_run(
+        self,
+        run_id: UUID,
+        worker_id: str,
+        reply: str,
+        *,
+        prepared_override: dict[str, Any] | None = None,
+    ) -> bool:
         with self._sessions.begin() as session:
             row = session.scalar(
                 select(TurnRow).where(TurnRow.id == str(run_id)).with_for_update()
@@ -462,7 +476,11 @@ class ConversationStore:
                 return False
             now = datetime.now(UTC)
             row.reply = bound_reply(reply)
-            prepared = row.prepared_context or {}
+            prepared = (
+                prepared_override
+                if prepared_override is not None
+                else (row.prepared_context or {})
+            )
             row.reply_meta = {
                 "kind": prepared.get("reply_kind"),
                 "requested_fields": prepared.get("requested_fields", []),
@@ -528,6 +546,11 @@ class ConversationStore:
                 conversation.busy_until = None
                 conversation.updated_at = now
             return True
+
+    def get_run_status(self, run_id: UUID) -> str | None:
+        with self._sessions() as session:
+            row = session.get(TurnRow, str(run_id))
+            return row.status if row is not None else None
 
     def expire_stale_runs(self, limit: int = 25) -> int:
         now = datetime.now(UTC)
@@ -617,8 +640,6 @@ class ConversationStore:
             )
             if conversation is None:
                 return ClaimStatus.INACCESSIBLE, None
-            if conversation.condition not in {"B", "C", "D"}:
-                return ClaimStatus.CONFLICT, None
             replay = session.scalar(
                 select(TurnRow).where(
                     TurnRow.conversation_id == conversation_key,

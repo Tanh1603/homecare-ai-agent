@@ -1,6 +1,7 @@
 """Trusted per-run dependencies; none of these values come from model arguments."""
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from secrets import token_urlsafe
 from typing import Any
@@ -19,6 +20,12 @@ class HomeCareContext:
     evidence: dict[str, ReadResult] = field(default_factory=dict)
     tool_events: list[dict[str, Any]] = field(default_factory=list)
     delegations: list[dict[str, Any]] = field(default_factory=list)
+    image_content: tuple[bytes, str] | None = field(default=None, repr=False)
+    on_status: Callable[[str, str], None] | None = field(default=None, repr=False)
+
+    def emit_status(self, step: str, label: str) -> None:
+        if self.on_status is not None:
+            self.on_status(step, label)
 
     @property
     def calls(self) -> int:
@@ -40,6 +47,9 @@ class HomeCareContext:
             result.latency_ms,
         )
         self.evidence[evidence_ref] = bounded
+        op_label = _OPERATION_STATUS_LABELS.get(bounded.operation)
+        if op_label is not None:
+            self.emit_status(bounded.operation, op_label)
         if len(self.tool_events) < 50:
             self.tool_events.append(
                 {
@@ -78,3 +88,22 @@ def _bound(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: _bound(item) for key, item in list(value.items())[:30]}
     return value
+
+
+_OPERATION_STATUS_LABELS: dict[str, str] = {
+    "devices": "Đang kiểm tra thiết bị của bạn…",
+    "device_details": "Đang xem chi tiết thiết bị…",
+    "care_history": "Đang kiểm tra lịch sử chăm sóc…",
+    "warranties": "Đang kiểm tra thông tin bảo hành…",
+    "maintenance_schedules": "Đang kiểm tra lịch bảo dưỡng…",
+    "maintenance_plan": "Đang tổng hợp kế hoạch bảo dưỡng…",
+    "services": "Đang tìm dịch vụ phù hợp…",
+    "eligible_services": "Đang kiểm tra đơn vị hỗ trợ khu vực…",
+    "products": "Đang tìm sản phẩm & linh kiện…",
+    "part_compatibility": "Đang kiểm tra độ tương thích linh kiện…",
+    "requests": "Đang kiểm tra yêu cầu dịch vụ…",
+    "quotations": "Đang kiểm tra báo giá…",
+    "bookings": "Đang kiểm tra lịch hẹn…",
+    "orders": "Đang kiểm tra đơn hàng…",
+    "order_returns": "Đang kiểm tra yêu cầu trả hàng…",
+}

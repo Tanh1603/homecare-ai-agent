@@ -23,7 +23,7 @@ from homecare_ai.conversation.repository import ConversationStore
 from homecare_ai.conversation.service import ConversationService
 from homecare_ai.database import create_session_factory
 from homecare_ai.observability import correlation_scope
-from homecare_ai.stream import RunEventStream
+from homecare_ai.stream import RunEventStream, RunHandoffStore
 
 _HTTP_ERROR_CODES = {
     401: "UNAUTHENTICATED",
@@ -75,13 +75,31 @@ def create_app(
         application.state.settings = active
         application.state.engine = engine
         application.state.gateway_http = gateway_http
-        run_redis = Redis.from_url(active.ai_redis_url, decode_responses=False)
+        run_redis = Redis.from_url(
+            active.ai_redis_url, decode_responses=False, socket_timeout=15.0
+        )
         application.state.run_events = RunEventStream(run_redis)
+        gateway_secret = (
+            active.ai_gateway_secret.get_secret_value().strip()
+            if active.ai_gateway_secret is not None
+            else ""
+        )
+        handoff_store = (
+            RunHandoffStore(
+                run_redis,
+                gateway_secret,
+                ttl_seconds=min(300, int(active.llm_timeout_seconds) + 60),
+            )
+            if gateway_secret and model is None
+            else None
+        )
+        application.state.run_handoffs = handoff_store
         application.state.jwt_verifier = verifier
         application.state.conversation_service = ConversationService(
             active,
             model or create_model(active),
             ConversationStore(sessions),
+            handoff_store=handoff_store,
         )
         try:
             yield

@@ -1,31 +1,34 @@
-# Phase 06 research protocol
+# Research Protocol (V2 Hybrid — MANUAL vs AI_ASSISTED)
 
-**2026-12-05 approved direction:** Study A B/C/D and Study B A/B/D now evaluate the complete customer service lifecycle on actual isolated HomeCare. Include read, multi-tool, mutation, multi-stage, full-journey and exception families with independent authenticated Organization/Technician scripts. Record customer active, agent, domain execution and external waiting times separately. Pilot scenario counts, repetitions, family dependence, participant workload and budgets before G3; prior intake counts are historical. D−C remains controlled and no superiority is assumed. Research writes remain under G1/G2.
+> **Status:** Active (V2 Hybrid) — Rebaselined for the unified **HomeCare Hybrid AI Agent** (Grounded Answer + Confirmed In-chat Action + Contextual Native UI Handoff). **Study A** (`B` vs `C` vs `D` architectural variant comparison) is **removed from active formal research requirements**; internal `B`/`C`/`D` runtime configurations remain in code for engineering compatibility, with **`B` (Single Primary Agent)** selected as the stable `AI_ASSISTED` configuration for the pilot study. Autonomous Java `ActionProposal` write execution remains **deferred**.
 
-**Status: Phase 06 design approved. Pilot and protocol freeze pending.** Phase 05 is approved, including linear replacement lineage closed on success, authorized committed replay after approval expiry, UNKNOWN precedence until authoritative reconciliation and the synchronized close endpoint. Research write enablement remains subject to formal D-10 reconciliation and runtime readiness. [Action contract](../architecture/action-execution.md) · [Readiness and J6 checks](../planning/core-readiness.md).
+## 1. Research Question
 
-Freeze the approved clarifications before held-out collection. Manual uses its existing authorization and business confirmation. Record domain commit, verification and first customer-visible completion separately. Account for dependent scenario families. Equal Budget applies the same maximum and permits different actual consumption. Preserve separate observed failure, missing evidence and attrition labels. Freeze transcript selection, scoring and reviewer capacity. [Metrics](evaluation-metrics.md) · [Analysis](analysis-plan.md) · [Transcript audit](experiment-design.md).
+How does integrating a domain-grounded **Hybrid AI Agent** (read-only tools, explicit in-chat confirmation for simple maintenance actions, and contextual native UI handoff for complex transactions) into a household appliance management and care application affect **task effectiveness**, **interaction efficiency**, and **user satisfaction** (ISO 9241-11:2018) compared to traditional manual app usage?
 
-## Research questions and hypotheses
+## 2. Formal Usability Study Design (`MANUAL` vs `AI_ASSISTED`)
 
-| Question | Planned comparison and interpretation | Metrics and evidence |
-| --- | --- | --- |
-| RQ1. What does worker specialization change? | Study A D−C under Natural Budget on solvable scenarios. Primary two-sided hypothesis H0: mean paired completion difference = 0. H1: difference ≠ 0. Equal Budget checks sensitivity. | Valid completion from actual API/persisted outcome or authoritative read plus validated answer. Report clarification, abstention and safety separately. |
-| RQ2. How do AI configurations compare? | Study A C−B compares workflow configurations. D−B compares whole architectures. Secondary two-sided contrasts. | Completion, semantic tool accuracy, eligibility and error rates from Java evidence, rubric and traces. |
-| RQ3. How do customers experience the Android flows? | Study B A/B/D within participant. Compare each pair for verified domain completion, customer-visible success, elapsed time, interactions, errors, SUS and trust. Expect differences may exist in either direction. | Java state verifies the business outcome. The task rubric and Android events verify what the participant saw. Manual uses the existing business confirmation. Questionnaires follow each condition. |
-| RQ4. What resource and safety tradeoffs accompany outcomes? | Compare B/C/D resource use and safety in Study A and report B/D resource use in Study B. Higher completion may coexist with higher cost or latency. | Task ledgers, policy/worker traces, authoritative approval and request ledgers, dated pricing and sampled human review. |
+Within-subject comparison on the same Android Customer app and isolated HomeCare DEV backend:
 
-See [metric definitions](evaluation-metrics.md) and [analysis plan](analysis-plan.md) for units, exclusions and evidence.
+| Study Condition | Internal `AI_CONDITION` | User Flow |
+|---|---|---|
+| **`MANUAL`** | *(not used)* | Traditional Android screens directly calling Java APIs via Gateway. |
+| **`AI_ASSISTED`** | `B` *(stable Single Primary Agent)* | Unified AI Chat → Grounded Answer, Confirmed In-chat Action (`set_maintenance_reminder`, `create_maintenance_schedule`), or Contextual Native Handoff (booking, quotation, order/payment/refund). |
 
-## Scope and reconciliation
+> **Separation of concerns:** `study_condition` (`MANUAL` | `AI_ASSISTED`) is the sole formal experimental factor. Study telemetry is **disabled (inert)** for ordinary users unless explicitly started via `StudySessionRegistry.start(...)` and is automatically cleared on logout/account switch (`TokenSessionManager.clearSession()`).
 
-Study A uses B Single Agent, C Workflow Generalist and D Multi-Agent Specialist against isolated HomeCare APIs and persisted state. Study B is mandatory and uses A Manual, B and D in the same Android app with equivalent tasks and state. It is exploratory if recruitment limits precision. Sandbox supports development and fault simulation. The older C0/C1/C2 and read-only draft endpoint are mapped to A/B/D historically. This protocol adds C and evaluates the approved Java-persisted result. The owner-approved integrated scope supersedes the older optional Study B and sandbox completion assumptions. [Product baseline](../product/mvp-scope.md) · [Older research specification](../../../docs/research/ai-research-spec.md) · [Constitution](../../.specify/memory/constitution.md).
+## 3. Instrumentation & Ground-Truth Linkage
 
-## Threats and gates
+1. **Telemetry (`POST /api/v1/ai/telemetry/events`):**
+   - Both `MANUAL` and `AI_ASSISTED` sessions emit owner-scoped, privacy-safe events (`task_started`, `screen_viewed`, `user_action`, `ai_message_sent`, `clarification_selected`, `ai_response_completed`, `native_handoff_opened`, `booking_submitted`, `domain_outcome_verified`, `task_finished`, `task_failed`).
+   - Only allowlisted metadata keys are accepted (`agent_condition`, `selection_kind`, `response_kind`, `ui_block_count`, `card_type`, `source_screen`, `target_screen`, `handoff_target`, `error_category`, `retry_count`). No raw prompts, replies, phone numbers, street addresses, or JWTs are stored in telemetry.
+2. **Authoritative Outcome Verification:**
+   - Because AI performs **no autonomous writes**, task success for write tasks (e.g., booking creation) is verified by linking the Android `booking_submitted` event (via `study_session_id`, `task_code`, `owner_id`, and timestamp) to the authoritative persisted Java record (e.g., `bookings` table / API read-back).
+   - For read-only/lookup tasks (e.g., warranty check, part compatibility, COD order status), success is scored against the deterministic fixture ground truth and transcript evidence.
 
-- **Construct validity.** Score observed business outcomes and safe responses using separate measures. Distinguish customer UI actions from chat turns and waiting from processing. A valid request awaits provider response. It does not establish a booking.
-- **Internal validity.** Pair scenarios, standardize fixtures, interleave conditions and freeze equal tuning. Review a resolved C/D manifest diff limited to worker role instructions. For Study B balance order and variants and log prior familiarity, facilitator help and deviations.
-- **Data and assessor bias.** Separate dev/pilot/test by scenario family and hide held-out cases during tuning. Independently review labels, conceal condition where feasible, record initial agreement and adjudicate before freeze. Audit safety and alignment of requested fields with displayed questions.
-- **External/statistical validity.** Synthetic Vietnamese household AC cases and convenience recruitment limit generalization. Small Study B samples yield imprecise within-person effects. Report uncertainty, attrition, variant/order effects and unobservable data. A non-significant difference provides no equivalence claim.
+## 4. Controls, Counterbalancing & Ethics
 
-**Gate.** Product/domain owners confirm task outcomes and service rules. Platform and Android owners verify isolated state, authoritative evidence export, eligible offering evidence and independent Manual E2E. Research owner confirms recruitment, ethics permissions, consent/privacy and instruments. Model selection, budget limits, annotation capacity and protocol freeze require pilot evidence. [Dataset and validation](dataset-design.md) · [Pilot and infrastructure](experiment-design.md).
+- Use synthetic participant accounts and isolated DEV/TEST fixtures; never collect real customer PII or real payments.
+- Counterbalance condition order across participants and rotate equivalent task variants to mitigate learning effects.
+- Verify **Manual independence**: include at least one check confirming Manual flows remain usable when the AI API/LLM is offline.
+- Account for fire-and-forget telemetry loss by flagging sessions with missing `task_started` or `task_finished` markers during analysis.

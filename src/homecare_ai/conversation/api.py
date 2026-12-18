@@ -173,11 +173,8 @@ def _area_from_address(row: dict[str, Any]) -> ConfirmedArea | None:
     response_model=ApiEnvelope[ConversationView],
     status_code=status.HTTP_201_CREATED,
 )
-async def create_conversation(
-    request: Request, actor: ActorDep, service: ServiceDep
-) -> Response:
-    settings: Settings = request.app.state.settings
-    created = await service.create(actor.subject, settings.ai_condition)
+async def create_conversation(actor: ActorDep, service: ServiceDep) -> Response:
+    created = await service.create(actor.subject)
     return envelope_response(
         status.HTTP_201_CREATED,
         "Conversation created",
@@ -265,7 +262,14 @@ async def create_run(
             ReferenceRegistry(actor.subject),
             confirmed_area=confirmed_area,
         )
-        run = await service.enqueue_turn(actor.subject, conversation_id, turn, deps)
+        run = await service.enqueue_turn(
+            actor.subject,
+            conversation_id,
+            turn,
+            deps,
+            access_token=actor.access_token,
+            correlation_id=current_correlation_id(),
+        )
     except LookupError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except ValueError as exc:
@@ -407,7 +411,7 @@ async def stream_run(
         while True:
             if await request.is_disconnected():
                 return
-            batch = await events.read_after(run_id, current, block_ms=10000)
+            batch = await events.read_after(run_id, current, block_ms=3000)
             for event in batch:
                 current = event.id
                 yield _sse_event(event)

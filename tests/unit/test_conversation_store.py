@@ -25,7 +25,7 @@ def test_message_id_replays_only_for_identical_content() -> None:
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     store = ConversationStore(sessionmaker(bind=engine))
-    conversation = store.create("customer-1", "B")
+    conversation = store.create("customer-1")
     message_id = uuid4()
 
     status, first = store.claim(
@@ -63,7 +63,7 @@ def test_native_pydantic_message_history_round_trips_per_turn() -> None:
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     store = ConversationStore(sessionmaker(bind=engine))
-    conversation = store.create("customer-1", "B")
+    conversation = store.create("customer-1")
     conversation_id = UUID(conversation.id)
     message_id = uuid4()
     messages = [
@@ -94,7 +94,7 @@ def test_fingerprint_includes_address_id_lease_recovery_and_new_task_reset() -> 
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine)
     store = ConversationStore(sessions)
-    conversation = store.create("customer-1", "B")
+    conversation = store.create("customer-1")
     cid = UUID(conversation.id)
     addr1 = uuid4()
     addr2 = uuid4()
@@ -171,7 +171,7 @@ def test_expired_lease_recovery_allows_new_task_transition() -> None:
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine)
     store = ConversationStore(sessions)
-    conv = store.create("customer-1", "B")
+    conv = store.create("customer-1")
     cid = UUID(conv.id)
     msg1 = uuid4()
 
