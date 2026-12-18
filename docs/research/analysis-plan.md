@@ -1,6 +1,6 @@
 # Analysis Plan (V2 Hybrid — MANUAL vs AI_ASSISTED)
 
-> **Status:** Active (V2 Hybrid) — Rebaselined to **one formal usability study: `MANUAL` vs `AI_ASSISTED`** (comparing Task Completion Rate, Time on Task, interaction counts, and SUS across the two conditions using ISO 9241-11:2018 metrics). Study A (`D−C`) and three-arm `A/B/D` analyses below are **superseded and retained for historical traceability only**. See [research-protocol.md](research-protocol.md) and [evaluation-metrics.md](evaluation-metrics.md).
+> **Status:** Active — Rebaselined to **one formal usability study: `MANUAL` vs `AI_ASSISTED`** on `multi_agent_1x3` (comparing `TCR`, `TCR_verified`, Time on Task, interaction counts, and SUS using ISO 9241-11:2018 metrics via `scripts/evaluate_study.py`). Legacy `Study A`/`Study B` (`D−C`, `A/B/D`) analyses below are **superseded and retained for historical traceability only**. See [research-protocol.md](research-protocol.md) and [evaluation-metrics.md](evaluation-metrics.md).
 
 ---
 

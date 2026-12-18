@@ -1,6 +1,6 @@
 # Dataset Design (V2 Hybrid — MANUAL vs AI_ASSISTED)
 
-> **Status:** Active (V2 Hybrid) — Rebaselined to **one formal usability study: `MANUAL` vs `AI_ASSISTED`** (paired equivalent task variants across the two conditions, using stable internal `AI_CONDITION=B` for `AI_ASSISTED`). Three-condition `B/C/D` and `A/B/D` dataset splits below are **superseded and retained for historical traceability only**. See [research-protocol.md](research-protocol.md).
+> **Status:** Active — Rebaselined to **one formal usability study: `MANUAL` vs `AI_ASSISTED`** (paired equivalent task variants across the two conditions, using the fixed **`multi_agent_1x3`** architecture for `AI_ASSISTED`). Three-condition `B/C/D` and `A/B/D` dataset splits below are **superseded and retained for historical traceability only**. See [research-protocol.md](research-protocol.md).
 
 ---
 
