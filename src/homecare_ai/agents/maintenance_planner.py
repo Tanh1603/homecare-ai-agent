@@ -25,14 +25,20 @@ def build_multi_device_plan(
     *,
     today: date,
     horizon_months: int = 6,
+    unavailable_devices: set[str] | frozenset[str] | None = None,
+    incomplete_devices: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build a prioritized, deterministic maintenance plan across owned active devices.
 
     Never invents manufacturer intervals or prices. Excludes archived devices.
+    Devices whose schedules could not be verified (API error/timeout) are marked
+    ``unverified=True`` so callers never propose duplicate creation from missing data.
     """
     if horizon_months not in {3, 6, 12} and not (1 <= horizon_months <= 24):
         raise ValueError("horizon_months must be between 1 and 24")
     horizon_end = add_months(today, horizon_months)
+    unavail = unavailable_devices or frozenset()
+    incomp = incomplete_devices or frozenset()
     items: list[dict[str, Any]] = []
 
     for device in devices:
@@ -41,6 +47,22 @@ def build_multi_device_plan(
         dev_ref = device.get("ref")
         dev_name = str(device.get("name") or "Thiết bị")
         if not isinstance(dev_ref, str) or not dev_ref:
+            continue
+        if dev_ref in unavail:
+            items.append(
+                {
+                    "device_ref": dev_ref,
+                    "device_name": dev_name,
+                    "title": f"Lịch bảo dưỡng {dev_name}",
+                    "proposed_due_on": None,
+                    "cadence_months": None,
+                    "priority": "UNVERIFIED",
+                    "reason": "Chưa thể xác minh lịch bảo dưỡng từ hệ thống; không đề xuất tạo mới để tránh trùng lặp.",
+                    "has_existing_schedule": None,
+                    "missing_information": False,
+                    "unverified": True,
+                }
+            )
             continue
         existing = list(schedules_by_device.get(dev_ref, ()))
         if not existing:
@@ -95,13 +117,18 @@ def build_multi_device_plan(
                     "proposed_due_on": due.isoformat(),
                     "cadence_months": cadence if isinstance(cadence, int) else None,
                     "priority": priority,
-                    "reason": reason,
+                    "reason": (
+                        f"{reason} (Danh sách lịch có thể chưa đầy đủ do giới hạn trang.)"
+                        if dev_ref in incomp
+                        else reason
+                    ),
                     "has_existing_schedule": True,
                     "missing_information": False,
+                    "unverified": False,
                 }
             )
 
-    priority_rank = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+    priority_rank = {"HIGH": 0, "MEDIUM": 1, "LOW": 2, "UNVERIFIED": 3}
     items.sort(
         key=lambda x: (
             priority_rank.get(str(x["priority"]), 9),

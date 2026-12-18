@@ -208,6 +208,9 @@ def _project_schedule(
     }
 
 
+_MAX_PLAN_PAGES = 5
+
+
 async def plan_multi_device_maintenance(
     ctx: RunContext[HomeCareContext],
     horizon_months: int = 6,
@@ -215,17 +218,34 @@ async def plan_multi_device_maintenance(
     """Build a deterministic prioritized maintenance plan across all active owned devices."""
     if not (1 <= horizon_months <= 24):
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "maintenance_plan"))
-    dev_res = await ctx.deps.clients.household.list_devices(1, 20, "ACTIVE")
-    if dev_res.status is not ReadStatus.OK:
-        return ctx.deps.record(
-            ReadResult(dev_res.status, "maintenance_plan", trace_id=dev_res.trace_id)
-        )
-    devices_page = project_page(dev_res, "devices", lambda item: _device(item, ctx))
-    devices = list(devices_page.items)
+
+    devices: list[dict[str, Any]] = []
+    truncated = False
+    for page in range(1, _MAX_PLAN_PAGES + 1):
+        dev_res = await ctx.deps.clients.household.list_devices(page, 20, "ACTIVE")
+        if dev_res.status is not ReadStatus.OK:
+            if page == 1:
+                return ctx.deps.record(
+                    ReadResult(
+                        dev_res.status, "maintenance_plan", trace_id=dev_res.trace_id
+                    )
+                )
+            truncated = True
+            break
+        devices_page = project_page(dev_res, "devices", lambda item: _device(item, ctx))
+        devices.extend(devices_page.items)
+        total_pages = devices_page.total_pages or page
+        if page >= total_pages:
+            break
+        if page == _MAX_PLAN_PAGES:
+            truncated = True
+
     if not devices:
         return ctx.deps.record(ReadResult(ReadStatus.EMPTY, "maintenance_plan"))
 
     schedules_by_device: dict[str, list[dict[str, Any]]] = {}
+    unavailable_devices: set[str] = set()
+    incomplete_devices: set[str] = set()
     last_care_by_device: dict[str, str] = {}
     for dev in devices:
         dev_ref = str(dev["ref"])
@@ -234,20 +254,42 @@ async def plan_multi_device_maintenance(
         )
         if dev_id is None:
             continue
-        sched_res = await ctx.deps.clients.household.list_maintenance_schedules(
-            dev_id, 1, 20
-        )
-        if sched_res.status is ReadStatus.OK and sched_res.data is not None:
+        device_schedules: list[dict[str, Any]] = []
+        schedule_failed = False
+        for spage in range(1, _MAX_PLAN_PAGES + 1):
+            sched_res = await ctx.deps.clients.household.list_maintenance_schedules(
+                dev_id, spage, 20
+            )
+            if sched_res.status is ReadStatus.EMPTY:
+                break
+            if sched_res.status is not ReadStatus.OK or sched_res.data is None:
+                if spage == 1:
+                    schedule_failed = True
+                else:
+                    incomplete_devices.add(dev_ref)
+                    truncated = True
+                break
             raw_items = getattr(sched_res.data, "items", sched_res.data)
             if isinstance(raw_items, list):
-                projected = [
+                device_schedules.extend(
                     p
                     for item in raw_items
                     if (p := _project_schedule(item, dev_ref, ctx)) is not None
-                ]
-                if projected:
-                    schedules_by_device[dev_ref] = projected
-                    continue
+                )
+            pagination = getattr(sched_res.data, "pagination", None)
+            stotal = getattr(pagination, "totalPages", spage) or spage
+            if spage >= stotal:
+                break
+            if spage == _MAX_PLAN_PAGES:
+                incomplete_devices.add(dev_ref)
+                truncated = True
+
+        if schedule_failed:
+            unavailable_devices.add(dev_ref)
+            continue
+        if device_schedules:
+            schedules_by_device[dev_ref] = device_schedules
+            continue
         care_res = await ctx.deps.clients.household.list_care_history(dev_id, 1, 1)
         if care_res.status is ReadStatus.OK and care_res.data is not None:
             care_items = getattr(care_res.data, "items", care_res.data)
@@ -264,7 +306,12 @@ async def plan_multi_device_maintenance(
 
     today_vn = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).date()
     plan_items = build_multi_device_plan(
-        devices, schedules_by_device, today=today_vn, horizon_months=horizon_months
+        devices,
+        schedules_by_device,
+        today=today_vn,
+        horizon_months=horizon_months,
+        unavailable_devices=unavailable_devices,
+        incomplete_devices=incomplete_devices,
     )
     for item in plan_items:
         dref = str(item.get("device_ref") or "")
@@ -273,9 +320,13 @@ async def plan_multi_device_maintenance(
                 f"Lần chăm sóc gần nhất: {last_care_by_device[dref]}. {item['reason']}"
             )
     if not plan_items:
-        return ctx.deps.record(ReadResult(ReadStatus.EMPTY, "maintenance_plan"))
+        return ctx.deps.record(
+            ReadResult(ReadStatus.EMPTY, "maintenance_plan", truncated=truncated)
+        )
     return ctx.deps.record(
-        ReadResult(ReadStatus.OK, "maintenance_plan", tuple(plan_items))
+        ReadResult(
+            ReadStatus.OK, "maintenance_plan", tuple(plan_items), truncated=truncated
+        )
     )
 
 

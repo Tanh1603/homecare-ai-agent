@@ -458,11 +458,21 @@ async def _build_turn_ui_blocks(
         reads.refs,
         owner_id,
     )
+    is_safety_escalation = result.reply.kind == "safety_escalation"
+    if is_safety_escalation:
+        # Suppress routine maintenance/action cards that could contradict a hazard warning.
+        ui_blocks = [
+            b for b in ui_blocks if b.get("type") in {"service_card", "diagnostic_card"}
+        ]
     if result.plan is not None and result.plan.diagnostic_assessment is not None:
         diag_block = build_diagnostic_block(result.plan.diagnostic_assessment)
         if diag_block is not None:
             ui_blocks.insert(0, diag_block)
-    if result.plan is not None and result.plan.proposed_action is not None:
+    if (
+        not is_safety_escalation
+        and result.plan is not None
+        and result.plan.proposed_action is not None
+    ):
         action_block = build_maintenance_action_block(
             result.plan.proposed_action,
             refs,

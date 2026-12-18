@@ -938,8 +938,18 @@ def test_diagnostic_render_reply_and_evaluate_study_outcomes() -> None:
     )
     ai = summary["conditions"]["AI_ASSISTED"]
     assert ai["tcr"] == 1.0
+    assert ai["reported_completed"] == 2
     assert ai["tcr_verified"] == 0.5
-    assert ai["unverified_completions"] == 1
+    assert ai["verified_completed"] == 1
+    assert ai["verified_failed"] == 1
+    assert ai["unverified"] == 0
+    assert ai["verification_coverage"] == 1.0
+
+    # Strict boolean check & study_condition disambiguation
+    with pytest.raises(ValueError, match="strict boolean"):
+        es.summarize_telemetry(
+            events, verified_outcomes={"S1:AI_ASSISTED:T1": {"verified": "false"}}
+        )
 
 
 def test_run_handoff_store_encryption_and_single_use() -> None:
@@ -983,3 +993,220 @@ def test_run_handoff_store_encryption_and_single_use() -> None:
     )
     # Single-use: second pop returns None
     assert asyncio.run(store.pop(hid)) is None
+
+
+def test_phase_06_3_hazard_override_grounding_planner_errors_and_worker_sync() -> None:
+    import asyncio
+    import json
+    from unittest.mock import AsyncMock
+    from uuid import UUID
+
+    from homecare_ai.agents.outputs import (
+        DiagnosticAssessment,
+        ProposedMaintenanceAction,
+        ReplyPlan,
+        render_reply,
+    )
+    from homecare_ai.agents.runtime import TurnResult
+    from homecare_ai.clients.homecare.client import GatewayResult
+    from homecare_ai.clients.homecare.schemas import PageData, PageMetadata
+    from homecare_ai.conversation.service import _build_turn_ui_blocks
+    from homecare_ai.tools.evidence import ReadResult
+    from homecare_ai.tools.household import plan_multi_device_maintenance
+    from homecare_ai.worker import process_run
+
+    hazard = DiagnosticAssessment(
+        observations=["Ổ cắm cháy sém, lộ dây đồng"],
+        possible_causes=["Chập mạch"],
+        uncertainty="low",
+        safety_status="hazard",
+        recommended_next_step="Ngắt cầu dao nếu an toàn và gọi thợ điện",
+    )
+    # 1. Hazard overrides answer, clarification, and evidence-backed answer
+    ev_ref = "ev-1"
+    ev = {ev_ref: ReadResult(ReadStatus.OK, "devices", ({"ref": "d", "name": "AC"},))}
+    for plan in (
+        ReplyPlan(kind="answer", evidence_refs=[], diagnostic_assessment=hazard),
+        ReplyPlan(
+            kind="clarification",
+            requested_fields=["symptoms"],
+            diagnostic_assessment=hazard,
+        ),
+        ReplyPlan(kind="answer", evidence_refs=[ev_ref], diagnostic_assessment=hazard),
+    ):
+        r = render_reply(plan, ev)
+        assert r.kind == "safety_escalation"
+        assert "khói" in r.text
+
+    # 2. _build_turn_ui_blocks suppresses maintenance_action during safety_escalation
+    actor = "owner-haz"
+    dev_id = uuid4()
+    reg = ReferenceRegistry(actor)
+    dref = reg.issue(ResourceType.DEVICE, dev_id)
+    reads = HomeCareContext(
+        HomeCareClients(HomeCareClient(httpx.AsyncClient(base_url="http://test"))),
+        reg,
+    )
+    reads.evidence["ev-dev"] = ReadResult(
+        ReadStatus.OK, "devices", ({"ref": dref, "name": "AC"},)
+    )
+    haz_plan = ReplyPlan(
+        kind="answer",
+        evidence_refs=["ev-dev"],
+        diagnostic_assessment=hazard,
+        proposed_action=ProposedMaintenanceAction(
+            action="create_maintenance_schedule",
+            device_ref=dref,
+            title="Vệ sinh",
+            cadence_months=6,
+            due_on="2027-01-01",
+        ),
+    )
+    haz_reply = render_reply(haz_plan, reads.evidence)
+    blocks = asyncio.run(
+        _build_turn_ui_blocks(
+            TurnResult(haz_reply, {}, False, None, haz_plan), reads, actor
+        )
+    )
+    assert [b["type"] for b in blocks] == ["diagnostic_card"]
+
+    # 3. Diagnostic assessment rejects fabricated price/warranty claims without evidence
+    for bad_text in (
+        "Chi phí sửa khoảng 250.000 đ",
+        "Trường hợp này chắc chắn được bảo hành",
+    ):
+        bad_diag = DiagnosticAssessment(
+            observations=[bad_text],
+            possible_causes=["Lỗi"],
+            uncertainty="low",
+            safety_status="caution",
+        )
+        with pytest.raises(ValueError, match="unverified"):
+            render_reply(
+                ReplyPlan(
+                    kind="answer", evidence_refs=[], diagnostic_assessment=bad_diag
+                ),
+                {},
+            )
+
+    # 4. Planner distinguishes UNAVAILABLE schedule API from EMPTY & tracks truncation
+    clients = HomeCareClients(HomeCareClient(httpx.AsyncClient(base_url="http://test")))
+    dev_a, dev_b = uuid4(), uuid4()
+    pm = PageMetadata(page=1, size=20, totalItems=2, totalPages=1)
+    clients.household.list_devices = AsyncMock(
+        return_value=GatewayResult(
+            ReadStatus.OK,
+            data=PageData(
+                items=[
+                    {"id": str(dev_a), "name": "AC Err", "status": "ACTIVE"},
+                    {"id": str(dev_b), "name": "AC Empty", "status": "ACTIVE"},
+                ],
+                pagination=pm,
+            ),
+        )
+    )
+    clients.household.list_maintenance_schedules = AsyncMock(
+        side_effect=[
+            GatewayResult(ReadStatus.UNAVAILABLE),
+            GatewayResult(ReadStatus.OK, data=PageData(items=[], pagination=pm)),
+        ]
+    )
+    clients.household.list_care_history = AsyncMock(
+        return_value=GatewayResult(
+            ReadStatus.OK, data=PageData(items=[], pagination=pm)
+        )
+    )
+    p_reads = HomeCareContext(clients, ReferenceRegistry(actor))
+
+    class _Ctx:
+        deps = p_reads
+
+    raw_plan = json.loads(asyncio.run(plan_multi_device_maintenance(_Ctx(), 6)))  # type: ignore[arg-type]
+    by_name = {i["device_name"]: i for i in raw_plan["items"]}
+    assert by_name["AC Err"]["unverified"] is True
+    assert by_name["AC Err"]["priority"] == "UNVERIFIED"
+    assert by_name["AC Empty"]["missing_information"] is True
+    assert clients.household.list_care_history.await_count == 1  # skipped AC Err
+    p_blocks = build_ui_blocks(
+        [raw_plan["evidence_ref"]], p_reads.evidence, p_reads.refs, actor
+    )
+    err_block = next(b for b in p_blocks if b["device_label"] == "AC Err")
+    assert err_block["device_id"] is None  # non-actionable on Mobile
+
+    # 5. Worker missing handoff (crash after GETDEL) & cancelled terminal SSE sync
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    store = ConversationStore(sessionmaker(bind=engine))
+    conv = store.create("owner-w")
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeEvents:
+        async def append(self, run_id: UUID, event: str, data: dict[str, Any]) -> str:
+            emitted.append((event, data))
+            return "1-0"
+
+    class _EmptyHandoff:
+        async def pop(self, hid: UUID) -> None:
+            return None
+
+    t_in = TurnInput(message_id=uuid4(), expected_version=0, message="Hi")
+    _, row = store.enqueue_run(
+        "owner-w",
+        UUID(conv.id),
+        t_in,
+        {"pending": True, "handoff_id": str(uuid4())},
+    )
+    assert row is not None
+    settings_kwargs: dict[str, Any] = {"_env_file": None}
+    asyncio.run(
+        process_run(
+            store,
+            _FakeEvents(),  # type: ignore[arg-type]
+            UUID(row.id),
+            "w1",
+            lambda s: (_ for _ in ()),  # type: ignore[arg-type,return-value]
+            settings=Settings(**settings_kwargs),
+            model=TestModel(),
+            gateway_http=httpx.AsyncClient(base_url="http://test"),
+            handoff_store=_EmptyHandoff(),  # type: ignore[arg-type]
+        )
+    )
+    assert emitted[-1] == ("error", {"status": "FAILED"})
+
+    # Now simulate cancel_requested while worker is RUNNING before handoff pop raises
+    emitted.clear()
+    conv2 = store.create("owner-w2")
+    t_in2 = TurnInput(message_id=uuid4(), expected_version=0, message="Hi")
+    _, row2 = store.enqueue_run(
+        "owner-w2",
+        UUID(conv2.id),
+        t_in2,
+        {"pending": True, "handoff_id": str(uuid4())},
+    )
+    assert row2 is not None
+    run2_id = UUID(row2.id)
+
+    class _CancelThenFailHandoff:
+        async def pop(self, hid: UUID) -> None:
+            store.cancel_run("owner-w2", UUID(conv2.id), run2_id)
+            raise RuntimeError("boom during inference")
+
+    asyncio.run(
+        process_run(
+            store,
+            _FakeEvents(),  # type: ignore[arg-type]
+            run2_id,
+            "w2",
+            lambda s: (_ for _ in ()),  # type: ignore[arg-type,return-value]
+            settings=Settings(**settings_kwargs),
+            model=TestModel(),
+            gateway_http=httpx.AsyncClient(base_url="http://test"),
+            handoff_store=_CancelThenFailHandoff(),  # type: ignore[arg-type]
+        )
+    )
+    assert store.get_run_status(run2_id) == "CANCELLED"
+    assert emitted[-1] == ("cancelled", {"status": "CANCELLED"})

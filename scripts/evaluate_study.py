@@ -71,16 +71,23 @@ def summarize_telemetry(
             r.get("event_type") == "task_finished" and r.get("success") is True
             for r in finishes
         )
-        outcome_key = f"{sess_id}:{task_code}"
+        outcome_key = f"{sess_id}:{cond}:{task_code}"
+        legacy_key = f"{sess_id}:{task_code}"
+        matched_entry = outcomes_map.get(outcome_key)
+        if matched_entry is None and legacy_key in outcomes_map:
+            matched_entry = outcomes_map[legacy_key]
         domain_ev_ok = any(
             r.get("event_type") == "domain_outcome_verified"
             and r.get("success") is True
             for r in rows
         )
-        if outcome_key in outcomes_map:
-            verified_completed: bool | None = bool(
-                outcomes_map[outcome_key].get("verified")
-            )
+        if matched_entry is not None:
+            raw_verified = matched_entry.get("verified")
+            if not isinstance(raw_verified, bool):
+                raise ValueError(
+                    f"Outcome '{outcome_key}' must provide a strict boolean 'verified' field, got {type(raw_verified).__name__}"
+                )
+            verified_completed: bool | None = raw_verified
         elif domain_ev_ok:
             verified_completed = True
         else:
@@ -118,23 +125,26 @@ def summarize_telemetry(
         n = len(records)
         durs = [r["duration_s"] for r in records if r["duration_s"] is not None]
         ints = [r["interactions"] for r in records]
+        reported_completed = sum(1 for r in records if r["completed"])
         verified_rows = [r for r in records if r["verified_completed"] is not None]
         verified_ok = sum(1 for r in verified_rows if r["verified_completed"] is True)
-        unverified_completions = sum(
-            1 for r in records if r["completed"] and r["verified_completed"] is not True
+        verified_failed = sum(
+            1 for r in verified_rows if r["verified_completed"] is False
         )
+        unverified = n - len(verified_rows)
         summary["conditions"][cond] = {
             "n": n,
-            "completed": sum(1 for r in records if r["completed"]),
-            "tcr": round(sum(1 for r in records if r["completed"]) / n, 4)
-            if n
-            else None,
+            "completed": reported_completed,
+            "reported_completed": reported_completed,
+            "tcr": round(reported_completed / n, 4) if n else None,
             "verified_checked": len(verified_rows),
             "verified_completed": verified_ok,
+            "verified_failed": verified_failed,
+            "unverified": unverified,
+            "verification_coverage": round(len(verified_rows) / n, 4) if n else None,
             "tcr_verified": round(verified_ok / len(verified_rows), 4)
             if verified_rows
             else None,
-            "unverified_completions": unverified_completions,
             "duration_s_median": statistics.median(durs) if durs else None,
             "duration_s_mean": round(statistics.mean(durs), 2) if durs else None,
             "interactions_mean": round(statistics.mean(ints), 2) if ints else None,
