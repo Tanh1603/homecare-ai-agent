@@ -155,3 +155,190 @@ async def test_provider_client_list_service_categories_hits_expected_endpoint() 
         assert res.status is ReadStatus.OK
         assert res.data and res.data[0]["code"] == "PLUMBING"
         assert seen == ["https://gateway.test/api/v1/service-categories"]
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("AC_CLEANING", True),
+        ("24H_REPAIR", True),
+        ("3D_PRINTING", True),
+        ("A", False),
+        ("A" * 50, True),
+        ("A" * 51, False),
+        ("ve sinh may lanh", False),
+    ],
+)
+def test_category_code_regex_matches_backend_contract(
+    code: str, expected: bool
+) -> None:
+    from homecare_ai.tools.provider import _CATEGORY_CODE_RE
+
+    assert bool(_CATEGORY_CODE_RE.fullmatch(code)) is expected
+
+
+@pytest.mark.asyncio
+async def test_active_codes_membership_guard_and_fallback() -> None:
+    import json
+    from types import SimpleNamespace
+    from typing import cast
+
+    from pydantic_ai import RunContext
+
+    from homecare_ai.agents.context import HomeCareContext
+    from homecare_ai.clients.homecare import HomeCareClients
+    from homecare_ai.tools.provider import find_eligible_providers, search_services
+    from homecare_ai.tools.references import ReferenceRegistry
+
+    seen: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "items": [],
+                    "pagination": {
+                        "page": 1,
+                        "size": 20,
+                        "totalItems": 0,
+                        "totalPages": 0,
+                    },
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="https://gateway.test"
+    ) as http:
+        deps = HomeCareContext(
+            HomeCareClients(HomeCareClient(http)),
+            ReferenceRegistry("customer-1"),
+            active_category_codes=frozenset({"AC_CLEANING_MAINTENANCE", "24H_REPAIR"}),
+        )
+        ctx = cast(RunContext[HomeCareContext], SimpleNamespace(deps=deps))
+
+        # FAKE_CATEGORY passes regex but fails active membership check (0 HTTP calls)
+        assert (
+            json.loads(await search_services(ctx, category="FAKE_CATEGORY"))["status"]
+            == ReadStatus.INVALID.value
+        )
+        assert (
+            json.loads(await find_eligible_providers(ctx, "FAKE_CATEGORY"))["status"]
+            == ReadStatus.INVALID.value
+        )
+        assert seen == []
+
+        # Valid numeric-prefixed active category passes through
+        assert (
+            json.loads(await search_services(ctx, category="24H_REPAIR"))["status"]
+            == ReadStatus.EMPTY.value
+        )
+        assert len(seen) == 1
+
+        # When cache is unavailable (active_category_codes=None), fallback stays regex-checked
+        deps.active_category_codes = None
+        assert (
+            json.loads(await search_services(ctx, category="FAKE_CATEGORY"))["status"]
+            == ReadStatus.EMPTY.value
+        )
+        assert len(seen) == 2
+
+
+@pytest.mark.asyncio
+async def test_cache_active_codes_is_none_on_failure_and_set_on_success() -> None:
+    clock = _FakeClock(0.0)
+
+    async def handler(call_no: int) -> GatewayResult[list[dict[str, Any]]]:
+        if call_no == 1:
+            return GatewayResult(ReadStatus.UNAVAILABLE)
+        return _ok([{"code": "24H_REPAIR", "name": "Sửa chữa 24h", "active": True}])
+
+    stub: Any = _StubProvider(handler)
+    cache = ServiceCategoryCache(
+        ttl_seconds=300.0, failure_ttl_seconds=30.0, clock=clock
+    )
+    assert cache.active_codes is None
+
+    assert await cache.get_instructions(stub) == ""
+    assert cache.active_codes is None
+
+    clock.now += 31.0
+    text = await cache.get_instructions(stub)
+    assert cache.active_codes == frozenset({"24H_REPAIR"})
+    assert "without diacritics" in text
+    assert "mixed Vietnamese-English" in text
+    assert "synonyms" in text
+    assert "vague or ambiguous" in text
+    assert "24H_REPAIR" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "ve sinh may lanh",
+        "aircon cleaning",
+        "bao duong dieu hoa",
+        "tim tho fix may giat",
+        "máy lạnh không mát",
+        "24h repair",
+    ],
+)
+async def test_multilingual_queries_accepted_and_rejected_as_category(
+    phrase: str,
+) -> None:
+    import json
+    from types import SimpleNamespace
+    from typing import cast
+
+    from pydantic_ai import RunContext
+
+    from homecare_ai.agents.context import HomeCareContext
+    from homecare_ai.clients.homecare import HomeCareClients
+    from homecare_ai.tools.provider import search_services
+    from homecare_ai.tools.references import ReferenceRegistry
+
+    seen_q: list[str | None] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen_q.append(request.url.params.get("q"))
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "items": [],
+                    "pagination": {
+                        "page": 1,
+                        "size": 20,
+                        "totalItems": 0,
+                        "totalPages": 0,
+                    },
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="https://gateway.test"
+    ) as http:
+        deps = HomeCareContext(
+            HomeCareClients(HomeCareClient(http)), ReferenceRegistry("customer-1")
+        )
+        ctx = cast(RunContext[HomeCareContext], SimpleNamespace(deps=deps))
+
+        # Passing free-text phrase as `category` is rejected before HTTP
+        assert (
+            json.loads(await search_services(ctx, category=phrase))["status"]
+            == ReadStatus.INVALID.value
+        )
+        assert seen_q == []
+
+        # Passing it as `query` trims and forwards cleanly
+        assert (
+            json.loads(await search_services(ctx, query=f"  {phrase}  "))["status"]
+            == ReadStatus.EMPTY.value
+        )
+        assert seen_q == [phrase]

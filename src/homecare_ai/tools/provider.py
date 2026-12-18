@@ -26,7 +26,8 @@ from homecare_ai.tools.evidence import (
 from homecare_ai.tools.references import ResourceType
 
 MAX_CATALOG_PAGE_SIZE = 50
-_CATEGORY_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+# Must match ServiceCategoryService.CODE_PATTERN in homecare-api provider-service.
+_CATEGORY_CODE_RE = re.compile(r"^[A-Z0-9_]{2,50}$")
 _DEFAULT_CATEGORY_TTL_SECONDS = 300.0
 _DEFAULT_CATEGORY_FAILURE_TTL_SECONDS = 30.0
 _DEFAULT_CATEGORY_TIMEOUT_SECONDS = 3.0
@@ -50,11 +51,19 @@ class ServiceCategoryCache:
         self._entries: tuple[tuple[str, str], ...] = ()
         self._expires_at = 0.0
         self._loaded = False
+        self._is_authoritative = False
+
+    @property
+    def active_codes(self) -> frozenset[str] | None:
+        if not self._loaded or not self._is_authoritative:
+            return None
+        return frozenset(code for code, _ in self._entries)
 
     def clear(self) -> None:
         self._entries = ()
         self._expires_at = 0.0
         self._loaded = False
+        self._is_authoritative = False
 
     async def get_instructions(self, provider: ProviderClient) -> str:
         if self._loaded and self._clock() < self._expires_at:
@@ -75,6 +84,7 @@ class ServiceCategoryCache:
                     self._entries = ()
                     self._expires_at = self._clock() + self._ttl_seconds
                     self._loaded = True
+                    self._is_authoritative = True
                 else:
                     self._cache_failure()
                 return ""
@@ -82,12 +92,14 @@ class ServiceCategoryCache:
             self._entries = entries
             self._expires_at = self._clock() + self._ttl_seconds
             self._loaded = True
+            self._is_authoritative = True
             return _format_category_instructions(entries)
 
     def _cache_failure(self) -> None:
         self._entries = ()
         self._expires_at = self._clock() + self._failure_ttl_seconds
         self._loaded = True
+        self._is_authoritative = False
 
 
 def _extract_active_categories(
@@ -118,13 +130,29 @@ def _extract_active_categories(
     return tuple(out)
 
 
+def _is_valid_category(
+    clean_category: str, active_codes: frozenset[str] | None
+) -> bool:
+    if not _CATEGORY_CODE_RE.fullmatch(clean_category):
+        return False
+    return active_codes is None or clean_category in active_codes
+
+
 def _format_category_instructions(entries: tuple[tuple[str, str], ...]) -> str:
     if not entries:
         return ""
     lines = "\n".join(f"- {code}: {name}" for code, name in entries)
     return (
-        "Active service categories (use the uppercase code for `category`, "
-        "or pass Vietnamese/free-text keywords in `query`):\n" + lines
+        "Active service categories (match the user's intent to an exact uppercase code for "
+        "`category` when confident, including numeric-prefixed codes like `24H_REPAIR`):\n"
+        "- Handle Vietnamese with or without diacritics (e.g. `ve sinh may lanh`), "
+        "English (e.g. `aircon cleaning`), mixed Vietnamese-English (e.g. `tim tho fix may giat`), "
+        "and common synonyms (e.g. `bao duong dieu hoa`).\n"
+        "- For vague or ambiguous symptom requests (e.g. `máy lạnh không mát`), ask a brief "
+        "clarification when needed instead of guessing a single category.\n"
+        "- When no active category matches, or if this list is unavailable, normalize the user's "
+        "phrase into clean keywords and pass it via `query` (never invent a category code).\n"
+        + lines
     )
 
 
@@ -189,7 +217,9 @@ async def search_services(
     if query is not None and not query.strip():
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
     clean_category = category.strip() if category else None
-    if clean_category is not None and not _CATEGORY_CODE_RE.fullmatch(clean_category):
+    if clean_category is not None and not _is_valid_category(
+        clean_category, ctx.deps.active_category_codes
+    ):
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
     clean_query = query.strip() if query else None
     provider_id = None
@@ -229,7 +259,7 @@ async def find_eligible_providers(
     if not isinstance(category, str) or not category.strip():
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "eligible_services"))
     clean_category = category.strip()
-    if not _CATEGORY_CODE_RE.fullmatch(clean_category):
+    if not _is_valid_category(clean_category, ctx.deps.active_category_codes):
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "eligible_services"))
     area = ctx.deps.confirmed_area
     if area is None or not (
