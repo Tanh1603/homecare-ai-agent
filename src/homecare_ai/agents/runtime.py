@@ -223,7 +223,9 @@ def build_agent(
     cache = category_cache or ServiceCategoryCache()
 
     async def active_service_categories(ctx: RunContext[HomeCareContext]) -> str:
-        return await cache.get_instructions(ctx.deps.clients.provider)
+        text = await cache.get_instructions(ctx.deps.clients.provider)
+        ctx.deps.active_category_codes = cache.active_codes
+        return text
 
     primary.instructions(active_service_categories)
     service_lifecycle.instructions(active_service_categories)
