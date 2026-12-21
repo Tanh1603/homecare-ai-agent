@@ -16,7 +16,7 @@ async def test_local_model_yields_validated_incremental_text() -> None:
     settings = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
         llm_provider="ollama",
-        llm_model="qwen3.5:9b",
+        llm_model=os.getenv("AI_TEST_LOCAL_MODEL", "qwen3.5:9b"),
         llm_base_url="http://127.0.0.1:11434/v1",
         llm_timeout_seconds=90,
     )
