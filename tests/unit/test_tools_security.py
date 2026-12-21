@@ -24,6 +24,45 @@ from homecare_ai.tools.references import ReferenceRegistry, ResourceType
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "http_status,expected", [(200, ReadStatus.EMPTY), (503, ReadStatus.UNAVAILABLE)]
+)
+async def test_qa54_empty_devices_vs_outage(
+    http_status: int, expected: ReadStatus
+) -> None:
+    async def respond(request: Request) -> Response:
+        assert request.url.path == "/api/v1/devices"
+        if http_status == 503:
+            return Response(503, json={"success": False})
+        return Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "items": [],
+                    "pagination": {
+                        "page": 1,
+                        "size": 20,
+                        "totalItems": 0,
+                        "totalPages": 0,
+                    },
+                },
+            },
+        )
+
+    async with AsyncClient(
+        transport=MockTransport(respond), base_url="https://gateway.test"
+    ) as http:
+        deps = HomeCareContext(
+            HomeCareClients(HomeCareClient(http)), ReferenceRegistry("A0")
+        )
+        context = cast(RunContext[HomeCareContext], SimpleNamespace(deps=deps))
+        payload = json.loads(await get_my_devices(context))
+    assert payload["status"] == expected.value
+    assert not payload.get("items")
+
+
+@pytest.mark.asyncio
 async def test_device_tool_projects_java_id_to_run_local_reference() -> None:
     device_id = uuid4()
 
