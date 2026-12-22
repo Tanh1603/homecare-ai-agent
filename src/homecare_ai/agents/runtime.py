@@ -148,6 +148,30 @@ def limits(s: Settings, prior_usage: Mapping[str, int] | None = None) -> UsageLi
     )
 
 
+def normalize_evidence_refs(
+    refs: list[str], evidence: Mapping[str, Any]
+) -> list[str]:
+    """Map genuine per-item refs back to their owning top-level evidence_ref for this run.
+
+    Fabricated, stale, or foreign refs are preserved untouched so validation still rejects them.
+    """
+    item_to_parent: dict[str, str] = {}
+    for top_ref, record in evidence.items():
+        for item in getattr(record, "items", ()):
+            if not isinstance(item, Mapping):
+                continue
+            for key in ("ref", "providerRef", "deviceRef"):
+                val = item.get(key)
+                if isinstance(val, str) and val and val not in item_to_parent:
+                    item_to_parent[val] = top_ref
+    normalized: list[str] = []
+    for ref in refs:
+        resolved = ref if ref in evidence else item_to_parent.get(ref, ref)
+        if resolved not in normalized:
+            normalized.append(resolved)
+    return normalized
+
+
 def build_specialist(
     s: Settings,
     model: Model,
@@ -182,13 +206,13 @@ def build_specialist(
     def validate_specialist(
         ctx: RunContext[HomeCareContext], output: WorkerResult
     ) -> WorkerResult:
-        refs = output.evidence_refs
-        if len(set(refs)) != len(refs) or any(
-            ref not in ctx.deps.evidence for ref in refs
-        ):
+        refs = normalize_evidence_refs(output.evidence_refs, ctx.deps.evidence)
+        if any(ref not in ctx.deps.evidence for ref in refs):
             raise ModelRetry(
                 "Return WorkerResult referencing only existing run evidence_refs."
             )
+        if refs != output.evidence_refs:
+            return output.model_copy(update={"evidence_refs": refs})
         return output
 
     return specialist
@@ -232,15 +256,44 @@ def build_agent(
 
     @primary.output_validator
     def validate_plan(ctx: RunContext[HomeCareContext], output: ReplyPlan) -> ReplyPlan:
+        normalized_refs = normalize_evidence_refs(
+            output.evidence_refs, ctx.deps.evidence
+        )
+        # If the model answered using valid tool reads but omitted or hallucinated refs,
+        # bind deterministically to the OK top-level evidence collected in this run.
+        if (
+            output.kind == "answer"
+            and output.diagnostic_assessment is None
+            and ctx.deps.evidence
+            and (
+                not normalized_refs
+                or any(ref not in ctx.deps.evidence for ref in normalized_refs)
+            )
+        ):
+            ok_refs = [
+                k
+                for k, v in ctx.deps.evidence.items()
+                if getattr(getattr(v, "status", None), "value", None) == "OK"
+            ]
+            if ok_refs:
+                normalized_refs = ok_refs
+        candidate = (
+            output.model_copy(update={"evidence_refs": normalized_refs})
+            if normalized_refs != output.evidence_refs
+            else output
+        )
         try:
-            render_reply(output, ctx.deps.evidence)
+            render_reply(candidate, ctx.deps.evidence)
         except ValueError:
+            valid_refs = list(ctx.deps.evidence.keys())
             raise ModelRetry(
-                "Return a valid reply plan using only existing relevant evidence references. "
+                "Return a valid reply plan using only top-level `evidence_ref` keys "
+                "(NOT item `ref` / `providerRef` / `deviceRef` fields). "
+                f"Valid evidence_refs for this run: {valid_refs}. "
                 "For visual diagnosis or diagnostic follow-up advice with no Java read, use "
                 "kind='answer', evidence_refs=[], and populate diagnostic_assessment."
             ) from None
-        return output
+        return candidate
 
     specialist_status_labels: dict[str, str] = {
         "diagnostic_agent": "Đang phân tích hình ảnh & triệu chứng…",

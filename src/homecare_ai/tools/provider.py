@@ -150,6 +150,8 @@ def _format_category_instructions(entries: tuple[tuple[str, str], ...]) -> str:
         "and common synonyms (e.g. `bao duong dieu hoa`).\n"
         "- For vague or ambiguous symptom requests (e.g. `máy lạnh không mát`), ask a brief "
         "clarification when needed instead of guessing a single category.\n"
+        "- When `category` is matched confidently, prefer leaving `query=None` so "
+        "unaccented text or capacity specs (e.g. `1 HP`) do not filter out valid offerings.\n"
         "- When no active category matches, or if this list is unavailable, normalize the user's "
         "phrase into clean keywords and pass it via `query` (never invent a category code).\n"
         + lines
@@ -236,13 +238,31 @@ async def search_services(
         page,
         size,
     )
-    return ctx.deps.record(
-        project_page(
-            result,
+    projected = project_page(
+        result,
+        "services",
+        lambda item: _offering(item, ctx, clean_category),
+    )
+    if (
+        projected.status == ReadStatus.EMPTY
+        and clean_category is not None
+        and clean_query is not None
+    ):
+        # Unaccented free-text or specs (e.g. "1 HP") can yield 0 exact matches when combined
+        # with an explicit active category; broaden once to the validated category.
+        retry_result = await ctx.deps.clients.provider.search_services(
+            clean_category,
+            None,
+            provider_id,
+            page,
+            size,
+        )
+        projected = project_page(
+            retry_result,
             "services",
             lambda item: _offering(item, ctx, clean_category),
         )
-    )
+    return ctx.deps.record(projected)
 
 
 async def find_eligible_providers(
