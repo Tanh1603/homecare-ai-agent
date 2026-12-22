@@ -157,6 +157,91 @@ async def test_provider_client_list_service_categories_hits_expected_endpoint() 
         assert seen == ["https://gateway.test/api/v1/service-categories"]
 
 
+@pytest.mark.asyncio
+async def test_search_services_broadens_to_category_when_query_returns_empty() -> None:
+    from types import SimpleNamespace
+    from typing import cast
+
+    from pydantic_ai import RunContext
+
+    from homecare_ai.agents.context import HomeCareContext
+    from homecare_ai.clients.homecare import HomeCareClients
+    from homecare_ai.tools.provider import search_services
+    from homecare_ai.tools.references import ReferenceRegistry
+
+    seen_params: list[tuple[str | None, str | None]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        cat = request.url.params.get("category")
+        q = request.url.params.get("q")
+        seen_params.append((cat, q))
+        if q is not None:
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "items": [],
+                        "pagination": {
+                            "page": 1,
+                            "size": 20,
+                            "totalItems": 0,
+                            "totalPages": 0,
+                        },
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "items": [
+                        {
+                            "id": "11111111-1111-4111-8111-111111111111",
+                            "providerId": "22222222-2222-4222-8222-222222222222",
+                            "providerName": "Điện Lạnh Demo",
+                            "name": "Vệ sinh máy lạnh treo tường",
+                            "category": "AC_CLEANING_MAINTENANCE",
+                            "priceType": "FIXED",
+                            "basePrice": 250000,
+                            "priceVersion": 1,
+                            "active": True,
+                            "publicationStatus": "PUBLISHED",
+                        }
+                    ],
+                    "pagination": {
+                        "page": 1,
+                        "size": 20,
+                        "totalItems": 1,
+                        "totalPages": 1,
+                    },
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="https://gateway.test"
+    ) as http:
+        clients = HomeCareClients(HomeCareClient(http))
+        ctx = HomeCareContext(
+            clients,
+            ReferenceRegistry("actor-1"),
+            active_category_codes=frozenset({"AC_CLEANING_MAINTENANCE"}),
+        )
+        run_ctx = cast(RunContext[HomeCareContext], SimpleNamespace(deps=ctx))
+        raw = await search_services(
+            run_ctx,
+            category="AC_CLEANING_MAINTENANCE",
+            query="ve sinh may lanh treo tuong 1 HP",
+        )
+        assert "Vệ sinh máy lạnh treo tường" in raw
+        assert seen_params == [
+            ("AC_CLEANING_MAINTENANCE", "ve sinh may lanh treo tuong 1 HP"),
+            ("AC_CLEANING_MAINTENANCE", None),
+        ]
+
+
 @pytest.mark.parametrize(
     ("code", "expected"),
     [
