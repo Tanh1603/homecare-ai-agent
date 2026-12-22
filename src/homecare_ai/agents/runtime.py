@@ -148,9 +148,7 @@ def limits(s: Settings, prior_usage: Mapping[str, int] | None = None) -> UsageLi
     )
 
 
-def normalize_evidence_refs(
-    refs: list[str], evidence: Mapping[str, Any]
-) -> list[str]:
+def normalize_evidence_refs(refs: list[str], evidence: Mapping[str, Any]) -> list[str]:
     """Map genuine per-item refs back to their owning top-level evidence_ref for this run.
 
     Fabricated, stale, or foreign refs are preserved untouched so validation still rejects them.
