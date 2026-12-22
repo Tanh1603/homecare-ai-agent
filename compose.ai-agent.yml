@@ -1,0 +1,46 @@
+# Standalone Compose for HomeCare AI Agent (API + Worker)
+# Run from homecare-ai-agent/: docker compose -f compose.ai-agent.yml up -d --build
+# Requires external Docker network `homecare-shared` (created by homecare-api/compose.infra.yml)
+name: homecare-ai-agent
+
+x-ai-service: &ai-service
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: homecare/ai-agent:dev
+  env_file:
+    - path: .env.prod
+      required: true
+  environment:
+    APP_ENV: ${APP_ENV:-production}
+    AI_REDIS_URL: ${AI_REDIS_URL:-redis://redis:6379/0}
+    AI_GATEWAY_URL: ${AI_GATEWAY_URL:-http://gateway:8080}
+    AI_ALLOW_REMOTE_HTTP: "true"
+  restart: unless-stopped
+  networks:
+    - shared
+
+services:
+  ai-api:
+    <<: *ai-service
+    container_name: homecare-ai-api
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  ai-worker:
+    <<: *ai-service
+    container_name: homecare-ai-worker
+    command: ["python", "-m", "homecare_ai.worker"]
+    depends_on:
+      ai-api:
+        condition: service_healthy
+
+networks:
+  shared:
+    external: true
+    name: homecare-shared
