@@ -12,9 +12,6 @@ x-ai-service: &ai-service
     - path: .env.prod
       required: true
   environment:
-    APP_ENV: ${APP_ENV:-production}
-    AI_REDIS_URL: ${AI_REDIS_URL:-redis://redis:6379/0}
-    AI_GATEWAY_URL: ${AI_GATEWAY_URL:-http://gateway:8080}
     AI_ALLOW_REMOTE_HTTP: "true"
   restart: unless-stopped
   networks:
