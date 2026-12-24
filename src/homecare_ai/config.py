@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     ai_database_url: str = "sqlite:///homecare_dev.db"
     ai_migration_database_url: SecretStr | None = None
     ai_allow_remote_database: bool = False
+    ai_db_pool_size: int = Field(default=10, ge=1, le=50)
+    ai_db_max_overflow: int = Field(default=10, ge=0, le=50)
     ai_redis_url: str = "redis://127.0.0.1:6379/0"
     ai_rabbitmq_url: str = "amqp://guest:guest@127.0.0.1:5672/"
 

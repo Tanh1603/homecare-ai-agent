@@ -17,7 +17,11 @@ def create_session_factory(
         "connect_args": {"check_same_thread": False} if is_sqlite else {},
     }
     if not is_sqlite:
-        engine_kwargs.update(pool_size=10, max_overflow=10, pool_timeout=10)
+        engine_kwargs.update(
+            pool_size=settings.ai_db_pool_size,
+            max_overflow=settings.ai_db_max_overflow,
+            pool_timeout=10,
+        )
     engine = create_engine(settings.ai_database_url, **engine_kwargs)
     if is_sqlite:
 
