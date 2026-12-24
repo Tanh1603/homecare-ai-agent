@@ -20,17 +20,15 @@ Repository này quản lý toàn bộ vòng đời build, publish GHCR, migratio
      -AllowedBranch main
    ```
    *(Nếu repo bật OIDC subject mới, thêm `-UseImmutableOidc`. Kiểm tra toàn bộ cấu hình trước khi deploy bằng `..\homecare-api\deploy\azure\preflight.ps1`.)*
-2. Tạo file `/opt/homecare/ai-agent/.env` an toàn trên Azure VM (`chmod 600`, không truyền secret qua CLI args hay commit vào Git):
-   ```bash
-   sudo install -d -m 750 /opt/homecare/ai-agent /opt/homecare/ai-agent/releases
-   sudo install -m 600 /dev/null /opt/homecare/ai-agent/.env
-   sudo nano /opt/homecare/ai-agent/.env
+2. Cấu hình và đồng bộ `deploy/azure/.env` lên GitHub Environment Secret **`AZURE_ENV_FILE`** của riêng repo `homecare-ai-agent` (file `.env` bị `.gitignore` loại trừ):
+   ```powershell
+   Copy-Item .\deploy\azure\.env.example .\deploy\azure\.env
+   # Điền AI_DATABASE_URL (Neon), AI_REDIS_URL (Aiven rediss://), AI_RABBITMQ_URL (CloudAMQP amqps://),
+   # LLM_API_KEY, AI_GATEWAY_SECRET (khớp INTERNAL_GATEWAY_SECRET của homecare-api), GHCR_USERNAME & GHCR_READ_TOKEN (Classic PAT read:packages)
+   powershell -ExecutionPolicy Bypass -File .\deploy\azure\sync-env.ps1 -WhatIf
+   powershell -ExecutionPolicy Bypass -File .\deploy\azure\sync-env.ps1
    ```
-   Điền theo mẫu `deploy/azure/.env.azure.example`:
-   - `AI_DATABASE_URL`: Neon direct connection string (script `deploy.sh` không `source` `.env` bằng Bash nên chuỗi có `&` như `?sslmode=require&channel_binding=require` hoạt động an toàn).
-   - `AI_REDIS_URL` (`rediss://...` — Aiven Redis TLS), `AI_RABBITMQ_URL` (`amqps://...` — CloudAMQP AMQPS).
-   - `LLM_API_KEY`, `AI_GATEWAY_SECRET` (khớp với `INTERNAL_GATEWAY_SECRET` của `homecare-api`).
-   - `GHCR_USERNAME` và `GHCR_READ_TOKEN`: dùng **GitHub Classic PAT** chỉ có scope **`read:packages`** để pull image private từ `ghcr.io`.
+   Khi deploy, GitHub Actions đẩy `AZURE_ENV_FILE` lên **Azure Key Vault** (`homecare-ai-env`) bằng `--file` (không truyền secret qua Azure Run Command parameters hay logs); sau đó `deploy.sh` trên VM dùng **VM Managed Identity** tải về, kiểm tra đủ khóa bắt buộc và ghi nguyên tử (`chmod 600`) vào `/opt/homecare/ai-agent/.env` — không bao giờ ghi đè cấu hình hợp lệ bằng nội dung rỗng và không `source` `.env` bằng Bash (an toàn với chuỗi Neon chứa `&`).
 
 ## 2. Luồng CI/CD
 
