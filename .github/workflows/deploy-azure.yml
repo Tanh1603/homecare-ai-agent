@@ -188,7 +188,7 @@ jobs:
           required = [
               "GHCR_OWNER", "AI_DATABASE_URL", "AI_REDIS_URL", "AI_RABBITMQ_URL",
               "AI_JWT_ISSUER", "AI_JWKS_URL", "AI_GATEWAY_URL", "AI_GATEWAY_SECRET",
-              "LLM_PROVIDER", "LLM_MODEL", "LLM_API_KEY",
+              "LLM_PROVIDER", "LLM_MODEL", "LLM_BASE_URL", "LLM_API_KEY",
           ]
           parsed = {}
           with open(sys.argv[1], "r", encoding="utf-8") as f:
