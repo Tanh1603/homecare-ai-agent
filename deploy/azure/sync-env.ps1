@@ -29,6 +29,7 @@ $RequiredKeys = @(
     "AI_GATEWAY_SECRET",
     "LLM_PROVIDER",
     "LLM_MODEL",
+    "LLM_BASE_URL",
     "LLM_API_KEY"
 )
 
