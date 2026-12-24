@@ -13,7 +13,7 @@ Repository này quản lý toàn bộ vòng đời build, publish GHCR, migratio
    powershell -ExecutionPolicy Bypass -File ..\homecare-api\deploy\azure\bootstrap.ps1 `
      -RoleScope ai-deploy `
      -ResourceGroup rg-homecare-dev `
-     -Location southeastasia `
+     -Location taiwannorth `
      -VmName vm-homecare-dev `
      -IdentityName id-homecare-ai-deploy-dev `
      -GitHubRepo homecare-ai-agent `
