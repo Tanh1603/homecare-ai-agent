@@ -278,6 +278,7 @@ az vm run-command invoke `
 
 | Sự cố | Nguyên nhân | Cách khắc phục |
 |---|---|---|
+| `OIDC login` fail (`AADSTS700213`) | GitHub gửi immutable subject (`repo:<owner>@<owner_id>/<repo>@<repo_id>:environment:azure-dev`) nhưng `id-homecare-ai-deploy-dev` mới chỉ có legacy subject | Từ `homecare-api/`, chạy `.\deploy\azure\bootstrap.ps1 -RoleScope ai-deploy -Location eastasia -UseImmutableOidc` rồi re-run workflow |
 | `ai-migrate` fail | Sai `AI_DATABASE_URL` (phải dùng `postgresql+psycopg://`), thiếu `?sslmode=require`, hoặc `AI_MIGRATION_DATABASE_URL` trỏ khác host/db | Kiểm tra Neon URI, chạy lại `sync-env.ps1` rồi re-run deploy |
 | `401 / 403` khi Gateway gọi AI | `AI_GATEWAY_SECRET` không khớp `INTERNAL_GATEWAY_SECRET` hoặc sai `AI_JWKS_URL` | Đối chiếu bảng ánh xạ ở Mục 11 và chạy lại `sync-env.ps1` |
 | `LLM timeout` / `429 Rate Limit` | Model chậm hoặc vượt quota API key | Tăng `LLM_TIMEOUT_SECONDS` (≤ 300s), kiểm tra quota key hoặc đổi `LLM_MODEL` |
