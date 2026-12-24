@@ -1,0 +1,89 @@
+name: homecare-ai-azure
+
+# Independent Azure Compose stack for homecare-ai-agent (/opt/homecare/ai-agent).
+# Owns: ai-migrate (one-shot Alembic), ai-api (:8000 internal), ai-worker.
+# Connects to homecare-api's API Gateway (http://gateway:8080) over shared external network `homecare-network`.
+# External managed services: Neon PostgreSQL (homecare_ai), Aiven Redis (TLS), CloudAMQP (AMQPS), External LLM Provider.
+# Zero public ports exposed; no cross-project depends_on.
+
+x-ai-common: &ai-common
+  image: ghcr.io/${GHCR_OWNER:?GHCR_OWNER required}/homecare-ai-agent:${AI_IMAGE_TAG:?AI_IMAGE_TAG required}
+  networks:
+    - homecare
+  environment: &ai-common-env
+    APP_ENV: ${APP_ENV:-production}
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    AI_DATABASE_URL: ${AI_DATABASE_URL:?AI_DATABASE_URL required}
+    AI_MIGRATION_DATABASE_URL: ${AI_MIGRATION_DATABASE_URL:-}
+    AI_ALLOW_REMOTE_DATABASE: "true"
+    AI_DB_POOL_SIZE: ${AI_DB_POOL_SIZE:-3}
+    AI_DB_MAX_OVERFLOW: ${AI_DB_MAX_OVERFLOW:-2}
+    AI_REDIS_URL: ${AI_REDIS_URL:?AI_REDIS_URL required}
+    AI_RABBITMQ_URL: ${AI_RABBITMQ_URL:?AI_RABBITMQ_URL required}
+    AI_JWT_ISSUER: ${AI_JWT_ISSUER:?AI_JWT_ISSUER required}
+    AI_JWT_AUDIENCE: ${AI_JWT_AUDIENCE:-authenticated}
+    AI_JWKS_URL: ${AI_JWKS_URL:?AI_JWKS_URL required}
+    # Resolved over shared external Docker network `homecare-network`
+    AI_GATEWAY_URL: ${AI_GATEWAY_URL:-http://gateway:8080}
+    AI_GATEWAY_SECRET: ${AI_GATEWAY_SECRET:?AI_GATEWAY_SECRET required}
+    AI_ALLOW_REMOTE_HTTP: "true"
+    LLM_PROVIDER: ${LLM_PROVIDER:-openai-compatible}
+    LLM_MODEL: ${LLM_MODEL:?LLM_MODEL required}
+    LLM_BASE_URL: ${LLM_BASE_URL:?LLM_BASE_URL required}
+    LLM_API_KEY: ${LLM_API_KEY:?LLM_API_KEY required}
+    LLM_ALLOW_REMOTE: "true"
+    LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-180}
+    LLM_RETRIES: ${LLM_RETRIES:-2}
+    AGENT_REQUEST_LIMIT: ${AGENT_REQUEST_LIMIT:-15}
+    AGENT_TOTAL_TOKEN_LIMIT: ${AGENT_TOTAL_TOKEN_LIMIT:-20000}
+    AGENT_TOOL_CALL_LIMIT: ${AGENT_TOOL_CALL_LIMIT:-20}
+    AGENT_RUN_TIMEOUT_SECONDS: ${AGENT_RUN_TIMEOUT_SECONDS:-300}
+
+services:
+  ai-migrate:
+    <<: *ai-common
+    container_name: homecare-ai-migrate
+    profiles: ["migrate"]
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  ai-api:
+    <<: *ai-common
+    container_name: homecare-ai-api
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 20s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+
+  ai-worker:
+    <<: *ai-common
+    container_name: homecare-ai-worker
+    command: ["python", "-m", "homecare_ai.worker"]
+    depends_on:
+      ai-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "open('/proc/1/cmdline').read().index('homecare_ai.worker')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+
+networks:
+  homecare:
+    external: true
+    name: homecare-network
