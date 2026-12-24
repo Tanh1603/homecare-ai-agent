@@ -3,6 +3,7 @@ set -euo pipefail
 
 # Read-only health check for homecare-ai-agent containers (ai-api, ai-worker).
 # Independent of homecare-api: logs a non-blocking warning if API Gateway is temporarily unreachable.
+# Never sources application .env as Bash.
 
 DEPLOY_DIR="${HOMECARE_AI_DIR:-/opt/homecare/ai-agent}"
 ENV_FILE="${HOMECARE_AI_ENV_FILE:-${DEPLOY_DIR}/.env}"
