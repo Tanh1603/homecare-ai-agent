@@ -8,7 +8,7 @@
 
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [string]$EnvFile = (Join-Path $PSScriptRoot ".env"),
+    [string]$EnvFile = "",
     [string]$GitHubOwner = "Tanh1603",
     [string]$GitHubRepo = "homecare-ai-agent",
     [string]$GitHubEnvironment = "azure-dev",
@@ -17,6 +17,10 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($EnvFile)) {
+    $EnvFile = Join-Path $PSScriptRoot ".env"
+}
 
 $RequiredKeys = @(
     "GHCR_OWNER",
