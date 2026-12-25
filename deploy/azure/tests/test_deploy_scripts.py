@@ -9,15 +9,16 @@ bash syntax, `.env` parsing with `&` in Neon URLs, immutable tag validation,
 
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 AI_ROOT = Path(__file__).resolve().parents[3]
 AI_AZURE_DIR = AI_ROOT / "deploy" / "azure"
@@ -167,10 +168,17 @@ def test_bash_scripts_execution() -> None:
         )
         os.chmod(mock_docker, 0o755)
 
+        def to_bash_path(p: Path) -> str:
+            s = p.resolve().as_posix()
+            if len(s) >= 2 and s[1] == ":":
+                return f"/{s[0].lower()}{s[2:]}"
+            return s
+
+        py_exe = to_bash_path(Path(sys.executable))
         mock_jq = mock_bin / "jq"
         mock_jq.write_text(
             "#!/usr/bin/env bash\n"
-            'python -c "import json,sys; d=json.load(sys.stdin); k=sys.argv[1].lstrip(\'.\'); v=d.get(k); sys.exit(1) if v is None else sys.stdout.write(str(v))" "$2"\n',
+            f'"{py_exe}" -c "import json,sys; d=json.load(sys.stdin); k=sys.argv[1].lstrip(\'.\'); v=d.get(k); sys.exit(1) if v is None else sys.stdout.write(str(v))" "$2"\n',
             encoding="utf-8",
             newline="\n",
         )
@@ -213,27 +221,26 @@ def test_bash_scripts_execution() -> None:
                     assert self.headers.get("Metadata") == "true"
                     body = json.dumps({"access_token": "mock-imds-token"}).encode("utf-8")
                     self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
                 elif self.path.startswith("/secrets/homecare-ai-env"):
                     assert self.headers.get("Authorization") == "Bearer mock-imds-token"
                     body = json.dumps({"value": kv_state["secret_value"]}).encode("utf-8")
                     self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
                 else:
                     self.send_response(404)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
 
-        server = HTTPServer(("127.0.0.1", 0), MockAzureHandler)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), MockAzureHandler)
         port = server.server_address[1]
         threading.Thread(target=server.serve_forever, daemon=True).start()
-
-        def to_bash_path(p: Path) -> str:
-            s = p.resolve().as_posix()
-            if len(s) >= 2 and s[1] == ":":
-                return f"/{s[0].lower()}{s[2:]}"
-            return s
 
         base_env = os.environ.copy()
         base_env["PATH"] = f"{str(mock_bin)}{os.pathsep}{base_env.get('PATH', '')}"
@@ -289,6 +296,7 @@ def test_bash_scripts_execution() -> None:
         env_kv_ok["RUN_AI_MIGRATIONS"] = "false"
         r_kv_ok = subprocess.run([bash, to_bash_path(ai_dir / "deploy.sh"), "sha-abcdef123456"], env=env_kv_ok, capture_output=True, text=True)
         server.shutdown()
+        server.server_close()
         assert r_kv_ok.returncode == 0, f"Expected Key Vault sync success: {r_kv_ok.stderr}"
         assert "gemini-3.1-flash-updated" in env_file.read_text(encoding="utf-8")
 
