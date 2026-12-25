@@ -221,7 +221,15 @@ uv run --no-sync uvicorn homecare_ai.main:app --host 127.0.0.1 --port 8000
 uv run --no-sync python -m homecare_ai.worker
 ```
 
-For containerized deployment alongside HomeCare microservices, use the Compose overlay in `../homecare-api/compose.ai.yml`.
+For standalone Docker Compose (`compose.ai-agent.yml`), ensure the shared local Docker network exists first:
+
+```powershell
+docker network inspect homecare-shared 2>$null
+if ($LASTEXITCODE -ne 0) {
+    docker network create homecare-shared
+}
+docker compose -f compose.ai-agent.yml up -d --build
+```
 
 ---
 

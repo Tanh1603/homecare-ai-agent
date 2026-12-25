@@ -67,11 +67,11 @@ UUID_RE = re.compile(
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-API_E2E_REPORTS = REPO_ROOT.parent / "homecare-api" / "e2e" / "reports"
+REPORTS_DIR = REPO_ROOT / "reports"
 SEED_MANIFEST = Path(
     os.environ.get(
         "E2E_RESOLVED_SEED_PATH",
-        str(API_E2E_REPORTS / "resolved-seed.json"),
+        str(REPORTS_DIR / "resolved-seed.json"),
     )
 )
 GATEWAY_URL = os.environ.get("E2E_GATEWAY_URL", "http://127.0.0.1:18080").rstrip("/")
@@ -79,7 +79,7 @@ JWKS_URL = os.environ.get("E2E_JWKS_URL", "http://127.0.0.1:18090").rstrip("/")
 REPORT_PATH = Path(
     os.environ.get(
         "AI_EVAL_REPORT_PATH",
-        str(API_E2E_REPORTS / "ai-test-gemini-eval-report.json"),
+        str(REPORTS_DIR / "ai-test-gemini-eval-report.json"),
     )
 )
 

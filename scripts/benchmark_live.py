@@ -10,7 +10,7 @@ Never prints or persists passwords, JWTs, API keys, or raw image bytes.
 
 Usage (from homecare-ai-agent/):
     uv run --no-sync python scripts/benchmark_live.py --repeats 3 --pace-seconds 15 \\
-        --output-dir ../homecare-evidence/benchmarks/2026-12-18-run
+        --output-dir ./reports/benchmark-run
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ import base64
 import csv
 import json
 import math
+import os
 import statistics
 import time
 import uuid
@@ -304,7 +305,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gateway-url", default="http://127.0.0.1:8080")
     parser.add_argument(
-        "--env-file", type=Path, default=Path("../homecare-api/seed/.env.dev")
+        "--env-file",
+        type=Path,
+        default=None,
+        help="Optional env file with DEV_SUPABASE_* and DEV_DEMO_USER_PASSWORD (falls back to .env and process env).",
     )
     parser.add_argument("--ai-env-file", type=Path, default=Path(".env"))
     parser.add_argument("--email", default="demo-customer-01@homecare.test")
@@ -329,8 +333,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.repeats < 1:
         raise SystemExit("--repeats must be >= 1")
-    seed_env = load_env_file(args.env_file)
     ai_env = load_env_file(args.ai_env_file) if args.ai_env_file.exists() else {}
+    seed_env: dict[str, str] = {**ai_env, **dict(os.environ)}
+    if args.env_file is not None:
+        seed_env.update(load_env_file(args.env_file))
     model = ai_env.get("LLM_MODEL", "unknown")
     token_limit = int(ai_env.get("AGENT_TOTAL_TOKEN_LIMIT", "20000"))
 
