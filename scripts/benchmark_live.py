@@ -337,8 +337,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     seed_env: dict[str, str] = {**ai_env, **dict(os.environ)}
     if args.env_file is not None:
         seed_env.update(load_env_file(args.env_file))
-    model = ai_env.get("LLM_MODEL", "unknown")
-    token_limit = int(ai_env.get("AGENT_TOTAL_TOKEN_LIMIT", "20000"))
+    model = seed_env.get("LLM_MODEL", "unknown")
+    token_limit = int(seed_env.get("AGENT_TOTAL_TOKEN_LIMIT", "20000"))
 
     selected = {w.strip().upper() for w in args.workloads.split(",") if w.strip()}
     cases = [c for c in DEFAULT_CASES if not selected or c.workload in selected]
