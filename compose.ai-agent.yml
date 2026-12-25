@@ -1,43 +1,99 @@
-# Standalone Compose for HomeCare AI Agent (API + Worker)
-# Run from homecare-ai-agent/: docker compose -f compose.ai-agent.yml up -d --build
-# Requires external Docker network `homecare-shared` (created by homecare-api/compose.infra.yml)
-name: homecare-ai-agent
+# Centralized Docker Compose for HomeCare AI Agent (DEV / TEST / PROD profiles).
+# Usage:
+#   docker compose --env-file .env.dev  -f compose.ai-agent.yml up -d --build
+#   docker compose --env-file .env.test -f compose.ai-agent.yml up -d --build
+#   docker compose --env-file .env.prod -f compose.ai-agent.yml up -d
+# Optional one-shot Alembic migration:
+#   docker compose --env-file .env.dev  -f compose.ai-agent.yml --profile migrate run --rm ai-migrate
+# Requires external Docker network `${HOMECARE_NETWORK_NAME:-homecare-shared}`.
+name: homecare-ai-agent-${HOMECARE_ENV:?HOMECARE_ENV required (dev|test|prod)}
 
-x-ai-service: &ai-service
+x-ai-common: &ai-common
   build:
     context: .
     dockerfile: Dockerfile
-  image: homecare/ai-agent:dev
-  env_file:
-    - path: .env.prod
-      required: true
-  environment:
-    AI_ALLOW_REMOTE_HTTP: "true"
-  restart: unless-stopped
+  image: homecare/ai-agent:${AI_IMAGE_TAG:-dev}
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
   networks:
     - shared
+  environment: &ai-common-env
+    HOMECARE_ENV: ${HOMECARE_ENV:?HOMECARE_ENV required (dev|test|prod)}
+    APP_ENV: ${APP_ENV:?APP_ENV required}
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    AI_DATABASE_URL: ${AI_DATABASE_URL:?AI_DATABASE_URL required}
+    AI_MIGRATION_DATABASE_URL: ${AI_MIGRATION_DATABASE_URL:-}
+    AI_ALLOW_REMOTE_DATABASE: ${AI_ALLOW_REMOTE_DATABASE:-true}
+    AI_DB_POOL_SIZE: ${AI_DB_POOL_SIZE:-3}
+    AI_DB_MAX_OVERFLOW: ${AI_DB_MAX_OVERFLOW:-2}
+    AI_REDIS_URL: ${AI_REDIS_URL:?AI_REDIS_URL required}
+    AI_RABBITMQ_URL: ${AI_RABBITMQ_URL:?AI_RABBITMQ_URL required}
+    AI_GATEWAY_URL: ${AI_GATEWAY_URL:-http://gateway:8080}
+    AI_GATEWAY_TIMEOUT_SECONDS: ${AI_GATEWAY_TIMEOUT_SECONDS:-10}
+    AI_GATEWAY_READ_LIMIT: ${AI_GATEWAY_READ_LIMIT:-16}
+    AI_GATEWAY_SECRET: ${AI_GATEWAY_SECRET:?AI_GATEWAY_SECRET required}
+    AI_ALLOW_REMOTE_HTTP: ${AI_ALLOW_REMOTE_HTTP:-true}
+    LLM_PROVIDER: ${LLM_PROVIDER:?LLM_PROVIDER required}
+    LLM_MODEL: ${LLM_MODEL:?LLM_MODEL required}
+    LLM_BASE_URL: ${LLM_BASE_URL:?LLM_BASE_URL required}
+    LLM_API_KEY: ${LLM_API_KEY:-}
+    LLM_ALLOW_REMOTE: ${LLM_ALLOW_REMOTE:-true}
+    LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.1}
+    LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-4096}
+    LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-180}
+    LLM_RETRIES: ${LLM_RETRIES:-1}
+    AGENT_REQUEST_LIMIT: ${AGENT_REQUEST_LIMIT:-10}
+    AGENT_TOTAL_TOKEN_LIMIT: ${AGENT_TOTAL_TOKEN_LIMIT:-20000}
+    AGENT_TOOL_CALL_LIMIT: ${AGENT_TOOL_CALL_LIMIT:-20}
+    AGENT_RUN_TIMEOUT_SECONDS: ${AGENT_RUN_TIMEOUT_SECONDS:-300}
 
 services:
+  ai-migrate:
+    <<: *ai-common
+    profiles: ["migrate"]
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
   ai-api:
-    <<: *ai-service
-    container_name: homecare-ai-api
+    <<: *ai-common
+    environment:
+      <<: *ai-common-env
+      AI_JWT_ISSUER: ${AI_JWT_ISSUER:?AI_JWT_ISSUER required}
+      AI_JWT_AUDIENCE: ${AI_JWT_AUDIENCE:-authenticated}
+      AI_JWKS_URL: ${AI_JWKS_URL:?AI_JWKS_URL required}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${AI_HOST_PORT:-8000}:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 15s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 768M
 
   ai-worker:
-    <<: *ai-service
-    container_name: homecare-ai-worker
+    <<: *ai-common
     command: ["python", "-m", "homecare_ai.worker"]
     depends_on:
       ai-api:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "open('/proc/1/cmdline').read().index('homecare_ai.worker')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
 
 networks:
   shared:
     external: true
-    name: homecare-shared
+    name: ${HOMECARE_NETWORK_NAME:-homecare-shared}
