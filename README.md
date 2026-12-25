@@ -221,15 +221,20 @@ uv run --no-sync uvicorn homecare_ai.main:app --host 127.0.0.1 --port 8000
 uv run --no-sync python -m homecare_ai.worker
 ```
 
-For standalone Docker Compose (`compose.ai-agent.yml`), ensure the shared local Docker network exists first:
+For standalone Docker Compose (`compose.ai-agent.yml`), copy the target profile template (`.env.dev.example`, `.env.test.example`, or `.env.prod.example`) and run with `--env-file`:
 
 ```powershell
+Copy-Item .env.dev.example .env.dev
 docker network inspect homecare-shared 2>$null
 if ($LASTEXITCODE -ne 0) {
     docker network create homecare-shared
 }
-docker compose -f compose.ai-agent.yml up -d --build
+docker compose --env-file .env.dev -f compose.ai-agent.yml up -d --build
+# Optional one-shot Alembic migration:
+docker compose --env-file .env.dev -f compose.ai-agent.yml --profile migrate run --rm ai-migrate
 ```
+
+Switch to isolated `TEST` (`homecare-test-shared`, `ai_test`, Redis `/1`, RabbitMQ `/test`) or `PROD` by changing `--env-file .env.test` / `--env-file .env.prod`. Azure DEV remains managed independently via `deploy/azure/`.
 
 ---
 
