@@ -46,9 +46,11 @@ def test_env_templates_exist_and_isolate_dev_test_prod() -> None:
 
     assert dev["HOMECARE_ENV"] == "dev"
     assert dev["HOMECARE_NETWORK_NAME"] == "homecare-shared"
+    assert dev["WEB_SEARCH_ENABLED"] == "false"
 
     assert test_env["HOMECARE_ENV"] == "test"
     assert test_env["HOMECARE_NETWORK_NAME"] == "homecare-test-shared"
+    assert test_env["WEB_SEARCH_ENABLED"] == "false"
     assert test_env["AI_DATABASE_URL"].endswith("/ai_test")
     assert test_env["AI_REDIS_URL"].endswith("/1")
     assert test_env["AI_RABBITMQ_URL"].endswith("/test")
@@ -60,6 +62,7 @@ def test_env_templates_exist_and_isolate_dev_test_prod() -> None:
     assert prod["HOMECARE_ENV"] == "prod"
     assert prod["APP_ENV"] == "production"
     assert prod["HOMECARE_NETWORK_NAME"] == "homecare-prod-shared"
+    assert prod["WEB_SEARCH_ENABLED"] == "false"
     assert "sslmode=require" in prod["AI_DATABASE_URL"]
     assert prod["AI_REDIS_URL"].startswith("rediss://")
     assert prod["AI_RABBITMQ_URL"].startswith("amqps://")
@@ -112,6 +115,15 @@ def test_compose_validates_all_profiles_and_fails_fast_when_incomplete() -> None
         assert set(services.keys()) == {"ai-migrate", "ai-api", "ai-worker"}
         assert "AI_JWKS_URL" in services["ai-api"]["environment"]
         assert "AI_JWKS_URL" not in services["ai-worker"]["environment"]
+        for svc_name in ("ai-api", "ai-worker"):
+            for ws_key in (
+                "WEB_SEARCH_ENABLED",
+                "WEB_SEARCH_PROVIDER",
+                "WEB_SEARCH_API_KEY",
+                "WEB_SEARCH_MAX_RESULTS",
+                "WEB_SEARCH_TIMEOUT_SECONDS",
+            ):
+                assert ws_key in services[svc_name]["environment"]
         assert "container_name" not in services["ai-api"]
         assert "container_name" not in services["ai-worker"]
 

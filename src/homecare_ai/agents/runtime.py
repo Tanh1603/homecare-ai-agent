@@ -90,7 +90,13 @@ DIAGNOSTIC_SPECIALIST = (
     "You are the Diagnostic Agent. Analyze reported symptoms and any attached appliance image. "
     "Separate visual observations from possible causes, explain uncertainty without inventing "
     "numerical confidence scores, detect electrical/fire/gas/water hazards and set safety_status, "
-    "never advise hazardous repairs, and recommend professional inspection when needed."
+    "never advise hazardous repairs, and recommend professional inspection when needed. "
+    "When researching public error codes, manuals, specs, or troubleshooting, call "
+    "search_technical_web with ONLY structured technical fields (appliance_type, brand, model, "
+    "error_code, symptoms) — NEVER pass customer names, addresses, phones, emails, tokens, or IDs. "
+    "Return verified source_id values in WorkerResult.source_ids; never invent URLs or claim "
+    "official_source=true. Never use search_technical_web for HomeCare prices, inventory, "
+    "availability, personal warranties, bookings, or orders."
 )
 
 MAINTENANCE_PLANNING_SPECIALIST = (
@@ -98,7 +104,10 @@ MAINTENANCE_PLANNING_SPECIALIST = (
     "care history, and existing maintenance schedules. For multi-device maintenance plans "
     "(3/6/12-month horizons), call plan_multi_device_maintenance(horizon_months=...) to compute "
     "a deterministic, prioritized plan from verified devices and schedules. "
-    "Never invent manufacturer intervals or prices; mark missing info for clarification."
+    "Use search_technical_web only for general manufacturer maintenance documentation with "
+    "structured technical fields (never customer PII) and return verified source_id values in "
+    "WorkerResult.source_ids. Never invent manufacturer intervals or prices; mark missing info "
+    "for clarification."
 )
 
 SERVICE_LIFECYCLE_SPECIALIST = (
@@ -111,7 +120,14 @@ SERVICE_LIFECYCLE_SPECIALIST = (
 ORCHESTRATOR = (
     "You are the HomeCare Orchestrator. Answer simple lookups directly with your read-only tools "
     "without unnecessary delegation. When an image is attached, ALWAYS delegate visual analysis "
-    "to diagnostic_agent via delegate_diagnostic. For ANY multi-device or time-horizon maintenance "
+    "to diagnostic_agent via delegate_diagnostic. For public appliance error codes, manuals, or "
+    "technical troubleshooting, delegate to diagnostic_agent and pass ONLY verified source_ids "
+    "returned by the specialist into DiagnosticAssessment.source_ids (never invent URLs or "
+    "claim official_source=true). HomeCare internal tools remain authoritative for service/product "
+    "prices, inventory, provider availability, customer devices, addresses, personal warranties, "
+    "bookings, orders, and maintenance history. When multiple customer devices match an ambiguous "
+    "request (e.g. multiple air conditioners), ask for device clarification instead of silently "
+    "picking the first device. For ANY multi-device or time-horizon maintenance "
     "planning request (e.g., 3, 6, or 12 months, 'lập kế hoạch bảo dưỡng', 'tất cả thiết bị'), "
     "ALWAYS delegate to maintenance_planning_agent via delegate_maintenance_planning instead of "
     "calling get_maintenance_schedules directly, so the client receives structured "
@@ -171,16 +187,16 @@ def normalize_evidence_refs(refs: list[str], evidence: Mapping[str, Any]) -> lis
     return normalized
 
 
-def normalize_reply_plan(
-    output: ReplyPlan, evidence: Mapping[str, Any]
-) -> ReplyPlan:
+def normalize_reply_plan(output: ReplyPlan, evidence: Mapping[str, Any]) -> ReplyPlan:
     """Deterministically repair benign LLM schema mismatches on ReplyPlan before validation.
 
     - Maps item-level refs back to owning top-level evidence_refs.
-    - When OK evidence was fetched and the model returns ``answer`` (or ``clarification``
-      referencing OK evidence) alongside stray ``requested_field(s)``, clears the
-      requested fields and binds to valid OK evidence so ``render_reply`` does not loop
-      into ``UnexpectedModelBehavior``.
+    - Preserves ``clarification`` and ``requested_field(s)`` when required information is
+      missing (clears stray ``evidence_refs`` instead of promoting to ``answer``).
+    - Never replaces invalid/fabricated ``evidence_refs`` with unrelated ``OK`` evidence.
+    - Only auto-binds an empty ``evidence_refs`` on ``answer`` when there is exactly one
+      unambiguous ``OK`` evidence entry in this run.
+    - Clears stray ``requested_field(s)`` on non-clarification replies.
     """
     normalized_refs = normalize_evidence_refs(output.evidence_refs, evidence)
     ok_refs = [
@@ -193,22 +209,15 @@ def normalize_reply_plan(
     requested_fields = list(output.requested_fields)
 
     if kind == "clarification" and normalized_refs:
-        if any(ref in ok_refs for ref in normalized_refs):
-            kind = "answer"
-            requested_field = None
-            requested_fields = []
-        else:
-            normalized_refs = []
+        # Preserve clarification intent and requested_field(s); render_reply requires
+        # clarification plans to have no evidence_refs.
+        normalized_refs = []
 
     if (
         kind == "answer"
         and output.diagnostic_assessment is None
-        and evidence
-        and (
-            not normalized_refs
-            or any(ref not in evidence for ref in normalized_refs)
-        )
-        and ok_refs
+        and not normalized_refs
+        and len(ok_refs) == 1
     ):
         normalized_refs = ok_refs
 

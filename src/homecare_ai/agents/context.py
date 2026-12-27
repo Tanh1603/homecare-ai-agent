@@ -11,6 +11,26 @@ from homecare_ai.tools.evidence import ReadResult
 from homecare_ai.tools.references import ReferenceRegistry
 
 
+@dataclass(frozen=True)
+class VerifiedWebSource:
+    """Server-side verified external technical search hit scoped to a single run."""
+
+    source_id: str
+    title: str
+    url: str
+    publisher: str | None
+    excerpt: str | None
+    retrieved_at: str | None
+    applicable_models: str | None
+    official_source: bool = False
+    actor_id: str | None = None
+    run_id: str | None = None
+    conversation_id: str | None = None
+    brand: str | None = None
+    model: str | None = None
+    error_code: str | None = None
+
+
 @dataclass
 class HomeCareContext:
     clients: HomeCareClients
@@ -18,11 +38,55 @@ class HomeCareContext:
     confirmed_area: ConfirmedArea | None = None
     prior_usage: dict[str, int] = field(default_factory=dict)
     evidence: dict[str, ReadResult] = field(default_factory=dict)
+    web_sources: dict[str, VerifiedWebSource] = field(default_factory=dict)
     tool_events: list[dict[str, Any]] = field(default_factory=list)
     delegations: list[dict[str, Any]] = field(default_factory=list)
     image_content: tuple[bytes, str] | None = field(default=None, repr=False)
     on_status: Callable[[str, str], None] | None = field(default=None, repr=False)
     active_category_codes: frozenset[str] | None = None
+    run_id: str | None = None
+    conversation_id: str | None = None
+
+    def register_web_source(
+        self,
+        *,
+        title: str,
+        url: str,
+        publisher: str | None,
+        excerpt: str | None,
+        retrieved_at: str | None,
+        applicable_models: str | None,
+        official_source: bool = False,
+        brand: str | None = None,
+        model: str | None = None,
+        error_code: str | None = None,
+    ) -> VerifiedWebSource:
+        """Register a validated external search hit scoped to this actor/conversation/run."""
+        # Deduplicate by URL within the same run
+        clean_url = url.strip()
+        for existing in self.web_sources.values():
+            if existing.url == clean_url:
+                return existing
+        source_id = f"src_{token_urlsafe(12)}"
+        actor_id = getattr(self.refs, "actor_id", None)
+        record = VerifiedWebSource(
+            source_id=source_id,
+            title=title,
+            url=clean_url,
+            publisher=publisher,
+            excerpt=excerpt,
+            retrieved_at=retrieved_at,
+            applicable_models=applicable_models,
+            official_source=official_source,
+            actor_id=actor_id if isinstance(actor_id, str) else None,
+            run_id=self.run_id,
+            conversation_id=self.conversation_id,
+            brand=brand,
+            model=model,
+            error_code=error_code,
+        )
+        self.web_sources[source_id] = record
+        return record
 
     def emit_status(self, step: str, label: str) -> None:
         if self.on_status is not None:

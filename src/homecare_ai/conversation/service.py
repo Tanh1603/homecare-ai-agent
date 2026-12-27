@@ -251,6 +251,8 @@ class ConversationService:
             conversation.active_task_id,
         )
         reads.prior_usage = dict(prior_usage)
+        reads.conversation_id = str(conversation_id)
+        reads.run_id = str(turn.message_id)
         result = await run_turn(
             self._settings,
             self._model,
@@ -363,6 +365,8 @@ class ConversationService:
             self._store.sum_usage, owner_id, conversation_id, claimed.task_id
         )
         reads.prior_usage = dict(prior_usage)
+        reads.conversation_id = str(conversation_id)
+        reads.run_id = str(claimed.id)
         try:
             result: TurnResult = await run_turn(
                 self._settings,
@@ -466,7 +470,12 @@ async def _build_turn_ui_blocks(
         ]
     if result.plan is not None and result.plan.diagnostic_assessment is not None:
         diag_block = build_diagnostic_block(
-            result.plan.diagnostic_assessment, force_hazard=is_safety_escalation
+            result.plan.diagnostic_assessment,
+            force_hazard=is_safety_escalation,
+            verified_web_sources=reads.web_sources,
+            actor_id=owner_id,
+            run_id=reads.run_id,
+            conversation_id=reads.conversation_id,
         )
         if diag_block is not None:
             ui_blocks.insert(0, diag_block)

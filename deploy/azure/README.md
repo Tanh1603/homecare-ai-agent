@@ -144,6 +144,11 @@ if (-not (Test-Path .\deploy\azure\.env)) {
 | | `AGENT_TOTAL_TOKEN_LIMIT` | Tùy chọn | `20000` |
 | | `AGENT_TOOL_CALL_LIMIT` | Tùy chọn | `20` |
 | | `AGENT_RUN_TIMEOUT_SECONDS` | Tùy chọn | `300` (khớp timeout SSE 300s của Caddy) |
+| **Web Search** | `WEB_SEARCH_ENABLED` | Tùy chọn | `false` (mặc định tắt; đặt `true` khi bật tra cứu tài liệu kỹ thuật) |
+| | `WEB_SEARCH_PROVIDER` | Tùy chọn | `duckduckgo` (mặc định), `tavily`, `brave`, hoặc `serper` |
+| | `WEB_SEARCH_API_KEY` | Tùy chọn | Bắt buộc nếu dùng `tavily`/`brave`/`serper`; thiếu key sẽ fallback an toàn |
+| | `WEB_SEARCH_MAX_RESULTS` | Tùy chọn | `5` (1..10) |
+| | `WEB_SEARCH_TIMEOUT_SECONDS` | Tùy chọn | `8.0` (≤ 30s) |
 
 ---
 
