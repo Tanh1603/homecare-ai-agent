@@ -65,6 +65,19 @@ class ProposedMaintenanceAction(BaseModel):
 SafetyStatus = Literal["safe", "caution", "needs_professional_inspection", "hazard"]
 
 
+class DiagnosticSource(BaseModel):
+    """Grounded external technical citation returned by search_technical_web."""
+
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=200)
+    url: str = Field(min_length=8, max_length=1000)
+    publisher: str | None = Field(default=None, max_length=120)
+    excerpt: str | None = Field(default=None, max_length=400)
+    retrieved_at: str | None = Field(default=None, max_length=64)
+    applicable_models: str | None = Field(default=None, max_length=120)
+    official_source: bool = False
+
+
 class DiagnosticAssessment(BaseModel):
     """Structured multimodal/symptom assessment without invented confidence scores."""
 
@@ -75,6 +88,7 @@ class DiagnosticAssessment(BaseModel):
     safety_status: SafetyStatus = "needs_professional_inspection"
     missing_information: list[str] = Field(default_factory=list, max_length=6)
     recommended_next_step: str | None = Field(default=None, max_length=300)
+    sources: list[DiagnosticSource] = Field(default_factory=list, max_length=5)
 
 
 class ReplyPlan(BaseModel):
@@ -319,7 +333,16 @@ def _format_service_row(row: dict[str, object]) -> str | None:
         parts.append(f"Phí kiểm tra: {_format_vnd(fee)}")
     fee_policy = _str_or_none(row.get("inspectionFeePolicy"))
     if fee_policy:
-        parts.append(f"Chính sách phí kiểm tra: {fee_policy}")
+        policy_labels = {
+            "NO_FEE": "Miễn phí khảo sát",
+            "FREE": "Miễn phí khảo sát",
+            "CREDIT_FULL": "Khấu trừ 100% vào tổng chi phí khi thi công",
+            "DEDUCTED_FROM_TOTAL": "Khấu trừ 100% vào tổng chi phí khi thi công",
+            "WAIVED_ON_PROCEED": "Miễn phí khảo sát khi đồng ý thi công",
+            "NON_CREDITABLE": "Không khấu trừ vào chi phí thi công",
+        }
+        fee_policy_vi = policy_labels.get(fee_policy.upper(), fee_policy)
+        parts.append(f"Chính sách phí kiểm tra: {fee_policy_vi}")
     fee_warning = _str_or_none(row.get("inspectionFeeWarning"))
     if fee_warning:
         parts.append(f"Lưu ý phí kiểm tra: {fee_warning}")
@@ -1148,6 +1171,21 @@ def build_diagnostic_block(
     missing = [m.strip() for m in assessment.missing_information if m.strip()]
     if not observations and not causes and not is_hazard:
         return None
+    from homecare_ai.tools.web_search import is_valid_citation_url
+
+    verified_sources = [
+        {
+            "title": src.title.strip(),
+            "url": src.url.strip(),
+            "publisher": _str_or_none(src.publisher),
+            "excerpt": _str_or_none(src.excerpt),
+            "retrieved_at": _str_or_none(src.retrieved_at),
+            "applicable_models": _str_or_none(src.applicable_models),
+            "official_source": src.official_source,
+        }
+        for src in assessment.sources
+        if is_valid_citation_url(src.url)
+    ]
     return {
         "type": "diagnostic_card",
         "title": "Cảnh báo an toàn thiết bị"
@@ -1163,4 +1201,5 @@ def build_diagnostic_block(
             if is_hazard
             else _str_or_none(assessment.recommended_next_step)
         ),
+        "sources": verified_sources,
     }

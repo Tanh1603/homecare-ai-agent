@@ -68,6 +68,15 @@ class Settings(BaseSettings):
     agent_tool_call_limit: int = Field(default=20, gt=0)
     agent_run_timeout_seconds: float = Field(default=300, gt=0)
 
+    # Independent read-only technical web search (no vector DB / no paid provisioning)
+    web_search_enabled: bool = False
+    web_search_provider: Literal["duckduckgo", "tavily", "brave", "serper"] = (
+        "duckduckgo"
+    )
+    web_search_api_key: SecretStr | None = None
+    web_search_max_results: int = Field(default=5, ge=1, le=10)
+    web_search_timeout_seconds: float = Field(default=8.0, gt=0, le=30)
+
     @model_validator(mode="after")
     def validate_boundaries(self) -> "Settings":
         runtime_url = make_url(self.ai_database_url)
