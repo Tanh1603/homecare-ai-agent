@@ -1,9 +1,12 @@
 import re
+from collections.abc import Mapping
 from datetime import date
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from homecare_ai.agents.context import VerifiedWebSource
+from homecare_ai.conversation.schemas import DiagnosticSource
 from homecare_ai.tools.evidence import ReadResult
 from homecare_ai.tools.references import ReferenceRegistry, ResourceType
 
@@ -65,19 +68,6 @@ class ProposedMaintenanceAction(BaseModel):
 SafetyStatus = Literal["safe", "caution", "needs_professional_inspection", "hazard"]
 
 
-class DiagnosticSource(BaseModel):
-    """Grounded external technical citation returned by search_technical_web."""
-
-    model_config = ConfigDict(extra="forbid")
-    title: str = Field(min_length=1, max_length=200)
-    url: str = Field(min_length=8, max_length=1000)
-    publisher: str | None = Field(default=None, max_length=120)
-    excerpt: str | None = Field(default=None, max_length=400)
-    retrieved_at: str | None = Field(default=None, max_length=64)
-    applicable_models: str | None = Field(default=None, max_length=120)
-    official_source: bool = False
-
-
 class DiagnosticAssessment(BaseModel):
     """Structured multimodal/symptom assessment without invented confidence scores."""
 
@@ -88,6 +78,7 @@ class DiagnosticAssessment(BaseModel):
     safety_status: SafetyStatus = "needs_professional_inspection"
     missing_information: list[str] = Field(default_factory=list, max_length=6)
     recommended_next_step: str | None = Field(default=None, max_length=300)
+    source_ids: list[str] = Field(default_factory=list, max_length=5)
     sources: list[DiagnosticSource] = Field(default_factory=list, max_length=5)
 
 
@@ -125,6 +116,7 @@ class WorkerResult(BaseModel):
     ]
     summary_vi: str = Field(min_length=1, max_length=1500)
     evidence_refs: list[str] = Field(default_factory=list, max_length=4)
+    source_ids: list[str] = Field(default_factory=list, max_length=5)
     unmet_fields: list[FieldName] = Field(default_factory=list, max_length=4)
     uncertainty: str | None = Field(default=None, max_length=300)
     recommended_next_step: str | None = Field(default=None, max_length=300)
@@ -1154,14 +1146,46 @@ def build_maintenance_action_block(
     return None
 
 
+def _matches_web_source_scope(
+    record: VerifiedWebSource,
+    *,
+    actor_id: str | None,
+    run_id: str | None,
+    conversation_id: str | None,
+) -> bool:
+    if (
+        record.actor_id is not None
+        and actor_id is not None
+        and record.actor_id != actor_id
+    ):
+        return False
+    if record.run_id is not None and run_id is not None and record.run_id != run_id:
+        return False
+    return not (
+        record.conversation_id is not None
+        and conversation_id is not None
+        and record.conversation_id != conversation_id
+    )
+
+
 def build_diagnostic_block(
-    assessment: DiagnosticAssessment, *, force_hazard: bool = False
+    assessment: DiagnosticAssessment,
+    *,
+    force_hazard: bool = False,
+    verified_web_sources: Mapping[str, VerifiedWebSource] | None = None,
+    actor_id: str | None = None,
+    run_id: str | None = None,
+    conversation_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Build a structured multimodal diagnostic card (no invented confidence scores).
 
     When ``safety_status == "hazard"`` (or ``force_hazard=True``), ``recommended_next_step``
     is deterministically replaced by ``_SAFETY_ESCALATION_TEXT`` so the UI card can never
     contradict the safety escalation reply.
+
+    Citations are resolved STRICTLY server-side from ``verified_web_sources`` scoped to
+    ``(actor_id, run_id, conversation_id)`` — LLM-supplied URLs, publishers, excerpts,
+    applicable models, and ``official_source`` flags are never trusted directly.
     """
     is_hazard = force_hazard or assessment.safety_status == "hazard"
     if not is_hazard:
@@ -1173,19 +1197,58 @@ def build_diagnostic_block(
         return None
     from homecare_ai.tools.web_search import is_valid_citation_url
 
-    verified_sources = [
-        {
-            "title": src.title.strip(),
-            "url": src.url.strip(),
-            "publisher": _str_or_none(src.publisher),
-            "excerpt": _str_or_none(src.excerpt),
-            "retrieved_at": _str_or_none(src.retrieved_at),
-            "applicable_models": _str_or_none(src.applicable_models),
-            "official_source": src.official_source,
-        }
-        for src in assessment.sources
-        if is_valid_citation_url(src.url)
-    ]
+    verified_sources: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+
+    if verified_web_sources:
+        url_index: dict[str, VerifiedWebSource] = {}
+        for rec in verified_web_sources.values():
+            if not _matches_web_source_scope(
+                rec,
+                actor_id=actor_id,
+                run_id=run_id,
+                conversation_id=conversation_id,
+            ):
+                continue
+            if is_valid_citation_url(rec.url):
+                url_index.setdefault(rec.url.strip(), rec)
+
+        def _append_record(rec: VerifiedWebSource) -> None:
+            if len(verified_sources) >= 5:
+                return
+            clean_url = rec.url.strip()
+            if clean_url in seen_urls or not is_valid_citation_url(clean_url):
+                return
+            if not _matches_web_source_scope(
+                rec,
+                actor_id=actor_id,
+                run_id=run_id,
+                conversation_id=conversation_id,
+            ):
+                return
+            seen_urls.add(clean_url)
+            verified_sources.append(
+                {
+                    "title": rec.title.strip(),
+                    "url": clean_url,
+                    "publisher": _str_or_none(rec.publisher),
+                    "excerpt": _str_or_none(rec.excerpt),
+                    "retrieved_at": _str_or_none(rec.retrieved_at),
+                    "applicable_models": _str_or_none(rec.applicable_models),
+                    "official_source": bool(rec.official_source),
+                }
+            )
+
+        for sid in assessment.source_ids:
+            rec = verified_web_sources.get(sid.strip())
+            if rec is not None:
+                _append_record(rec)
+
+        for src in assessment.sources:
+            rec = url_index.get(src.url.strip())
+            if rec is not None:
+                _append_record(rec)
+
     return {
         "type": "diagnostic_card",
         "title": "Cảnh báo an toàn thiết bị"
