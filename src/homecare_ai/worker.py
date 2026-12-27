@@ -105,6 +105,8 @@ async def _prepare_pending_run(
         confirmed_area=confirmed_area,
         prior_usage=dict(prior_usage),
         on_status=_emit_status,
+        run_id=str(run_id),
+        conversation_id=str(conversation_id),
     )
     init_label = (
         "Đang phân tích hình ảnh & yêu cầu…" if has_image else "Đang phân tích yêu cầu…"

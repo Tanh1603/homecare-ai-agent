@@ -72,6 +72,19 @@ class TurnInput(BaseModel):
         return self
 
 
+class DiagnosticSource(BaseModel):
+    """Grounded external technical citation verified server-side from actual search results."""
+
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=200)
+    url: str = Field(min_length=8, max_length=1000)
+    publisher: str | None = Field(default=None, max_length=120)
+    excerpt: str | None = Field(default=None, max_length=400)
+    retrieved_at: str | None = Field(default=None, max_length=64)
+    applicable_models: str | None = Field(default=None, max_length=120)
+    official_source: bool = False
+
+
 class UiBlock(BaseModel):
     """Bounded, backend-validated native UI block derived strictly from verified tool evidence."""
 
@@ -108,6 +121,7 @@ class UiBlock(BaseModel):
     safety_status: str | None = None
     missing_information: list[str] | None = None
     recommended_next_step: str | None = None
+    sources: list[DiagnosticSource] | None = None
     title: str
     subtitle: str | None = None
     category: str | None = None

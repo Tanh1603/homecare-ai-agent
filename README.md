@@ -199,6 +199,28 @@ Key environment variables (full template in [.env.example](.env.example)):
 | `AI_JWT_ISSUER`, `AI_JWT_AUDIENCE`, `AI_JWKS_URL` | Supabase JWT verification settings (fail-closed if unset) |
 | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY` | `ollama` or `openai-compatible`; remote hosts blocked unless `LLM_ALLOW_REMOTE=true` |
 | `AGENT_REQUEST_LIMIT`, `AGENT_TOTAL_TOKEN_LIMIT`, `AGENT_TOOL_CALL_LIMIT` | Per-task shared usage budget |
+| `WEB_SEARCH_ENABLED` | Opt-in technical web search (`false` by default — never silently enables paid providers) |
+| `WEB_SEARCH_PROVIDER` | `duckduckgo` (default, no key required), `tavily`, `brave`, or `serper` |
+| `WEB_SEARCH_API_KEY` | Optional API key for `tavily`/`brave`/`serper`; missing key degrades gracefully without crashing |
+| `WEB_SEARCH_MAX_RESULTS`, `WEB_SEARCH_TIMEOUT_SECONDS` | Bounds per search (`5`, `8.0`s default) |
+
+### Technical Web Search & Diagnostic Citations
+
+`diagnostic_agent` and `maintenance_planning_agent` can call the read-only `search_technical_web` tool (`src/homecare_ai/tools/web_search.py`) for unrestricted appliance manufacturers without hardcoded brand/model/error-code tables or vector databases:
+
+- **Supported use cases:** Public appliance error codes, manufacturer manuals, technical specifications, general troubleshooting, maintenance recommendations, and model-specific technical documentation.
+- **Authoritative HomeCare boundaries (never use web search):** Service/product prices, inventory, provider availability, customer devices, saved addresses, personal warranties, bookings, orders, and maintenance history remain exclusively served by HomeCare internal tools.
+- **Citation provenance & validation:** Validated search results are registered in run-scoped `HomeCareContext.web_sources` with opaque `source_id`s bound to `(actor_id, conversation_id, run_id)`. `build_diagnostic_block()` resolves final `UiBlock.sources` (`DiagnosticSource`) strictly server-side — rejecting fabricated, cross-user, cross-run, or unretrieved URLs, deduplicating by URL, and never trusting LLM-supplied metadata or `official_source=true` claims.
+- **Privacy & data minimization:** Outbound queries are constructed only from validated structured technical fields (`appliance_type`, `brand`, `model`, `error_code`, `symptoms`, `technical_topic`). Raw customer messages, names, Vietnamese residential addresses, phones, emails, JWTs, UUIDs, booking/order/customer IDs, GPS coordinates, internal URLs, and serial numbers are rejected/stripped and never logged.
+- **Diagnostic uncertainty & safety escalation:** External snippets are sanitized as untrusted data (prompt-injection patterns filtered). Deterministic hazard escalation (`safety_status="hazard"`) always overrides troubleshooting and suppresses routine action cards; assessments explicitly report uncertainty and missing information without fabricating definitive diagnoses.
+- **Known limitations:** External web search does not verify official domain ownership (`official_source` defaults to `false` for unverified external references); search availability depends on outbound network access and upstream provider rate limits.
+
+#### Verifying Active Worker Search Readiness
+
+```powershell
+# Local Docker Compose (confirm WEB_SEARCH_* env propagation to ai-api and ai-worker)
+docker compose --env-file .env.dev -f compose.ai-agent.yml exec ai-worker python -c "from homecare_ai.config import get_settings; s=get_settings(); print(s.web_search_enabled, s.web_search_provider, s.web_search_max_results, s.web_search_timeout_seconds)"
+```
 
 ---
 
