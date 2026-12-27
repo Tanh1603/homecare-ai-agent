@@ -33,6 +33,7 @@ from homecare_ai.observability import current_correlation_id
 from homecare_ai.tools.household import plan_multi_device_maintenance
 from homecare_ai.tools.provider import ServiceCategoryCache
 from homecare_ai.tools.toolsets import build_toolsets
+from homecare_ai.tools.web_search import build_web_search_tool
 
 logger = logging.getLogger(__name__)
 ARCHITECTURE_ID = "multi_agent_1x3"
@@ -170,6 +171,63 @@ def normalize_evidence_refs(refs: list[str], evidence: Mapping[str, Any]) -> lis
     return normalized
 
 
+def normalize_reply_plan(
+    output: ReplyPlan, evidence: Mapping[str, Any]
+) -> ReplyPlan:
+    """Deterministically repair benign LLM schema mismatches on ReplyPlan before validation.
+
+    - Maps item-level refs back to owning top-level evidence_refs.
+    - When OK evidence was fetched and the model returns ``answer`` (or ``clarification``
+      referencing OK evidence) alongside stray ``requested_field(s)``, clears the
+      requested fields and binds to valid OK evidence so ``render_reply`` does not loop
+      into ``UnexpectedModelBehavior``.
+    """
+    normalized_refs = normalize_evidence_refs(output.evidence_refs, evidence)
+    ok_refs = [
+        k
+        for k, v in evidence.items()
+        if getattr(getattr(v, "status", None), "value", None) == "OK"
+    ]
+    kind = output.kind
+    requested_field = output.requested_field
+    requested_fields = list(output.requested_fields)
+
+    if kind == "clarification" and normalized_refs:
+        if any(ref in ok_refs for ref in normalized_refs):
+            kind = "answer"
+            requested_field = None
+            requested_fields = []
+        else:
+            normalized_refs = []
+
+    if (
+        kind == "answer"
+        and output.diagnostic_assessment is None
+        and evidence
+        and (
+            not normalized_refs
+            or any(ref not in evidence for ref in normalized_refs)
+        )
+        and ok_refs
+    ):
+        normalized_refs = ok_refs
+
+    if kind != "clarification" and (requested_field is not None or requested_fields):
+        requested_field = None
+        requested_fields = []
+
+    updates: dict[str, Any] = {}
+    if kind != output.kind:
+        updates["kind"] = kind
+    if normalized_refs != output.evidence_refs:
+        updates["evidence_refs"] = normalized_refs
+    if requested_field != output.requested_field:
+        updates["requested_field"] = requested_field
+    if requested_fields != output.requested_fields:
+        updates["requested_fields"] = requested_fields
+    return output.model_copy(update=updates) if updates else output
+
+
 def build_specialist(
     s: Settings,
     model: Model,
@@ -197,8 +255,11 @@ def build_specialist(
         retries=s.llm_retries,
     )
 
+    if role == "diagnostic":
+        specialist.tool(sequential=True)(build_web_search_tool(s))
     if role == "maintenance":
         specialist.tool(sequential=True)(plan_multi_device_maintenance)
+        specialist.tool(sequential=True)(build_web_search_tool(s))
 
     @specialist.output_validator
     def validate_specialist(
@@ -254,40 +315,25 @@ def build_agent(
 
     @primary.output_validator
     def validate_plan(ctx: RunContext[HomeCareContext], output: ReplyPlan) -> ReplyPlan:
-        normalized_refs = normalize_evidence_refs(
-            output.evidence_refs, ctx.deps.evidence
-        )
-        # If the model answered using valid tool reads but omitted or hallucinated refs,
-        # bind deterministically to the OK top-level evidence collected in this run.
-        if (
-            output.kind == "answer"
-            and output.diagnostic_assessment is None
-            and ctx.deps.evidence
-            and (
-                not normalized_refs
-                or any(ref not in ctx.deps.evidence for ref in normalized_refs)
-            )
-        ):
-            ok_refs = [
-                k
-                for k, v in ctx.deps.evidence.items()
-                if getattr(getattr(v, "status", None), "value", None) == "OK"
-            ]
-            if ok_refs:
-                normalized_refs = ok_refs
-        candidate = (
-            output.model_copy(update={"evidence_refs": normalized_refs})
-            if normalized_refs != output.evidence_refs
-            else output
-        )
+        candidate = normalize_reply_plan(output, ctx.deps.evidence)
         try:
             render_reply(candidate, ctx.deps.evidence)
-        except ValueError:
+        except ValueError as exc:
             valid_refs = list(ctx.deps.evidence.keys())
+            logger.warning(
+                "ReplyPlan validation retry reason=%s kind=%s refs=%s fields=%s correlation_id=%s",
+                exc,
+                candidate.kind,
+                candidate.evidence_refs,
+                candidate.requested_fields,
+                current_correlation_id(),
+            )
             raise ModelRetry(
-                "Return a valid reply plan using only top-level `evidence_ref` keys "
-                "(NOT item `ref` / `providerRef` / `deviceRef` fields). "
+                f"Invalid ReplyPlan ({exc}). "
+                "Use only top-level `evidence_ref` keys (NOT item `ref` / `providerRef` / `deviceRef`). "
                 f"Valid evidence_refs for this run: {valid_refs}. "
+                "When kind='answer', leave requested_field=null and requested_fields=[]. "
+                "When kind='clarification', leave evidence_refs=[] and set requested_field(s). "
                 "For visual diagnosis or diagnostic follow-up advice with no Java read, use "
                 "kind='answer', evidence_refs=[], and populate diagnostic_assessment."
             ) from None
