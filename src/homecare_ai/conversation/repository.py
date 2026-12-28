@@ -16,6 +16,7 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    delete,
     exists,
     or_,
     select,
@@ -82,6 +83,8 @@ class ConversationRow(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     owner_id: Mapped[str] = mapped_column(String(200), index=True)
+    title: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    pinned: Mapped[bool] = mapped_column(Boolean, default=False)
     condition: Mapped[str | None] = mapped_column(String(1), nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=0)
     busy: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -111,6 +114,9 @@ class TurnRow(Base):
     message_id: Mapped[str] = mapped_column(String(36))
     version: Mapped[int] = mapped_column(Integer)
     prompt: Mapped[str] = mapped_column(String(4000))
+    attachments: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSON, nullable=True
+    )
     fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     reply: Mapped[str | None] = mapped_column(String(12000), nullable=True)
     reply_meta: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
@@ -241,21 +247,99 @@ class ConversationStore:
             session.expunge(row)
             return row
 
-    def list_by_owner(self, owner_id: str, limit: int = 50) -> list[ConversationRow]:
+    def list_by_owner(
+        self, owner_id: str, limit: int = 50, *, q: str | None = None
+    ) -> list[ConversationRow]:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
+        stmt = select(ConversationRow).where(ConversationRow.owner_id == owner_id)
+        if q and q.strip():
+            pattern = f"%{q.strip()}%"
+            stmt = stmt.where(
+                or_(
+                    ConversationRow.title.ilike(pattern),
+                    exists(
+                        select(TurnRow.id).where(
+                            TurnRow.conversation_id == ConversationRow.id,
+                            TurnRow.prompt.ilike(pattern),
+                        )
+                    ),
+                )
+            )
         with self._sessions() as session:
             rows = list(
                 session.scalars(
-                    select(ConversationRow)
-                    .where(ConversationRow.owner_id == owner_id)
-                    .order_by(ConversationRow.updated_at.desc())
-                    .limit(limit)
+                    stmt.order_by(
+                        ConversationRow.pinned.desc(),
+                        ConversationRow.updated_at.desc(),
+                    ).limit(limit)
                 ).all()
             )
             for row in rows:
                 session.expunge(row)
             return rows
+
+    def update_conversation(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        *,
+        title: str | None = None,
+        update_title: bool = False,
+        pinned: bool | None = None,
+    ) -> ConversationRow | None:
+        now = datetime.now(UTC)
+        with self._sessions.begin() as session:
+            row = session.scalar(
+                select(ConversationRow)
+                .where(
+                    ConversationRow.id == str(conversation_id),
+                    ConversationRow.owner_id == owner_id,
+                )
+                .with_for_update()
+            )
+            if row is None:
+                return None
+            if update_title:
+                cleaned = title.strip()[:120] if isinstance(title, str) and title.strip() else None
+                row.title = cleaned
+            if pinned is not None:
+                row.pinned = bool(pinned)
+            row.updated_at = now
+            session.flush()
+            session.expunge(row)
+            return row
+
+    def delete_conversation(self, owner_id: str, conversation_id: UUID) -> bool:
+        with self._sessions.begin() as session:
+            row = session.scalar(
+                select(ConversationRow.id).where(
+                    ConversationRow.id == str(conversation_id),
+                    ConversationRow.owner_id == owner_id,
+                )
+            )
+            if row is None:
+                return False
+            # Delete dependent turns explicitly for SQLite tests without PRAGMA foreign_keys=ON.
+            turn_ids = list(
+                session.scalars(
+                    select(TurnRow.id).where(TurnRow.conversation_id == row)
+                ).all()
+            )
+            if turn_ids:
+                session.execute(
+                    delete(RunOutboxRow).where(RunOutboxRow.run_id.in_(turn_ids))
+                )
+                session.execute(
+                    delete(TurnRow).where(TurnRow.conversation_id == row)
+                )
+            session.execute(
+                delete(ConversationRow).where(
+                    ConversationRow.id == row,
+                    ConversationRow.owner_id == owner_id,
+                )
+            )
+            return True
 
     def list_turns(
         self,
@@ -371,6 +455,10 @@ class ConversationStore:
             selected_ref=turn.selected_ref,
             control_action=turn.control_action,
         )
+        attachments_payload = [
+            att.model_dump(mode="json", exclude_none=True)
+            for att in (turn.attachments or [])
+        ] or None
         return self.claim(
             owner_id,
             conversation_id,
@@ -383,6 +471,7 @@ class ConversationStore:
             lease_seconds=900,
             queued=True,
             prepared_context=prepared_context,
+            attachments=attachments_payload,
         )
 
     def pending_publications(self, limit: int) -> list[RunOutboxRow]:
@@ -695,6 +784,7 @@ class ConversationStore:
         new_task: bool = False,
         queued: bool = False,
         prepared_context: dict[str, Any] | None = None,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> tuple[ClaimStatus, TurnRow | None]:
         if not 0 <= expected_version or not 1 <= len(prompt.strip()) <= 4000:
             return ClaimStatus.CONFLICT, None
@@ -739,6 +829,15 @@ class ConversationStore:
                 task_id = str(uuid4())
 
             next_version = expected_version + 1
+            conv_updates: dict[str, Any] = {
+                "version": next_version,
+                "busy": True,
+                "busy_until": lease_until,
+                "active_task_id": task_id,
+                "updated_at": now,
+            }
+            if next_version == 1 and not conversation.title:
+                conv_updates["title"] = _auto_title(prompt)
             claimed_id = session.scalar(
                 update(ConversationRow)
                 .where(
@@ -750,13 +849,7 @@ class ConversationStore:
                         ConversationRow.busy_until <= now,
                     ),
                 )
-                .values(
-                    version=next_version,
-                    busy=True,
-                    busy_until=lease_until,
-                    active_task_id=task_id,
-                    updated_at=now,
-                )
+                .values(**conv_updates)
                 .returning(ConversationRow.id)
                 .execution_options(synchronize_session=False)
             )
@@ -783,6 +876,7 @@ class ConversationStore:
                 message_id=message_key,
                 version=next_version,
                 prompt=prompt,
+                attachments=attachments,
                 fingerprint=expected_fp,
                 status="QUEUED" if queued else "RUNNING",
                 prepared_context=prepared_context if queued else None,
@@ -950,6 +1044,17 @@ def _matches_replay(
     if replay.fingerprint is not None:
         return replay.fingerprint == fingerprint
     return replay.prompt == prompt and address_id is None
+
+
+def _auto_title(prompt: str, limit: int = 60) -> str:
+    cleaned = " ".join(prompt.strip().split())
+    if len(cleaned) <= limit:
+        return cleaned
+    cutoff = limit - 1
+    split_at = cleaned.rfind(" ", 0, cutoff)
+    if split_at >= limit // 2:
+        return cleaned[:split_at].rstrip() + "…"
+    return cleaned[:cutoff] + "…"
 
 
 def _int_metric(value: object) -> int:

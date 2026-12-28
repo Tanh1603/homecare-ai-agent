@@ -46,6 +46,23 @@ class HomeCareContext:
     active_category_codes: frozenset[str] | None = None
     run_id: str | None = None
     conversation_id: str | None = None
+    turn_max_price_vnd: int | None = None
+    turn_min_rating: float | None = None
+
+    def resolve_turn_catalog_filters(
+        self,
+        max_price_vnd: int | None,
+        min_rating: float | None,
+    ) -> tuple[int | None, float | None]:
+        """Keep strict budget/rating constraints sticky within a single turn so retries cannot silently drop them."""
+        if max_price_vnd is not None:
+            self.turn_max_price_vnd = max_price_vnd
+        if min_rating is not None:
+            self.turn_min_rating = min_rating
+        return (
+            max_price_vnd if max_price_vnd is not None else self.turn_max_price_vnd,
+            min_rating if min_rating is not None else self.turn_min_rating,
+        )
 
     def register_web_source(
         self,

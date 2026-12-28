@@ -17,6 +17,7 @@ from homecare_ai.tools.evidence import (
     text,
     valid_page,
 )
+from homecare_ai.tools.provider import filter_catalog_read_result
 from homecare_ai.tools.references import ResourceType
 
 _ORDER_STATUSES = {
@@ -46,13 +47,19 @@ async def search_products(
     category: str | None = None,
     q: str | None = None,
     in_stock: bool | None = None,
+    max_price_vnd: int | None = None,
+    min_rating: float | None = None,
     page: int = 1,
     size: int = 20,
 ) -> str:
-    """Search active HomeCare spare parts and products."""
+    """Search active HomeCare spare parts and products with optional budget/rating filters."""
     ok_cat, clean_cat = _clean_optional(category)
     ok_q, clean_q = _clean_optional(q)
     if not valid_page(page, size) or not ok_cat or not ok_q:
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "products"))
+    if max_price_vnd is not None and max_price_vnd <= 0:
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "products"))
+    if min_rating is not None and not (0.0 <= min_rating <= 5.0):
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "products"))
 
     result = await ctx.deps.clients.commerce.list_products(
@@ -87,7 +94,16 @@ async def search_products(
             "status": optional_text(item.get("status")),
         }
 
-    return ctx.deps.record(project_page(result, "products", project))
+    eff_max_price, eff_min_rating = ctx.deps.resolve_turn_catalog_filters(
+        max_price_vnd, min_rating
+    )
+    projected = filter_catalog_read_result(
+        project_page(result, "products", project),
+        max_price_vnd=eff_max_price,
+        min_rating=eff_min_rating,
+        price_keys=("unitPrice",),
+    )
+    return ctx.deps.record(projected)
 
 
 async def check_part_compatibility(
