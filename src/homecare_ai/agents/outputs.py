@@ -657,11 +657,45 @@ def _format_fields(row: dict[str, object]) -> str:
     return "; ".join(parts)
 
 
+_VI_ENUM_LABELS: dict[str, str] = {
+    "AIR_CONDITIONER": "Máy lạnh",
+    "AC": "Máy lạnh",
+    "WATER_PURIFIER": "Máy lọc nước",
+    "WASHING_MACHINE": "Máy giặt",
+    "FRIDGE": "Tủ lạnh",
+    "REFRIGERATOR": "Tủ lạnh",
+    "WATER_HEATER": "Máy nước nóng",
+    "ACTIVE": "Đang hoạt động",
+    "INACTIVE": "Ngừng hoạt động",
+    "CONFIRMED": "Đã xác nhận",
+    "PENDING": "Chờ xử lý",
+    "REQUESTED": "Chờ tiếp nhận",
+    "ACCEPTED": "Đã tiếp nhận",
+    "ASSIGNED": "Đã điều phối",
+    "IN_PROGRESS": "Đang thực hiện",
+    "COMPLETED": "Hoàn thành",
+    "CANCELLED": "Đã hủy",
+    "PAID": "Đã thanh toán",
+    "UNPAID": "Chưa thanh toán",
+    "DIAGNOSTIC": "Khảo sát",
+    "REPAIR": "Sửa chữa",
+    "MAINTENANCE": "Bảo dưỡng",
+    "INSTALLATION": "Lắp đặt",
+    "EMERGENCY_HOME_REPAIR": "Sửa chữa khẩn cấp tại nhà",
+    "NO_FEE": "Miễn phí khảo sát",
+    "CREDIT_FULL": "Khấu trừ 100% khi thi công",
+    "WAIVED_ON_PROCEED": "Miễn phí khi đồng ý thi công",
+    "NON_CREDITABLE": "Không khấu trừ vào chi phí thi công",
+}
+
+
 def _format_value(value: object, *, field_key: str | None = None) -> str:
     if isinstance(value, bool):
         return "Có" if value else "Không"
     if isinstance(value, int) and field_key in _MONEY_FIELDS:
         return _format_vnd(value)
+    if isinstance(value, str) and value in _VI_ENUM_LABELS:
+        return _VI_ENUM_LABELS[value]
     if isinstance(value, dict):
         return _format_fields(value)
     if isinstance(value, list):

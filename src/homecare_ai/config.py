@@ -64,7 +64,7 @@ class Settings(BaseSettings):
 
     # Agent budget
     agent_request_limit: int = Field(default=10, gt=0)
-    agent_total_token_limit: int = Field(default=20000, gt=0)
+    agent_total_token_limit: int = Field(default=100000, gt=0)
     agent_tool_call_limit: int = Field(default=20, gt=0)
     agent_run_timeout_seconds: float = Field(default=300, gt=0)
 
