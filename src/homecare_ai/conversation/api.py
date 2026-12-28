@@ -27,6 +27,7 @@ from homecare_ai.config import Settings
 from homecare_ai.conversation.schemas import (
     ApiEnvelope,
     ConversationMessagesView,
+    ConversationUpdateInput,
     ConversationView,
     StudyTelemetryAck,
     StudyTelemetryBatchInput,
@@ -187,9 +188,38 @@ async def list_conversations(
     actor: ActorDep,
     service: ServiceDep,
     limit: int = Query(default=20, ge=1, le=100),
+    q: str | None = Query(default=None, max_length=120),
 ) -> Response:
-    items = await service.list_conversations(actor.subject, limit=limit)
+    items = await service.list_conversations(actor.subject, limit=limit, q=q)
     return envelope_response(status.HTTP_200_OK, "Conversations retrieved", items)
+
+
+@router.patch(
+    "/conversations/{conversation_id}",
+    response_model=ApiEnvelope[ConversationView],
+)
+async def update_conversation(
+    conversation_id: UUID,
+    patch: ConversationUpdateInput,
+    actor: ActorDep,
+    service: ServiceDep,
+) -> Response:
+    updated = await service.update_conversation(actor.subject, conversation_id, patch)
+    if updated is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found")
+    return envelope_response(status.HTTP_200_OK, "Conversation updated", updated)
+
+
+@router.delete("/conversations/{conversation_id}")
+async def delete_conversation(
+    conversation_id: UUID, actor: ActorDep, service: ServiceDep
+) -> Response:
+    deleted = await service.delete_conversation(actor.subject, conversation_id)
+    if not deleted:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found")
+    return envelope_response(
+        status.HTTP_200_OK, "Conversation deleted", {"deleted": True}
+    )
 
 
 @router.get(

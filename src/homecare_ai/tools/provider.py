@@ -191,11 +191,61 @@ def _offering(
     }
 
 
+def filter_catalog_read_result(
+    result: ReadResult,
+    *,
+    max_price_vnd: int | None = None,
+    min_rating: float | None = None,
+    price_keys: tuple[str, ...] = ("fixedPriceVnd", "basePrice", "unitPrice"),
+    rating_keys: tuple[str, ...] = ("providerRatingAvg", "ratingAvg"),
+) -> ReadResult:
+    """Deterministically enforce budget and rating constraints without dropping strict criteria."""
+    if result.status != ReadStatus.OK or (max_price_vnd is None and min_rating is None):
+        return result
+    filtered: list[dict[str, Any]] = []
+    for item in result.items:
+        if max_price_vnd is not None:
+            price = next(
+                (
+                    item.get(k)
+                    for k in price_keys
+                    if isinstance(item.get(k), (int, float))
+                ),
+                None,
+            )
+            if price is None or price > max_price_vnd:
+                continue
+        if min_rating is not None:
+            rating = next(
+                (
+                    item.get(k)
+                    for k in rating_keys
+                    if isinstance(item.get(k), (int, float))
+                ),
+                None,
+            )
+            if rating is None or rating < min_rating:
+                continue
+        filtered.append(item)
+    if not filtered:
+        return ReadResult(ReadStatus.EMPTY, result.operation)
+    return ReadResult(
+        ReadStatus.OK,
+        result.operation,
+        items=filtered,
+        page=result.page,
+        total_pages=result.total_pages,
+        truncated=result.truncated,
+    )
+
+
 async def search_services(
     ctx: RunContext[HomeCareContext],
     category: str | None = None,
     query: str | None = None,
     provider_ref: str | None = None,
+    max_price_vnd: int | None = None,
+    min_rating: float | None = None,
     page: int = 1,
     size: int = 20,
 ) -> str:
@@ -209,10 +259,16 @@ async def search_services(
             (e.g. ``"vệ sinh máy lạnh"``). Use this when the user describes a
             service in natural language or when no category list is available.
         provider_ref: Optional provider reference issued earlier in the turn.
+        max_price_vnd: Optional maximum fixed/base price in VND (e.g. 300000).
+        min_rating: Optional minimum provider rating average (0.0..5.0, e.g. 4.0).
         page: 1-based page number (default 1).
         size: Page size (1..50, default 20).
     """
     if not valid_page(page, size) or size > MAX_CATALOG_PAGE_SIZE:
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
+    if max_price_vnd is not None and max_price_vnd <= 0:
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
+    if min_rating is not None and not (0.0 <= min_rating <= 5.0):
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
     if category is not None and not category.strip():
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
@@ -262,11 +318,23 @@ async def search_services(
             "services",
             lambda item: _offering(item, ctx, clean_category),
         )
+    eff_max_price, eff_min_rating = ctx.deps.resolve_turn_catalog_filters(
+        max_price_vnd, min_rating
+    )
+    projected = filter_catalog_read_result(
+        projected,
+        max_price_vnd=eff_max_price,
+        min_rating=eff_min_rating,
+        price_keys=("fixedPriceVnd", "basePrice"),
+    )
     return ctx.deps.record(projected)
 
 
 async def find_eligible_providers(
-    ctx: RunContext[HomeCareContext], category: str
+    ctx: RunContext[HomeCareContext],
+    category: str,
+    max_price_vnd: int | None = None,
+    min_rating: float | None = None,
 ) -> str:
     """Find qualified offerings for a confirmed area without claiming availability.
 
@@ -275,8 +343,14 @@ async def find_eligible_providers(
             service categories list in your instructions (or from a prior
             ``search_services`` result). Never pass Vietnamese or free-text
             phrases here.
+        max_price_vnd: Optional maximum service price in VND (e.g. 300000).
+        min_rating: Optional minimum provider rating average (0.0..5.0, e.g. 4.0).
     """
     if not isinstance(category, str) or not category.strip():
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "eligible_services"))
+    if max_price_vnd is not None and max_price_vnd <= 0:
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "eligible_services"))
+    if min_rating is not None and not (0.0 <= min_rating <= 5.0):
         return ctx.deps.record(ReadResult(ReadStatus.INVALID, "eligible_services"))
     clean_category = category.strip()
     if not _is_valid_category(clean_category, ctx.deps.active_category_codes):
@@ -289,14 +363,22 @@ async def find_eligible_providers(
     result = await ctx.deps.clients.provider.find_eligible_services(
         clean_category, area
     )
-    return ctx.deps.record(
-        project_list(
-            result,
-            "eligible_services",
-            lambda item: _offering(item, ctx, clean_category),
-            maximum=100,
-        )
+    projected = project_list(
+        result,
+        "eligible_services",
+        lambda item: _offering(item, ctx, clean_category),
+        maximum=100,
     )
+    eff_max_price, eff_min_rating = ctx.deps.resolve_turn_catalog_filters(
+        max_price_vnd, min_rating
+    )
+    projected = filter_catalog_read_result(
+        projected,
+        max_price_vnd=eff_max_price,
+        min_rating=eff_min_rating,
+        price_keys=("fixedPriceVnd", "basePrice"),
+    )
+    return ctx.deps.record(projected)
 
 
 PROVIDER_TOOLS = [search_services, find_eligible_providers]

@@ -67,7 +67,7 @@ services:
       AI_JWT_AUDIENCE: ${AI_JWT_AUDIENCE:-authenticated}
       AI_JWKS_URL: ${AI_JWKS_URL:?AI_JWKS_URL required}
     ports:
-      - "127.0.0.1:${AI_HOST_PORT:-8000}:8000"
+      - "${AI_HOST_BIND:-0.0.0.0}:${AI_HOST_PORT:-8000}:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
       interval: 10s
