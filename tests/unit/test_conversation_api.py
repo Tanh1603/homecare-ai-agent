@@ -841,8 +841,9 @@ def test_multiturn_selection_reuses_persisted_refs_and_rejects_unknown_ref(
         model=FunctionModel(scripted),
         jwt_verifier=None,
     )
-    from homecare_ai.auth import SupabaseJwtVerifier
     from jwt.algorithms import ECAlgorithm
+
+    from homecare_ai.auth import SupabaseJwtVerifier
 
     jwk = ECAlgorithm.to_jwk(private_key.public_key(), as_dict=True)
     jwk.update({"kid": KID, "alg": "ES256", "use": "sig"})
