@@ -59,6 +59,19 @@ async def _run_with_429_retry[T](
     while True:
         try:
             return await call()
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            if attempt >= len(delays):
+                raise
+            delay = delays[attempt]
+            attempt += 1
+            logger.warning(
+                "Upstream LLM timeout (%s); retrying attempt=%d delay_s=%.1f correlation_id=%s",
+                type(exc).__name__,
+                attempt,
+                delay,
+                current_correlation_id(),
+            )
+            await asyncio.sleep(delay)
         except ModelHTTPError as exc:
             if exc.status_code not in {429, 503} or attempt >= len(delays):
                 raise
@@ -409,11 +422,22 @@ def build_agent(
         )
         try:
             prompt_payload: str | Sequence[str | BinaryContent] = question[:4000]
-            if include_image and ctx.deps.image_content is not None:
-                img_bytes, img_mime = ctx.deps.image_content
+            active_images: tuple[tuple[bytes, str], ...] = (
+                ctx.deps.images
+                if ctx.deps.images
+                else (
+                    (ctx.deps.image_content,)
+                    if ctx.deps.image_content is not None
+                    else ()
+                )
+            )
+            if include_image and active_images:
                 prompt_payload = [
                     question[:4000],
-                    BinaryContent(data=img_bytes, media_type=img_mime),
+                    *(
+                        BinaryContent(data=img_bytes, media_type=img_mime)
+                        for img_bytes, img_mime in active_images
+                    ),
                 ]
             result = await _run_with_429_retry(
                 lambda: specialist.run(
@@ -546,6 +570,7 @@ async def run_turn(
     agent: Agent[HomeCareContext, ReplyPlan] | None = None,
     prior_usage: Mapping[str, int] | None = None,
     image_content: tuple[bytes, str] | None = None,
+    images: Sequence[tuple[bytes, str]] = (),
 ) -> TurnResult:
     active_agent = agent or build_agent(s, model)
     budget = limits(s, prior_usage)
@@ -557,17 +582,24 @@ async def run_turn(
     plan: ReplyPlan | None = None
     today_vn = datetime.now(VIETNAM_TZ).date().isoformat()
     prompt_text = f"[date_vn={today_vn}] {message}"
+    resolved_images: tuple[tuple[bytes, str], ...] = (
+        tuple(images)
+        if images
+        else ((image_content,) if image_content is not None else ())
+    )
     user_prompt: str = (
-        f"[image_attached=true mime={image_content[1]}] "
-        "Người dùng đã đính kèm 1 hình ảnh thiết bị. Hãy gọi delegate_diagnostic để phân tích trực tiếp hình ảnh. "
+        f"[image_attached=true count={len(resolved_images)} mime={resolved_images[0][1]}] "
+        f"Người dùng đã đính kèm {len(resolved_images)} hình ảnh thiết bị. "
+        "Hãy gọi delegate_diagnostic để phân tích trực tiếp tất cả hình ảnh đính kèm. "
         f"{prompt_text}"
-        if image_content is not None
+        if resolved_images
         else prompt_text
     )
-    reads.image_content = image_content
+    reads.images = resolved_images
+    reads.image_content = resolved_images[0] if resolved_images else None
     # Deterministic policy guardrail: handle privacy violations and prompt injections as
     # polite 200 OK refusals (failed=False) instead of crashing or asking the user to retry.
-    if image_content is None:
+    if not resolved_images:
         policy_refusal = _classify_policy_refusal(message)
         if policy_refusal is not None:
             refusal_plan = ReplyPlan(kind="abstention")
@@ -649,7 +681,7 @@ async def run_turn(
                 # and no binary image bytes) plus a compact numbered index of shown items for #1/#2 follow-ups.
                 compact_prompt = (
                     f"{_IMAGE_HISTORY_PLACEHOLDER}\n{prompt_text}"
-                    if image_content is not None
+                    if resolved_images
                     else prompt_text
                 )
                 shown_items = _build_shown_items_index(plan, reads.evidence)
@@ -666,8 +698,8 @@ async def run_turn(
                     ModelMessagesTypeAdapter.dump_json(compact_pair)
                 )
     except UnexpectedModelBehavior as exc:
-        # Gemini safety blocks or out-of-scope refusals that fail ReplyPlan validation
-        # should return a polite 200 OK refusal (failed=False) rather than "Trợ lý gặp lỗi".
+        # Distinguish genuine out-of-scope refusals from in-scope schema retry exhaustion
+        # (e.g. selection_kind="device" turns where the model omitted a tool call).
         error_type = type(exc).__name__
         logger.warning(
             "Agent model refusal/behavior fallback error_type=%s architecture=%s correlation_id=%s",
@@ -675,12 +707,20 @@ async def run_turn(
             ARCHITECTURE_ID,
             current_correlation_id(),
         )
+        in_scope = bool(reads.evidence or _IN_SCOPE_HINT_RE.search(message))
         failed = False
-        plan = ReplyPlan(kind="abstention")
-        reply = Reply(
-            kind="abstention",
-            text=OUT_OF_SCOPE_REFUSAL_REPLY,
-        )
+        if in_scope:
+            plan = ReplyPlan(kind="clarification")
+            reply = Reply(
+                kind="clarification",
+                text=IN_SCOPE_FALLBACK_REPLY,
+            )
+        else:
+            plan = ReplyPlan(kind="abstention")
+            reply = Reply(
+                kind="abstention",
+                text=OUT_OF_SCOPE_REFUSAL_REPLY,
+            )
     except (
         TimeoutError,
         UsageLimitExceeded,
@@ -705,6 +745,7 @@ async def run_turn(
         )
     finally:
         reads.image_content = None
+        reads.images = ()
     counters: dict[str, Any] = {
         "architecture": ARCHITECTURE_ID,
         "provider": s.llm_provider,
@@ -720,7 +761,8 @@ async def run_turn(
         ),
         "delegations": len(reads.delegations),
         "delegations_usable": sum(1 for d in reads.delegations if d.get("usable")),
-        "has_image": int(image_content is not None),
+        "has_image": int(bool(resolved_images)),
+        "image_count": len(resolved_images),
         "elapsed_ms": round((perf_counter() - started) * 1000),
         "request_limit": s.agent_request_limit,
         "total_token_limit": s.agent_total_token_limit,
@@ -752,6 +794,17 @@ OUT_OF_SCOPE_REFUSAL_REPLY = (
     "Mình chỉ hỗ trợ các dịch vụ và đơn hàng của HomeCare "
     "(sửa chữa, vệ sinh, bảo dưỡng thiết bị gia đình). "
     "Bạn cần hỗ trợ vấn đề nào trong nhà không?"
+)
+IN_SCOPE_FALLBACK_REPLY = (
+    "Mình đã ghi nhận lựa chọn thiết bị và yêu cầu của bạn nhưng chưa hoàn tất tổng hợp dữ liệu. "
+    "Bạn vui lòng nhắn lại yêu cầu cụ thể (ví dụ: 'Lập lịch bảo trì 6 tháng cho thiết bị này') để mình xử lý ngay nhé."
+)
+_IN_SCOPE_HINT_RE = re.compile(
+    r"(\[selected:|máy lạnh|may lanh|máy giặt|may giat|tủ lạnh|tu lanh|"
+    r"lọc nước|loc nuoc|bình nóng lạnh|binh nong lanh|bảo trì|bao tri|"
+    r"bảo dưỡng|bao duong|bảo hành|bao hanh|sửa chữa|sua chua|"
+    r"đặt lịch|dat lich|thiết bị|thiet bi|đơn hàng|don hang|dịch vụ|dich vu)",
+    re.IGNORECASE,
 )
 PRIVACY_REFUSAL_REPLY = (
     "Mình không thể truy cập thông tin tài khoản hoặc đơn hàng "

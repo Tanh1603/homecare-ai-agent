@@ -37,7 +37,7 @@ _ALLOWED_TELEMETRY_KEYS = {
     "retry_count",
 }
 T = TypeVar("T")
-MAX_AI_IMAGES_PER_TURN = 3
+MAX_AI_IMAGES_PER_TURN = 10
 
 
 class TurnAttachment(BaseModel):
