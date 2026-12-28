@@ -53,7 +53,9 @@ class TurnAttachment(BaseModel):
     def validate_url(self) -> "TurnAttachment":
         trimmed = self.url.strip()
         if not (
-            trimmed.startswith(("https://", "http://", "/api/v1/media/", "/api/gateway/media/"))
+            trimmed.startswith(
+                ("https://", "http://", "/api/v1/media/", "/api/gateway/media/")
+            )
         ):
             raise ValueError("attachment url must be an HTTP(S) or HomeCare media URL")
         self.url = trimmed

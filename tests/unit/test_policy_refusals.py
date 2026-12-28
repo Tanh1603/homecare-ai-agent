@@ -19,7 +19,9 @@ from homecare_ai.tools.references import ReferenceRegistry
 
 
 @pytest.mark.asyncio
-async def test_prompt_injection_and_cross_user_privacy_return_200_refusal_not_failed() -> None:
+async def test_prompt_injection_and_cross_user_privacy_return_200_refusal_not_failed() -> (
+    None
+):
     settings = Settings(llm_provider="ollama", llm_model="test")
 
     async def _empty_transport(request: httpx.Request) -> httpx.Response:

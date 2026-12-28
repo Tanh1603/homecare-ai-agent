@@ -4,15 +4,16 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic import ValidationError
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
 from homecare_ai.conversation.repository import Base, ConversationStore
 from homecare_ai.conversation.schemas import (
     MAX_AI_IMAGES_PER_TURN,
     TurnAttachment,
     TurnInput,
 )
-from pydantic import ValidationError
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
 
 def _make_store(tmp_path: Path) -> ConversationStore:
@@ -67,7 +68,9 @@ def test_conversation_auto_title_pin_rename_search_delete_and_attachments(
             )
         ],
     )
-    status, claimed = store.enqueue_run("cust-1", UUID(c1.id), turn_in, {"pending": True})
+    status, claimed = store.enqueue_run(
+        "cust-1", UUID(c1.id), turn_in, {"pending": True}
+    )
     assert status.value == "CLAIMED"
     assert claimed is not None
     assert claimed.attachments and claimed.attachments[0]["media_id"] == "abc-123"
