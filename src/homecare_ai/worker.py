@@ -35,6 +35,89 @@ from homecare_ai.tools.references import ReferenceRegistry
 
 logger = logging.getLogger(__name__)
 ReplyWriter = Callable[[str], AsyncIterator[str]]
+_ALLOWED_IMAGE_MIMES = frozenset({"image/jpeg", "image/png", "image/webp"})
+
+
+async def _resolve_handoff_images(
+    *,
+    settings: Settings,
+    gateway_http: httpx.AsyncClient,
+    access_token: str,
+    attachment_media_ids: tuple[str, ...],
+    fallback_image: tuple[bytes, str] | None,
+) -> list[tuple[bytes, str]]:
+    """Fetch private/public media attachments via authorized read-url without stuffing bytes into Redis."""
+    resolved: list[tuple[bytes, str]] = []
+    if attachment_media_ids:
+        headers: dict[str, str] = {"Authorization": f"Bearer {access_token}"}
+        if settings.ai_gateway_secret is not None:
+            secret = settings.ai_gateway_secret.get_secret_value().strip()
+            if secret:
+                headers["X-HomeCare-Gateway-Secret"] = secret
+        for media_id in attachment_media_ids[: settings.ai_max_images_per_turn]:
+            try:
+                meta_res = await gateway_http.get(
+                    f"/api/v1/media/{media_id}/read-url",
+                    headers=headers,
+                    timeout=min(10.0, settings.ai_gateway_timeout_seconds),
+                )
+                if meta_res.status_code != 200:
+                    logger.warning(
+                        "Failed to resolve read-url for media_id=%s status=%s",
+                        media_id,
+                        meta_res.status_code,
+                    )
+                    continue
+                body = meta_res.json()
+                data = body.get("data") if isinstance(body, dict) else None
+                read_url = (
+                    data.get("readUrl") or data.get("url")
+                    if isinstance(data, dict)
+                    else None
+                )
+                if not isinstance(read_url, str) or not read_url.strip():
+                    continue
+                read_url = read_url.strip()
+                if read_url.startswith("/"):
+                    img_res = await gateway_http.get(
+                        read_url,
+                        headers=headers,
+                        timeout=min(15.0, settings.ai_gateway_timeout_seconds),
+                    )
+                else:
+                    async with httpx.AsyncClient(
+                        timeout=min(15.0, settings.ai_gateway_timeout_seconds),
+                        follow_redirects=True,
+                    ) as ext_client:
+                        img_res = await ext_client.get(read_url)
+                if img_res.status_code != 200:
+                    continue
+                raw = img_res.content
+                if not raw or len(raw) > settings.ai_max_image_bytes:
+                    logger.warning(
+                        "Skipping oversized/empty media_id=%s bytes=%s",
+                        media_id,
+                        len(raw),
+                    )
+                    continue
+                raw_mime = (
+                    (img_res.headers.get("content-type") or "")
+                    .split(";", 1)[0]
+                    .strip()
+                    .lower()
+                )
+                if raw_mime not in _ALLOWED_IMAGE_MIMES:
+                    raw_mime = "image/jpeg"
+                resolved.append((raw, raw_mime))
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning(
+                    "Unable to fetch attachment media_id=%s error=%s",
+                    media_id,
+                    type(exc).__name__,
+                )
+    if not resolved and fallback_image is not None:
+        resolved.append(fallback_image)
+    return resolved
 
 
 async def _prepare_pending_run(
@@ -120,6 +203,13 @@ async def _prepare_pending_run(
     )
 
     cid = correlation_id if isinstance(correlation_id, str) else None
+    resolved_images = await _resolve_handoff_images(
+        settings=settings,
+        gateway_http=gateway_http,
+        access_token=handoff.access_token,
+        attachment_media_ids=handoff.attachment_media_ids,
+        fallback_image=handoff.image_content,
+    )
     with correlation_scope(cid):
         result = await run_turn(
             settings,
@@ -131,7 +221,8 @@ async def _prepare_pending_run(
             ),
             agent=agent,
             prior_usage=prior_usage,
-            image_content=handoff.image_content,
+            image_content=resolved_images[0] if resolved_images else None,
+            images=resolved_images,
         )
         if pending_status_tasks:
             await asyncio.gather(*pending_status_tasks, return_exceptions=True)
