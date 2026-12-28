@@ -348,7 +348,7 @@ async def test_seven_thesis_queries_grounded_evidence_accuracy() -> None:
             ReplyPlan(kind="answer", evidence_refs=[q5["evidence_ref"]]), deps.evidence
         )
         assert "COD" in r5.text
-        assert "UNPAID" in r5.text
+        assert "Chưa thanh toán" in r5.text
 
         # Q6: Yêu cầu trả hàng và hoàn tiền của tôi đang ở trạng thái nào?
         q6 = json.loads(await list_order_returns(ctx, order_ref))

@@ -26,6 +26,7 @@ from homecare_ai.agents.runtime import (
     ARCHITECTURE_ID,
     TurnResult,
     build_agent,
+    compact_history_messages,
     run_turn,
 )
 from homecare_ai.clients.homecare.errors import ReadStatus
@@ -244,13 +245,8 @@ class ConversationService:
         history = await asyncio.to_thread(
             self._store.history, owner_id, conversation_id, 8
         )
-        prior_usage = await asyncio.to_thread(
-            self._store.sum_usage,
-            owner_id,
-            conversation_id,
-            conversation.active_task_id,
-        )
-        reads.prior_usage = dict(prior_usage)
+        # Per-turn budget: do not starve multi-turn conversations across prior turns.
+        reads.prior_usage = {}
         reads.conversation_id = str(conversation_id)
         reads.run_id = str(turn.message_id)
         result = await run_turn(
@@ -258,9 +254,11 @@ class ConversationService:
             self._model,
             reads,
             model_prompt,
-            ModelMessagesTypeAdapter.validate_python(history or []),
+            ModelMessagesTypeAdapter.validate_python(
+                compact_history_messages(history or [])
+            ),
             agent=self._get_agent(),
-            prior_usage=prior_usage,
+            prior_usage={},
             image_content=image_content,
         )
         if result.failed or result.plan is None:
@@ -361,10 +359,8 @@ class ConversationService:
         history = await asyncio.to_thread(
             self._store.history, owner_id, conversation_id, 8
         )
-        prior_usage = await asyncio.to_thread(
-            self._store.sum_usage, owner_id, conversation_id, claimed.task_id
-        )
-        reads.prior_usage = dict(prior_usage)
+        # Per-turn budget: do not starve multi-turn conversations across prior turns.
+        reads.prior_usage = {}
         reads.conversation_id = str(conversation_id)
         reads.run_id = str(claimed.id)
         try:
@@ -373,9 +369,11 @@ class ConversationService:
                 self._model,
                 reads,
                 model_prompt,
-                ModelMessagesTypeAdapter.validate_python(history or []),
+                ModelMessagesTypeAdapter.validate_python(
+                compact_history_messages(history or [])
+            ),
                 agent=self._get_agent(),
-                prior_usage=prior_usage,
+                prior_usage={},
                 image_content=image_content,
             )
         except Exception as exc:  # noqa: BLE001 - release claim and keep partial telemetry

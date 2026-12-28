@@ -525,7 +525,15 @@ class ConversationStore:
                 or row.cancel_requested
             )
 
-    def stop_run(self, run_id: UUID, worker_id: str, *, cancelled: bool) -> bool:
+    def stop_run(
+        self,
+        run_id: UUID,
+        worker_id: str,
+        *,
+        cancelled: bool,
+        error_reply: str | None = None,
+        error_code: str | None = None,
+    ) -> bool:
         with self._sessions.begin() as session:
             row = session.scalar(
                 select(TurnRow)
@@ -535,11 +543,18 @@ class ConversationStore:
             if row is None or row.status not in {"RUNNING", "STREAMING"}:
                 return False
             now = datetime.now(UTC)
-            row.status = "CANCELLED" if cancelled or row.cancel_requested else "FAILED"
+            is_cancelled = cancelled or row.cancel_requested
+            row.status = "CANCELLED" if is_cancelled else "FAILED"
             row.completed_at = now
             row.lease_until = None
             row.prepared_context = None
-            row.reply = None
+            row.reply = (
+                bound_reply(error_reply)
+                if not is_cancelled and isinstance(error_reply, str) and error_reply.strip()
+                else None
+            )
+            if not is_cancelled and isinstance(error_code, str) and error_code:
+                row.usage = {**(row.usage or {}), "error_code": error_code}
             conversation = session.get(ConversationRow, row.conversation_id)
             if conversation is not None and conversation.version == row.version:
                 conversation.busy = False
@@ -869,6 +884,14 @@ class ConversationStore:
             ).all()
             messages: list[dict[str, Any]] = []
             for row in reversed(rows):
+                meta_kind = (
+                    row.reply_meta.get("kind")
+                    if isinstance(row.reply_meta, dict)
+                    else None
+                )
+                if meta_kind == "safety_escalation":
+                    # Do not carry prior emergency hazard turns into later unrelated turns.
+                    continue
                 if row.message_history:
                     messages.extend(row.message_history)
             return messages
