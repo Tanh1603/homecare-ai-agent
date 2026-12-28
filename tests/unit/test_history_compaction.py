@@ -53,13 +53,18 @@ def test_compact_history_strips_tool_payloads_and_caps_recent_turns() -> None:
                 {
                     "kind": "response",
                     "parts": [
-                        {"part_kind": "text", "content": f"Assistant reply {idx} " + ("x" * 2000)}
+                        {
+                            "part_kind": "text",
+                            "content": f"Assistant reply {idx} " + ("x" * 2000),
+                        }
                     ],
                 },
             ]
         )
 
-    compacted = compact_history_messages(raw_history, max_turns=6, max_chars_per_part=300)
+    compacted = compact_history_messages(
+        raw_history, max_turns=6, max_chars_per_part=300
+    )
     assert len(compacted) == 12  # 6 user + 6 assistant messages
     # Must validate cleanly with Pydantic AI ModelMessagesTypeAdapter
     validated = ModelMessagesTypeAdapter.validate_python(compacted)

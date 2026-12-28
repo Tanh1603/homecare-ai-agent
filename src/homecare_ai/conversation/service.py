@@ -100,9 +100,7 @@ class ConversationService:
     async def list_conversations(
         self, owner_id: str, limit: int = 20, *, q: str | None = None
     ) -> list[ConversationView]:
-        rows = await asyncio.to_thread(
-            self._store.list_by_owner, owner_id, limit, q=q
-        )
+        rows = await asyncio.to_thread(self._store.list_by_owner, owner_id, limit, q=q)
         ids = [row.id for row in rows]
         previews, active_runs = await asyncio.to_thread(
             self._store.conversation_metadata, owner_id, ids
@@ -142,9 +140,7 @@ class ConversationService:
             active_run_id=active_runs.get(row.id),
         )
 
-    async def delete_conversation(
-        self, owner_id: str, conversation_id: UUID
-    ) -> bool:
+    async def delete_conversation(self, owner_id: str, conversation_id: UUID) -> bool:
         return await asyncio.to_thread(
             self._store.delete_conversation, owner_id, conversation_id
         )
@@ -407,8 +403,8 @@ class ConversationService:
                 reads,
                 model_prompt,
                 ModelMessagesTypeAdapter.validate_python(
-                compact_history_messages(history or [])
-            ),
+                    compact_history_messages(history or [])
+                ),
                 agent=self._get_agent(),
                 prior_usage={},
                 image_content=image_content,

@@ -6,21 +6,21 @@ from __future__ import annotations
 import pytest
 
 from homecare_ai.agents.outputs import (
+    _SAFETY_ESCALATION_TEXT,
     DiagnosticAssessment,
     ReplyPlan,
-    _SAFETY_ESCALATION_TEXT,
     build_diagnostic_block,
     render_reply,
 )
-from homecare_ai.tools.evidence import ReadResult
+from homecare_ai.tools.evidence import ReadResult, ReadStatus
 
 
 def _sample_service_evidence() -> dict[str, ReadResult]:
     return {
         "ev-svc-1": ReadResult(
             operation="eligible_services",
-            status="OK",
-            items=[
+            status=ReadStatus.OK,
+            items=(
                 {
                     "title": "Khảo sát & sửa chữa máy giặt",
                     "providerName": "Điện Lạnh Gia Đình Sài Gòn",
@@ -29,13 +29,15 @@ def _sample_service_evidence() -> dict[str, ReadResult]:
                     "inspectionFeePolicy": "CREDIT_FULL",
                     "ratingAvg": 4.8,
                     "reviewCount": 24,
-                }
-            ],
+                },
+            ),
         )
     }
 
 
-def test_hazard_with_cost_guidance_and_survey_evidence_does_not_drop_cost_or_repeat_warning() -> None:
+def test_hazard_with_cost_guidance_and_survey_evidence_does_not_drop_cost_or_repeat_warning() -> (
+    None
+):
     plan = ReplyPlan(
         kind="answer",
         evidence_refs=["ev-svc-1"],
@@ -67,10 +69,12 @@ def test_hazard_with_cost_guidance_and_survey_evidence_does_not_drop_cost_or_rep
     assert reply.evidence_refs == ["ev-svc-1"]
     assert "Khảo sát & sửa chữa máy giặt" in reply.text
 
-    # Diagnostic card does NOT duplicate the full _SAFETY_ESCALATION_TEXT
+    # Diagnostic card deterministically overrides recommended_next_step on hazard so unsafe DIY text can never leak
+    assert plan.diagnostic_assessment is not None
     card = build_diagnostic_block(plan.diagnostic_assessment)
+    assert card is not None
     assert card["safety_status"] == "hazard"
-    assert _SAFETY_ESCALATION_TEXT not in (card["recommended_next_step"] or "")
+    assert card["recommended_next_step"] == _SAFETY_ESCALATION_TEXT
 
 
 def test_guidance_note_rejects_fabricated_prices_and_slot_claims() -> None:
@@ -86,35 +90,40 @@ def test_device_history_warranty_and_repair_vs_replace_answer_with_evidence() ->
     evidence = {
         "ev-war-1": ReadResult(
             operation="warranties",
-            status="OK",
-            items=[
+            status=ReadStatus.OK,
+            items=(
                 {
                     "warrantyType": "SERVICE_WORKMANSHIP",
                     "issuer": "PROVIDER",
                     "status": "ACTIVE",
                     "startsOn": "2026-11-15",
                     "endsOn": "2027-02-15",
-                }
-            ],
+                },
+            ),
         ),
         "ev-care-1": ReadResult(
             operation="care_history",
-            status="OK",
-            items=[
+            status=ReadStatus.OK,
+            items=(
                 {
                     "eventType": "REPAIR",
                     "title": "Nạp gas và vệ sinh dàn lạnh máy lạnh phòng ngủ",
                     "occurredAt": "2026-11-15",
-                }
-            ],
+                },
+            ),
         ),
     }
     plan = ReplyPlan(
         kind="answer",
         evidence_refs=["ev-war-1", "ev-care-1"],
         diagnostic_assessment=DiagnosticAssessment(
-            observations=["Máy lạnh phòng ngủ tái diễn tình trạng không lạnh sau khi vừa sửa"],
-            possible_causes=["Rò rỉ gas tại mối nối", "Tắc ống thoát hoặc bẩn dàn lạnh"],
+            observations=[
+                "Máy lạnh phòng ngủ tái diễn tình trạng không lạnh sau khi vừa sửa"
+            ],
+            possible_causes=[
+                "Rò rỉ gas tại mối nối",
+                "Tắc ống thoát hoặc bẩn dàn lạnh",
+            ],
             uncertainty="medium",
             safety_status="needs_professional_inspection",
             recommended_next_step="Kiểm tra quyền bảo hành thi công trước khi đặt dịch vụ sửa mới.",

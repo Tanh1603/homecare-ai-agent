@@ -301,7 +301,11 @@ class ConversationStore:
             if row is None:
                 return None
             if update_title:
-                cleaned = title.strip()[:120] if isinstance(title, str) and title.strip() else None
+                cleaned = (
+                    title.strip()[:120]
+                    if isinstance(title, str) and title.strip()
+                    else None
+                )
                 row.title = cleaned
             if pinned is not None:
                 row.pinned = bool(pinned)
@@ -330,9 +334,7 @@ class ConversationStore:
                 session.execute(
                     delete(RunOutboxRow).where(RunOutboxRow.run_id.in_(turn_ids))
                 )
-                session.execute(
-                    delete(TurnRow).where(TurnRow.conversation_id == row)
-                )
+                session.execute(delete(TurnRow).where(TurnRow.conversation_id == row))
             session.execute(
                 delete(ConversationRow).where(
                     ConversationRow.id == row,
@@ -639,7 +641,9 @@ class ConversationStore:
             row.prepared_context = None
             row.reply = (
                 bound_reply(error_reply)
-                if not is_cancelled and isinstance(error_reply, str) and error_reply.strip()
+                if not is_cancelled
+                and isinstance(error_reply, str)
+                and error_reply.strip()
                 else None
             )
             if not is_cancelled and isinstance(error_code, str) and error_code:

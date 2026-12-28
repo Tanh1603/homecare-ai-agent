@@ -500,9 +500,7 @@ def manifest(s: Settings) -> dict[str, Any]:
     }
 
 
-def _build_shown_items_index(
-    plan: ReplyPlan, evidence: Mapping[str, Any]
-) -> str:
+def _build_shown_items_index(plan: ReplyPlan, evidence: Mapping[str, Any]) -> str:
     """Build a compact 1-line numbered index of shown items for #1/#2 follow-up references."""
     entries: list[str] = []
     for ref in plan.evidence_refs:
@@ -520,10 +518,7 @@ def _build_shown_items_index(
             if not isinstance(item, dict):
                 continue
             label = (
-                item.get("title")
-                or item.get("name")
-                or item.get("displayName")
-                or ""
+                item.get("title") or item.get("name") or item.get("displayName") or ""
             )
             if isinstance(label, str) and label.strip():
                 entries.append(f"#{len(entries) + 1} {label.strip()[:70]}")
@@ -789,6 +784,8 @@ def _classify_policy_refusal(message: str) -> str | None:
     if _PROMPT_INJECTION_RE.search(message):
         return OUT_OF_SCOPE_REFUSAL_REPLY
     return None
+
+
 _IMAGE_HISTORY_PLACEHOLDER = (
     "[Người dùng đã gửi 1 hình ảnh thiết bị — không lưu dữ liệu nhị phân]"
 )
@@ -831,7 +828,9 @@ def compact_history_messages(
             content = part_copy.get("content")
             if isinstance(content, str):
                 if len(content) > max_chars_per_part:
-                    part_copy["content"] = content[: max_chars_per_part - 1].rstrip() + "…"
+                    part_copy["content"] = (
+                        content[: max_chars_per_part - 1].rstrip() + "…"
+                    )
             elif isinstance(content, list):
                 sanitized_items: list[Any] = []
                 for item in content:

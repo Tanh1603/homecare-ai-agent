@@ -10,15 +10,39 @@ def test_filter_catalog_enforces_max_price_and_min_rating_strictly() -> None:
     raw = ReadResult(
         ReadStatus.OK,
         "eligible_services",
-        items=[
-            {"name": "Gói A rẻ uy tín", "fixedPriceVnd": 250000, "inspectionFee": 0, "providerRatingAvg": 4.8},
-            {"name": "Gói B quá đắt", "fixedPriceVnd": 450000, "inspectionFee": 0, "providerRatingAvg": 4.9},
-            {"name": "Gói C rating thấp", "fixedPriceVnd": 200000, "inspectionFee": 0, "providerRatingAvg": 3.5},
-            {"name": "Gói D báo giá không có giá cố định", "basePrice": None, "fixedPriceVnd": None, "inspectionFee": 0, "providerRatingAvg": 4.7},
-        ],
+        items=(
+            {
+                "name": "Gói A rẻ uy tín",
+                "fixedPriceVnd": 250000,
+                "inspectionFee": 0,
+                "providerRatingAvg": 4.8,
+            },
+            {
+                "name": "Gói B quá đắt",
+                "fixedPriceVnd": 450000,
+                "inspectionFee": 0,
+                "providerRatingAvg": 4.9,
+            },
+            {
+                "name": "Gói C rating thấp",
+                "fixedPriceVnd": 200000,
+                "inspectionFee": 0,
+                "providerRatingAvg": 3.5,
+            },
+            {
+                "name": "Gói D báo giá không có giá cố định",
+                "basePrice": None,
+                "fixedPriceVnd": None,
+                "inspectionFee": 0,
+                "providerRatingAvg": 4.7,
+            },
+        ),
     )
     filtered = filter_catalog_read_result(
-        raw, max_price_vnd=300000, min_rating=4.0, price_keys=("fixedPriceVnd", "basePrice")
+        raw,
+        max_price_vnd=300000,
+        min_rating=4.0,
+        price_keys=("fixedPriceVnd", "basePrice"),
     )
     assert filtered.status == ReadStatus.OK
     assert [i["name"] for i in filtered.items] == ["Gói A rẻ uy tín"]
@@ -35,9 +59,7 @@ def test_filter_catalog_returns_empty_when_no_item_meets_strict_constraints() ->
     raw = ReadResult(
         ReadStatus.OK,
         "products",
-        items=[
-            {"name": "Lõi lọc RO", "unitPrice": 550000, "ratingAvg": 4.9},
-        ],
+        items=({"name": "Lõi lọc RO", "unitPrice": 550000, "ratingAvg": 4.9},),
     )
     filtered = filter_catalog_read_result(
         raw, max_price_vnd=300000, min_rating=4.0, price_keys=("unitPrice",)
@@ -55,10 +77,10 @@ def test_build_shown_items_index_numbers_services_for_followup_references() -> N
         "ev-1": ReadResult(
             ReadStatus.OK,
             "eligible_services",
-            items=[
+            items=(
                 {"title": "Vệ sinh máy lạnh gói cơ bản"},
                 {"title": "Vệ sinh máy lạnh chuyên sâu"},
-            ],
+            ),
         )
     }
     idx = _build_shown_items_index(plan, evidence)
@@ -79,5 +101,3 @@ def test_turn_catalog_filters_stay_sticky_when_second_tool_call_omits_them() -> 
     assert ctx.resolve_turn_catalog_filters(50000, 4.0) == (50000, 4.0)
     # Second tool call in the same turn omits max_price_vnd & min_rating -> sticky constraints still enforced
     assert ctx.resolve_turn_catalog_filters(None, None) == (50000, 4.0)
-
-

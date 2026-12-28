@@ -232,7 +232,7 @@ def filter_catalog_read_result(
     return ReadResult(
         ReadStatus.OK,
         result.operation,
-        items=filtered,
+        items=tuple(filtered),
         page=result.page,
         total_pages=result.total_pages,
         truncated=result.truncated,

@@ -531,12 +531,9 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
     # Deterministic safety policy: hazard ALWAYS enforces safety_escalation kind and
     # prepends the safety warning ONCE, while still allowing grounded guidance (e.g.,
     # cost factors, repair-vs-replace trade-offs) and verified survey/service evidence.
-    is_hazard = (
-        plan.kind == "safety_escalation"
-        or (
-            plan.diagnostic_assessment is not None
-            and plan.diagnostic_assessment.safety_status == "hazard"
-        )
+    is_hazard = plan.kind == "safety_escalation" or (
+        plan.diagnostic_assessment is not None
+        and plan.diagnostic_assessment.safety_status == "hazard"
     )
     if is_hazard:
         hazard_blocks: list[str] = [_SAFETY_ESCALATION_TEXT]
@@ -1344,16 +1341,6 @@ def build_diagnostic_block(
             for rec in list(verified_web_sources.values())[:3]:
                 _append_record(rec)
 
-    next_step_raw = _str_or_none(assessment.recommended_next_step)
-    if is_hazard:
-        recommended_next = (
-            next_step_raw
-            if next_step_raw and _SAFETY_ESCALATION_TEXT not in next_step_raw
-            else "Ngắt nguồn điện nếu an toàn và đặt lịch kỹ thuật viên chuyên môn khảo sát."
-        )
-    else:
-        recommended_next = next_step_raw
-
     return {
         "type": "diagnostic_card",
         "title": "Cảnh báo an toàn thiết bị"
@@ -1364,6 +1351,10 @@ def build_diagnostic_block(
         "uncertainty": assessment.uncertainty,
         "safety_status": "hazard" if is_hazard else assessment.safety_status,
         "missing_information": missing,
-        "recommended_next_step": recommended_next,
+        "recommended_next_step": (
+            _SAFETY_ESCALATION_TEXT
+            if is_hazard
+            else _str_or_none(assessment.recommended_next_step)
+        ),
         "sources": verified_sources,
     }
