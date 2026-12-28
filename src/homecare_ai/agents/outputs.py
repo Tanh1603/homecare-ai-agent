@@ -91,6 +91,8 @@ class ReplyPlan(BaseModel):
     presentation_intent: PresentationIntent | None = None
     proposed_action: ProposedMaintenanceAction | None = None
     diagnostic_assessment: DiagnosticAssessment | None = None
+    guidance_note: str | None = Field(default=None, max_length=700)
+    context_summary: str | None = Field(default=None, max_length=240)
 
 
 class Reply(BaseModel):
@@ -321,20 +323,23 @@ def _format_service_row(row: dict[str, object]) -> str | None:
     elif base is not None:
         parts.append(f"Giá tham khảo từ {_format_vnd(base)}")
     fee = _int_or_none(row.get("inspectionFee"))
-    if fee is not None:
-        parts.append(f"Phí kiểm tra: {_format_vnd(fee)}")
     fee_policy = _str_or_none(row.get("inspectionFeePolicy"))
-    if fee_policy:
-        policy_labels = {
-            "NO_FEE": "Miễn phí khảo sát",
-            "FREE": "Miễn phí khảo sát",
-            "CREDIT_FULL": "Khấu trừ 100% vào tổng chi phí khi thi công",
-            "DEDUCTED_FROM_TOTAL": "Khấu trừ 100% vào tổng chi phí khi thi công",
-            "WAIVED_ON_PROCEED": "Miễn phí khảo sát khi đồng ý thi công",
-            "NON_CREDITABLE": "Không khấu trừ vào chi phí thi công",
-        }
-        fee_policy_vi = policy_labels.get(fee_policy.upper(), fee_policy)
-        parts.append(f"Chính sách phí kiểm tra: {fee_policy_vi}")
+    policy_upper = fee_policy.upper() if fee_policy else ""
+    is_no_fee = policy_upper in {"NO_FEE", "FREE"}
+    if is_no_fee:
+        parts.append("Phí khảo sát: Miễn phí khảo sát")
+    else:
+        if fee is not None and fee > 0:
+            parts.append(f"Phí kiểm tra: {_format_vnd(fee)}")
+        if fee_policy:
+            policy_labels = {
+                "CREDIT_FULL": "Khấu trừ 100% vào tổng chi phí khi thi công",
+                "DEDUCTED_FROM_TOTAL": "Khấu trừ 100% vào tổng chi phí khi thi công",
+                "WAIVED_ON_PROCEED": "Miễn phí khảo sát khi đồng ý thi công",
+                "NON_CREDITABLE": "Không khấu trừ vào chi phí thi công",
+            }
+            fee_policy_vi = policy_labels.get(policy_upper, fee_policy)
+            parts.append(f"Chính sách phí kiểm tra: {fee_policy_vi}")
     fee_warning = _str_or_none(row.get("inspectionFeeWarning"))
     if fee_warning:
         parts.append(f"Lưu ý phí kiểm tra: {fee_warning}")
@@ -451,6 +456,14 @@ _UNVERIFIED_DIAGNOSTIC_CLAIM_RE = re.compile(
 )
 
 
+def _assert_no_unverified_business_claims(texts: list[str]) -> None:
+    for item in texts:
+        if _UNVERIFIED_DIAGNOSTIC_CLAIM_RE.search(item):
+            raise ValueError(
+                "Diagnostic assessment cannot assert unverified prices, warranty approvals, or slot availability"
+            )
+
+
 def _assert_diagnostic_no_unverified_business_claims(
     assessment: DiagnosticAssessment,
 ) -> None:
@@ -464,31 +477,88 @@ def _assert_diagnostic_no_unverified_business_claims(
             else []
         ),
     ]
-    for item in texts:
-        if _UNVERIFIED_DIAGNOSTIC_CLAIM_RE.search(item):
-            raise ValueError(
-                "Diagnostic assessment cannot assert unverified prices, warranty approvals, or slot availability"
+    _assert_no_unverified_business_claims(texts)
+
+
+def _render_evidence_blocks(
+    refs: list[str], evidence: dict[str, ReadResult]
+) -> tuple[list[str], bool]:
+    blocks: list[str] = []
+    has_actionable_catalog = False
+    for ref in refs:
+        record = evidence[ref]
+        lines = [LABELS[record.operation]]
+        if record.status != "OK":
+            lines.append(ERRORS[record.status])
+        else:
+            if (
+                record.operation in {"services", "eligible_services", "products"}
+                and record.items
+            ):
+                has_actionable_catalog = True
+            for row in record.items:
+                rendered = _format_natural_row(record.operation, row)
+                if rendered:
+                    lines.append(f"• {rendered}")
+        if record.page is not None:
+            lines.append(f"Trang {record.page}/{record.total_pages}.")
+        if record.truncated:
+            lines.append("Đã giới hạn phần hiển thị ở 20 mục đầu của trang.")
+        if record.operation == "warranties":
+            lines.append(
+                "Hồ sơ bảo hành không đồng nghĩa yêu cầu bảo hành đã được chấp nhận."
             )
+        blocks.append("\n".join(lines))
+    return blocks, has_actionable_catalog
 
 
 def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
     refs = plan.evidence_refs
     if len(set(refs)) != len(refs) or any(ref not in evidence for ref in refs):
         raise ValueError("Invalid evidence references")
-    # Deterministic safety policy: hazard ALWAYS overrides LLM reply_kind.
-    if (
-        plan.diagnostic_assessment is not None
-        and plan.diagnostic_assessment.safety_status == "hazard"
-    ):
+    clean_guidance = (plan.guidance_note or "").strip() or None
+    has_verified_catalog_evidence = any(
+        evidence[ref].status == "OK"
+        and evidence[ref].operation in {"services", "eligible_services", "products"}
+        and bool(evidence[ref].items)
+        for ref in refs
+    )
+    if clean_guidance is not None and not has_verified_catalog_evidence:
+        _assert_no_unverified_business_claims([clean_guidance])
+    if plan.diagnostic_assessment is not None:
+        _assert_diagnostic_no_unverified_business_claims(plan.diagnostic_assessment)
+
+    # Deterministic safety policy: hazard ALWAYS enforces safety_escalation kind and
+    # prepends the safety warning ONCE, while still allowing grounded guidance (e.g.,
+    # cost factors, repair-vs-replace trade-offs) and verified survey/service evidence.
+    is_hazard = (
+        plan.kind == "safety_escalation"
+        or (
+            plan.diagnostic_assessment is not None
+            and plan.diagnostic_assessment.safety_status == "hazard"
+        )
+    )
+    if is_hazard:
+        hazard_blocks: list[str] = [_SAFETY_ESCALATION_TEXT]
+        if clean_guidance and _SAFETY_ESCALATION_TEXT not in clean_guidance:
+            hazard_blocks.append(clean_guidance)
+        valid_refs = [
+            ref for ref in refs if evidence[ref].status == "OK" and evidence[ref].items
+        ]
+        if valid_refs:
+            ev_blocks, has_catalog = _render_evidence_blocks(valid_refs, evidence)
+            hazard_blocks.extend(ev_blocks)
+            if has_catalog:
+                hazard_blocks.append(
+                    "Bạn có thể mở thẻ dịch vụ bên dưới để xem phí khảo sát hoặc đặt kỹ thuật viên kiểm tra."
+                )
         return Reply(
             kind="safety_escalation",
-            text=_SAFETY_ESCALATION_TEXT,
+            text="\n\n".join(hazard_blocks),
+            evidence_refs=valid_refs,
             presentation_intent=plan.presentation_intent,
         )
-    # Single centralized grounding check for non-hazard diagnostic_assessment across ALL
-    # branches (no evidence, invalid evidence, and valid evidence-backed answers).
-    if plan.diagnostic_assessment is not None and plan.kind != "safety_escalation":
-        _assert_diagnostic_no_unverified_business_claims(plan.diagnostic_assessment)
+
     fields = list(dict.fromkeys(plan.requested_fields))
     if plan.requested_field is not None and plan.requested_field not in fields:
         fields.append(plan.requested_field)
@@ -506,20 +576,16 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
         )
     if fields:
         raise ValueError("Unexpected requested field")
-    if plan.kind == "safety_escalation":
-        if refs:
-            raise ValueError("Unexpected evidence")
-        return Reply(
-            kind=plan.kind,
-            text=_SAFETY_ESCALATION_TEXT,
-            presentation_intent=plan.presentation_intent,
-        )
     if plan.kind == "abstention":
         if refs:
             raise ValueError("Unexpected evidence")
         return Reply(
             kind=plan.kind,
-            text="Mình chưa đủ thông tin xác thực để kết luận hoặc tư vấn tiếp.",
+            text=(
+                "Mình chỉ hỗ trợ các dịch vụ và đơn hàng của HomeCare "
+                "(sửa chữa, vệ sinh, bảo dưỡng thiết bị gia đình). "
+                "Bạn cần hỗ trợ vấn đề nào trong nhà không?"
+            ),
             presentation_intent=plan.presentation_intent,
         )
     if plan.kind == "unavailable":
@@ -536,18 +602,30 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
         else None
     )
     if not refs:
-        if (
-            plan.kind == "answer"
-            and plan.diagnostic_assessment is not None
-            and diag_block is not None
+        if plan.kind == "answer" and (
+            (plan.diagnostic_assessment is not None and diag_block is not None)
+            or clean_guidance is not None
         ):
+            parts: list[str] = []
+            if plan.diagnostic_assessment is not None and diag_block is not None:
+                parts.append(_format_diagnostic_text(plan.diagnostic_assessment))
+            if clean_guidance is not None:
+                parts.append(clean_guidance)
             return Reply(
                 kind="answer",
-                text=_format_diagnostic_text(plan.diagnostic_assessment),
+                text="\n\n".join(parts),
                 presentation_intent=plan.presentation_intent or "next_step",
             )
         raise ValueError(f"{plan.kind} requires evidence")
     statuses = [evidence[ref].status for ref in refs]
+    if all(status == "INACCESSIBLE" for status in statuses):
+        return Reply(
+            kind="abstention",
+            text=(
+                "Mình không thể truy cập thông tin tài khoản hoặc đơn hàng "
+                "của người dùng khác để đảm bảo bảo mật."
+            ),
+        )
     if all(status in {"UNAVAILABLE", "REAUTH_REQUIRED"} for status in statuses):
         return Reply(
             kind="unavailable",
@@ -585,33 +663,12 @@ def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
     blocks: list[str] = []
     if plan.diagnostic_assessment is not None and diag_block is not None:
         blocks.append(_format_diagnostic_text(plan.diagnostic_assessment))
-    if plan.presentation_intent and plan.presentation_intent in _INTENT_LEAD_INS:
+    if clean_guidance is not None:
+        blocks.append(clean_guidance)
+    elif plan.presentation_intent and plan.presentation_intent in _INTENT_LEAD_INS:
         blocks.append(_INTENT_LEAD_INS[plan.presentation_intent])
-    has_actionable_catalog = False
-    for ref in refs:
-        record = evidence[ref]
-        lines = [LABELS[record.operation]]
-        if record.status != "OK":
-            lines.append(ERRORS[record.status])
-        else:
-            if (
-                record.operation in {"services", "eligible_services", "products"}
-                and record.items
-            ):
-                has_actionable_catalog = True
-            for row in record.items:
-                rendered = _format_natural_row(record.operation, row)
-                if rendered:
-                    lines.append(f"• {rendered}")
-        if record.page is not None:
-            lines.append(f"Trang {record.page}/{record.total_pages}.")
-        if record.truncated:
-            lines.append("Đã giới hạn phần hiển thị ở 20 mục đầu của trang.")
-        if record.operation == "warranties":
-            lines.append(
-                "Hồ sơ bảo hành không đồng nghĩa yêu cầu bảo hành đã được chấp nhận."
-            )
-        blocks.append("\n".join(lines))
+    ev_blocks, has_actionable_catalog = _render_evidence_blocks(refs, evidence)
+    blocks.extend(ev_blocks)
     if has_actionable_catalog or plan.presentation_intent == "next_step":
         blocks.append(
             "Bạn có thể mở thẻ bên dưới để xem chi tiết hoặc tiếp tục thao tác trực tiếp trên ứng dụng."
@@ -1283,6 +1340,20 @@ def build_diagnostic_block(
             if rec is not None:
                 _append_record(rec)
 
+        if not verified_sources and not is_hazard:
+            for rec in list(verified_web_sources.values())[:3]:
+                _append_record(rec)
+
+    next_step_raw = _str_or_none(assessment.recommended_next_step)
+    if is_hazard:
+        recommended_next = (
+            next_step_raw
+            if next_step_raw and _SAFETY_ESCALATION_TEXT not in next_step_raw
+            else "Ngắt nguồn điện nếu an toàn và đặt lịch kỹ thuật viên chuyên môn khảo sát."
+        )
+    else:
+        recommended_next = next_step_raw
+
     return {
         "type": "diagnostic_card",
         "title": "Cảnh báo an toàn thiết bị"
@@ -1293,10 +1364,6 @@ def build_diagnostic_block(
         "uncertainty": assessment.uncertainty,
         "safety_status": "hazard" if is_hazard else assessment.safety_status,
         "missing_information": missing,
-        "recommended_next_step": (
-            _SAFETY_ESCALATION_TEXT
-            if is_hazard
-            else _str_or_none(assessment.recommended_next_step)
-        ),
+        "recommended_next_step": recommended_next,
         "sources": verified_sources,
     }

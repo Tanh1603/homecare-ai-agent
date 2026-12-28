@@ -41,10 +41,12 @@ from homecare_ai.conversation.repository import (
 )
 from homecare_ai.conversation.schemas import (
     ConversationMessagesView,
+    ConversationUpdateInput,
     ConversationView,
     MessageTurnView,
     StudyTelemetryAck,
     StudyTelemetryEventInput,
+    TurnAttachment,
     TurnInput,
     TurnView,
     UiBlock,
@@ -96,9 +98,11 @@ class ConversationService:
         return StudyTelemetryAck(accepted=accepted)
 
     async def list_conversations(
-        self, owner_id: str, limit: int = 20
+        self, owner_id: str, limit: int = 20, *, q: str | None = None
     ) -> list[ConversationView]:
-        rows = await asyncio.to_thread(self._store.list_by_owner, owner_id, limit)
+        rows = await asyncio.to_thread(
+            self._store.list_by_owner, owner_id, limit, q=q
+        )
         ids = [row.id for row in rows]
         previews, active_runs = await asyncio.to_thread(
             self._store.conversation_metadata, owner_id, ids
@@ -111,6 +115,39 @@ class ConversationService:
             )
             for row in rows
         ]
+
+    async def update_conversation(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        patch: ConversationUpdateInput,
+    ) -> ConversationView | None:
+        fields = patch.model_fields_set
+        row = await asyncio.to_thread(
+            self._store.update_conversation,
+            owner_id,
+            conversation_id,
+            title=patch.title,
+            update_title="title" in fields,
+            pinned=patch.pinned if "pinned" in fields else None,
+        )
+        if row is None:
+            return None
+        previews, active_runs = await asyncio.to_thread(
+            self._store.conversation_metadata, owner_id, [row.id]
+        )
+        return _to_conversation_view(
+            row,
+            preview=previews.get(row.id),
+            active_run_id=active_runs.get(row.id),
+        )
+
+    async def delete_conversation(
+        self, owner_id: str, conversation_id: UUID
+    ) -> bool:
+        return await asyncio.to_thread(
+            self._store.delete_conversation, owner_id, conversation_id
+        )
 
     async def get_conversation(
         self, owner_id: str, conversation_id: UUID
@@ -599,6 +636,7 @@ def _to_message_turn_view(row: TurnRow) -> MessageTurnView:
         message_id=UUID(row.message_id),
         version=row.version,
         prompt=row.prompt,
+        attachments=_parse_attachments(row.attachments),
         reply=row.reply,
         reply_kind=reply_kind,
         requested_fields=requested_fields,
@@ -629,6 +667,21 @@ def _parse_ui_blocks(raw: Any) -> list[UiBlock]:
     return parsed
 
 
+def _parse_attachments(raw: Any) -> list[TurnAttachment]:
+    if not isinstance(raw, list):
+        return []
+    parsed: list[TurnAttachment] = []
+    for item in raw:
+        if isinstance(item, TurnAttachment):
+            parsed.append(item)
+        elif isinstance(item, dict):
+            try:
+                parsed.append(TurnAttachment.model_validate(item))
+            except ValidationError:
+                pass
+    return parsed
+
+
 def _to_conversation_view(
     row: ConversationRow,
     *,
@@ -639,6 +692,8 @@ def _to_conversation_view(
         id=UUID(row.id),
         version=row.version,
         busy=row.busy,
+        title=row.title,
+        pinned=bool(row.pinned),
         preview=preview,
         active_run_id=active_run_id,
         created_at=row.created_at,

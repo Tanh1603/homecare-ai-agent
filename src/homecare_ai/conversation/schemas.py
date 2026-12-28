@@ -37,6 +37,33 @@ _ALLOWED_TELEMETRY_KEYS = {
     "retry_count",
 }
 T = TypeVar("T")
+MAX_AI_IMAGES_PER_TURN = 3
+
+
+class TurnAttachment(BaseModel):
+    """Persisted media metadata for user-attached images in a conversation turn (no raw base64)."""
+
+    model_config = ConfigDict(extra="forbid")
+    url: str = Field(min_length=1, max_length=1000)
+    media_id: str | None = Field(default=None, max_length=64)
+    name: str | None = Field(default=None, max_length=160)
+    mime_type: Literal["image/jpeg", "image/png", "image/webp"] | None = None
+
+    @model_validator(mode="after")
+    def validate_url(self) -> "TurnAttachment":
+        trimmed = self.url.strip()
+        if not (
+            trimmed.startswith(("https://", "http://", "/api/v1/media/", "/api/gateway/media/"))
+        ):
+            raise ValueError("attachment url must be an HTTP(S) or HomeCare media URL")
+        self.url = trimmed
+        return self
+
+
+class ConversationUpdateInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str | None = Field(default=None, max_length=120)
+    pinned: bool | None = None
 
 
 class TurnInput(BaseModel):
@@ -54,6 +81,9 @@ class TurnInput(BaseModel):
     control_action: Literal["cancel", "edit"] | None = None
     image_base64: str | None = Field(default=None, max_length=7_000_000)
     image_mime_type: Literal["image/jpeg", "image/png", "image/webp"] | None = None
+    attachments: list[TurnAttachment] = Field(
+        default_factory=list, max_length=MAX_AI_IMAGES_PER_TURN
+    )
 
     @model_validator(mode="after")
     def validate_turn_variant(self) -> "TurnInput":
@@ -144,6 +174,8 @@ class ConversationView(BaseModel):
     id: UUID
     version: int
     busy: bool
+    title: str | None = None
+    pinned: bool = False
     preview: str | None = None
     active_run_id: UUID | None = None
     created_at: datetime | None = None
@@ -173,6 +205,7 @@ class MessageTurnView(BaseModel):
     message_id: UUID
     version: int
     prompt: str
+    attachments: list[TurnAttachment] = Field(default_factory=list)
     reply: str | None = None
     reply_kind: str | None = None
     requested_fields: list[str] = Field(default_factory=list)
