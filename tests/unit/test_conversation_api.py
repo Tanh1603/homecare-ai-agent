@@ -641,8 +641,9 @@ async def test_cumulative_budget_and_corrupt_condition_and_cd_modes() -> None:
             TurnInput(message_id=uuid4(), expected_version=1, message="Turn 2"),
             deps,
         )
-        assert second.status == "FAILED"
-        assert second.usage["error_type"] == "UsageLimitExceeded"
+        # Per-turn budget allows subsequent turns in the same conversation to complete cleanly
+        assert second.status == "COMPLETED"
+        assert second.usage["requests"] == 1
 
         # Legacy conversations with old condition column remain runnable under unified 1+3 runtime
         from homecare_ai.conversation.repository import ConversationRow
@@ -840,9 +841,8 @@ def test_multiturn_selection_reuses_persisted_refs_and_rejects_unknown_ref(
         model=FunctionModel(scripted),
         jwt_verifier=None,
     )
-    from jwt.algorithms import ECAlgorithm
-
     from homecare_ai.auth import SupabaseJwtVerifier
+    from jwt.algorithms import ECAlgorithm
 
     jwk = ECAlgorithm.to_jwk(private_key.public_key(), as_dict=True)
     jwk.update({"kid": KID, "alg": "ES256", "use": "sig"})

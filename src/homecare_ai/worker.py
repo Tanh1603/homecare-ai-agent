@@ -16,7 +16,12 @@ from redis.asyncio import Redis
 from homecare_ai.agents.context import HomeCareContext
 from homecare_ai.agents.model import create_model
 from homecare_ai.agents.outputs import ReplyPlan
-from homecare_ai.agents.runtime import build_agent, run_turn
+from homecare_ai.agents.runtime import (
+    CONVERSATION_TOO_LONG_REPLY,
+    build_agent,
+    compact_history_messages,
+    run_turn,
+)
 from homecare_ai.agents.streaming_reply import stream_direct_verified_reply
 from homecare_ai.clients.homecare import ConfirmedArea, HomeCareClient, HomeCareClients
 from homecare_ai.config import Settings, get_settings
@@ -59,9 +64,8 @@ async def _prepare_pending_run(
     if conversation is None:
         return None
     history = await asyncio.to_thread(store.history, owner_id, conversation_id, 8)
-    prior_usage = await asyncio.to_thread(
-        store.sum_usage, owner_id, conversation_id, conversation.active_task_id
-    )
+    # Per-turn budget: do not accumulate across prior turns in the same conversation.
+    prior_usage: dict[str, int] = {}
 
     headers = {"Authorization": f"Bearer {handoff.access_token}"}
     if isinstance(correlation_id, str) and correlation_id:
@@ -122,7 +126,9 @@ async def _prepare_pending_run(
             model,
             reads,
             model_prompt,
-            ModelMessagesTypeAdapter.validate_python(history or []),
+            ModelMessagesTypeAdapter.validate_python(
+                compact_history_messages(history or [])
+            ),
             agent=agent,
             prior_usage=prior_usage,
             image_content=handoff.image_content,
@@ -130,6 +136,12 @@ async def _prepare_pending_run(
         if pending_status_tasks:
             await asyncio.gather(*pending_status_tasks, return_exceptions=True)
         if result.failed or result.plan is None:
+            if result.usage.get("error_type") == "UsageLimitExceeded":
+                return {
+                    "_failed": True,
+                    "error_code": "CONVERSATION_TOO_LONG",
+                    "error_reply": CONVERSATION_TOO_LONG_REPLY,
+                }
             return None
         await events.append(
             run_id,
@@ -193,9 +205,24 @@ async def process_run(
                 handoff_store=handoff_store,
                 agent=agent,
             )
-            if resolved is None:
+            if resolved is None or resolved.get("_failed") is True:
+                err_code = (
+                    str(resolved.get("error_code"))
+                    if isinstance(resolved, dict) and resolved.get("error_code")
+                    else None
+                )
+                err_reply = (
+                    str(resolved.get("error_reply"))
+                    if isinstance(resolved, dict) and resolved.get("error_reply")
+                    else None
+                )
                 stopped = await asyncio.to_thread(
-                    store.stop_run, run_id, worker_id, cancelled=False
+                    store.stop_run,
+                    run_id,
+                    worker_id,
+                    cancelled=False,
+                    error_reply=err_reply,
+                    error_code=err_code,
                 )
                 if stopped:
                     persisted = await asyncio.to_thread(store.get_run_status, run_id)
@@ -204,7 +231,12 @@ async def process_run(
                             run_id, "cancelled", {"status": "CANCELLED"}
                         )
                     else:
-                        await events.append(run_id, "error", {"status": "FAILED"})
+                        err_payload: dict[str, object] = {"status": "FAILED"}
+                        if err_code:
+                            err_payload["code"] = err_code
+                        if err_reply:
+                            err_payload["message"] = err_reply
+                        await events.append(run_id, "error", err_payload)
                 return
             if await asyncio.to_thread(store.is_cancel_requested, run_id, worker_id):
                 await asyncio.to_thread(
