@@ -67,6 +67,10 @@ class Settings(BaseSettings):
     agent_total_token_limit: int = Field(default=100000, gt=0)
     agent_tool_call_limit: int = Field(default=20, gt=0)
     agent_run_timeout_seconds: float = Field(default=300, gt=0)
+    ai_max_images_per_turn: int = Field(default=3, ge=1, le=10)
+    ai_max_image_bytes: int = Field(
+        default=5 * 1024 * 1024, ge=65_536, le=20 * 1024 * 1024
+    )
 
     # Independent read-only technical web search (no vector DB / no paid provisioning)
     web_search_enabled: bool = False

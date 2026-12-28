@@ -42,6 +42,7 @@ class HomeCareContext:
     tool_events: list[dict[str, Any]] = field(default_factory=list)
     delegations: list[dict[str, Any]] = field(default_factory=list)
     image_content: tuple[bytes, str] | None = field(default=None, repr=False)
+    images: tuple[tuple[bytes, str], ...] = field(default=(), repr=False)
     on_status: Callable[[str, str], None] | None = field(default=None, repr=False)
     active_category_codes: frozenset[str] | None = None
     run_id: str | None = None

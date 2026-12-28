@@ -223,16 +223,29 @@ class ConversationService:
         prompt = turn.message.strip()
         reads.refs.load_snapshot(conversation.issued_refs)
         model_prompt = _validate_and_format_turn(turn, prompt, reads, owner_id)
+        if len(turn.attachments) > self._settings.ai_max_images_per_turn:
+            raise ValueError(
+                f"Tối đa {self._settings.ai_max_images_per_turn} ảnh cho mỗi lượt tư vấn."
+            )
+        attachment_media_ids = tuple(
+            a.media_id.strip()
+            for a in turn.attachments
+            if a.media_id and a.media_id.strip()
+        )
         image_content = _decode_image_attachment(turn)
         fp = _fingerprint(turn, prompt, image_content)
 
-        # Fast async path (< 1s): store encrypted ephemeral auth+image in Redis before
-        # inserting the outbox row so the background worker executes inference & emits SSE steps.
+        # Fast async path (< 1s): store encrypted ephemeral auth + media IDs (not raw bytes when
+        # media-service attachments exist) in Redis so the worker fetches & passes list[BinaryContent].
         if self._handoff_store is not None and access_token:
             handoff_id = uuid4()
             await self._handoff_store.put(
                 handoff_id,
-                RunHandoff(access_token=access_token, image_content=image_content),
+                RunHandoff(
+                    access_token=access_token,
+                    image_content=None if attachment_media_ids else image_content,
+                    attachment_media_ids=attachment_media_ids,
+                ),
             )
             confirmed = (
                 {
@@ -249,7 +262,7 @@ class ConversationService:
                 "conversation_id": str(conversation_id),
                 "model_prompt": model_prompt,
                 "confirmed_area": confirmed,
-                "has_image": image_content is not None,
+                "has_image": bool(attachment_media_ids or image_content is not None),
                 "correlation_id": correlation_id,
             }
             try:
@@ -579,6 +592,14 @@ def _validate_and_format_turn(
         or reads.refs.resolve(turn.selected_ref, rtype, owner_id) is None
     ):
         raise ValueError("selected resource reference is invalid or expired")
+    if turn.selection_kind == "device":
+        return (
+            f"{prompt} [selected:device={turn.selected_ref}] "
+            "(Người dùng vừa chọn thiết bị này để tiếp tục yêu cầu trước đó. "
+            "Hãy gọi ngay tool/chuyên gia phù hợp với ref thiết bị này — ví dụ "
+            "delegate_maintenance nếu đang hỏi lịch bảo dưỡng/bảo trì, hoặc "
+            "check_warranty / get_device_detail / delegate_diagnostic — trước khi trả ReplyPlan.)"
+        )
     return f"{prompt} [selected:{turn.selection_kind}={turn.selected_ref}]"
 
 

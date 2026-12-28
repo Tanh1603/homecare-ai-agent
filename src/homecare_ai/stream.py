@@ -88,10 +88,11 @@ class RunEventStream:
 
 @dataclass(frozen=True)
 class RunHandoff:
-    """Ephemeral, single-use execution credentials & optional image passed via Redis."""
+    """Ephemeral, single-use execution credentials & optional image references passed via Redis."""
 
     access_token: str
     image_content: tuple[bytes, str] | None = None
+    attachment_media_ids: tuple[str, ...] = ()
 
 
 class RunHandoffStore:
@@ -113,7 +114,9 @@ class RunHandoffStore:
 
     async def put(self, run_id: UUID, handoff: RunHandoff) -> None:
         payload: dict[str, Any] = {"t": handoff.access_token}
-        if handoff.image_content is not None:
+        if handoff.attachment_media_ids:
+            payload["am"] = list(handoff.attachment_media_ids)
+        elif handoff.image_content is not None:
             raw, mime = handoff.image_content
             payload["ib"] = base64.b64encode(raw).decode("ascii")
             payload["im"] = mime
@@ -138,7 +141,17 @@ class RunHandoffStore:
         image_content: tuple[bytes, str] | None = None
         if isinstance(data.get("ib"), str) and isinstance(data.get("im"), str):
             image_content = (base64.b64decode(data["ib"]), data["im"])
-        return RunHandoff(access_token=access_token, image_content=image_content)
+        raw_ids = data.get("am")
+        attachment_media_ids = (
+            tuple(m for m in raw_ids if isinstance(m, str) and m.strip())
+            if isinstance(raw_ids, list)
+            else ()
+        )
+        return RunHandoff(
+            access_token=access_token,
+            image_content=image_content,
+            attachment_media_ids=attachment_media_ids,
+        )
 
     async def delete(self, run_id: UUID) -> None:
         await self._redis.delete(self.key(run_id))
