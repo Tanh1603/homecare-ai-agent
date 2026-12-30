@@ -1,0 +1,160 @@
+name: Deploy AI Agent to Azure AKS
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Operation to execute"
+        required: true
+        default: "deploy"
+        type: choice
+        options:
+          - deploy
+          - rollback
+      image_tag:
+        description: "Pinned immutable GHCR tag (e.g. sha-abcdef123456; ignored for rollback)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Render and validate offline without mutating any cluster"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: homecare-ai-k8s-azure
+  cancel-in-progress: false
+
+jobs:
+  kubernetes-azure:
+    runs-on: ubuntu-24.04
+    environment: azure-dev
+    env:
+      ACTION: ${{ inputs.action }}
+      IMAGE_TAG: ${{ inputs.image_tag }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      AZURE_K8S_ENABLED: ${{ vars.AZURE_K8S_ENABLED }}
+      AZURE_KEY_VAULT_NAME: ${{ vars.AZURE_KEY_VAULT_NAME }}
+      KUBE_CONTEXT: ${{ vars.AZURE_KUBE_CONTEXT }}
+      EXPECTED_CLUSTER_SERVER: ${{ vars.AZURE_KUBE_CLUSTER_SERVER }}
+      EXPECTED_NAMESPACE: homecare
+      GHCR_OWNER: ${{ vars.GHCR_OWNER }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Validate inputs and render manifest (offline check)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${ACTION}" == "deploy" && ! "${IMAGE_TAG}" =~ ^sha-[a-f0-9]{7,40}$ ]]; then
+            echo "[ERROR] Refused: image_tag must be a pinned immutable sha-* tag." >&2
+            exit 1
+          fi
+          tag="${IMAGE_TAG:-sha-111111111111}"
+          owner="$(printf '%s' "${GHCR_OWNER:-tanh1603}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          sed "s|ghcr.io/tanh1603/homecare-ai-agent:REPLACE_IMAGE_TAG|ghcr.io/${owner}/homecare-ai-agent:${tag}|g" \
+            deploy/kubernetes/ai-agent.yaml > /tmp/ai-agent-rendered.yaml
+          if grep -Eq 'REPLACE_IMAGE_TAG|sha-000000000000' /tmp/ai-agent-rendered.yaml; then
+            echo "[ERROR] Unresolved image tag placeholder." >&2
+            exit 1
+          fi
+          echo "[OK] Rendered deploy/kubernetes/ai-agent.yaml (dry_run=${DRY_RUN})."
+
+      - name: Guard — fail closed when AKS deployment is not configured
+        if: env.DRY_RUN != 'true'
+        env:
+          AZURE_KUBECONFIG_B64: ${{ secrets.AZURE_KUBECONFIG_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${AZURE_K8S_ENABLED}" != "true" ]]; then
+            echo "[ERROR] AZURE_K8S_ENABLED is not 'true'." >&2
+            exit 1
+          fi
+          if [[ -z "${KUBE_CONTEXT}" || -z "${EXPECTED_CLUSTER_SERVER}" || -z "${AZURE_KUBECONFIG_B64}" ]]; then
+            echo "[ERROR] Missing AZURE_KUBE_CONTEXT, AZURE_KUBE_CLUSTER_SERVER, or AZURE_KUBECONFIG_B64." >&2
+            exit 1
+          fi
+
+      - name: Verify kubeconfig and cluster identity
+        if: env.DRY_RUN != 'true'
+        env:
+          AZURE_KUBECONFIG_B64: ${{ secrets.AZURE_KUBECONFIG_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          kube_path="${RUNNER_TEMP}/kubeconfig"
+          printf '%s' "${AZURE_KUBECONFIG_B64}" | base64 -d > "${kube_path}"
+          chmod 600 "${kube_path}"
+          echo "KUBECONFIG=${kube_path}" >> "$GITHUB_ENV"
+
+          export KUBECONFIG="${kube_path}"
+          cluster_name="$(kubectl config view -o jsonpath="{.contexts[?(@.name=='${KUBE_CONTEXT}')].context.cluster}")"
+          actual_server="$(kubectl config view -o jsonpath="{.clusters[?(@.name=='${cluster_name}')].cluster.server}")"
+          if [[ -z "${cluster_name}" || "${actual_server}" != "${EXPECTED_CLUSTER_SERVER}" ]]; then
+            echo "[ERROR] Cluster context/server mismatch for '${KUBE_CONTEXT}'." >&2
+            exit 1
+          fi
+          kubectl --context "${KUBE_CONTEXT}" auth can-i update deployments -n "${EXPECTED_NAMESPACE}" >/dev/null
+          echo "[OK] Verified AKS context '${KUBE_CONTEXT}' and RBAC."
+
+      - name: Azure Login (OIDC)
+        if: env.DRY_RUN != 'true' && env.ACTION == 'deploy'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sync Key Vault homecare-ai-env to AKS secret
+        if: env.DRY_RUN != 'true' && env.ACTION == 'deploy'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp_env="$(mktemp)"
+          trap 'rm -f "${tmp_env}"' EXIT
+          az keyvault secret download \
+            --vault-name "${AZURE_KEY_VAULT_NAME}" \
+            --name "homecare-ai-env" \
+            --file "${tmp_env}" \
+            --overwrite
+          test -s "${tmp_env}"
+          kubectl --context "${KUBE_CONTEXT}" -n "${EXPECTED_NAMESPACE}" create secret generic homecare-ai-secrets \
+            --from-env-file="${tmp_env}" --dry-run=client -o yaml \
+            | kubectl --context "${KUBE_CONTEXT}" apply -f -
+
+      - name: Apply AI Agent manifests with automatic rollback on failure
+        if: env.DRY_RUN != 'true' && env.ACTION == 'deploy'
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl --context "${KUBE_CONTEXT}" apply -f /tmp/ai-agent-rendered.yaml
+          if ! kubectl --context "${KUBE_CONTEXT}" -n "${EXPECTED_NAMESPACE}" rollout status deploy/ai-api --timeout=240s \
+            || ! kubectl --context "${KUBE_CONTEXT}" -n "${EXPECTED_NAMESPACE}" rollout status deploy/ai-worker --timeout=180s; then
+            echo "::warning::Rollout failed; initiating rollback..."
+            kubectl --context "${KUBE_CONTEXT}" -n "${EXPECTED_NAMESPACE}" rollout undo deploy/ai-api || true
+            kubectl --context "${KUBE_CONTEXT}" -n "${EXPECTED_NAMESPACE}" rollout undo deploy/ai-worker || true
+            exit 1
+          fi
+
+      - name: Manual rollback
+        if: env.DRY_RUN != 'true' && env.ACTION == 'rollback'
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl --context "${KUBE_CONTEXT}" -n "${EXPECTED_NAMESPACE}" rollout undo deploy/ai-api
+          kubectl --context "${KUBE_CONTEXT}" -n "${EXPECTED_NAMESPACE}" rollout undo deploy/ai-worker
+
+      - name: Cleanup temporary kubeconfig
+        if: always() && env.KUBECONFIG != ''
+        shell: bash
+        run: rm -f "${KUBECONFIG}"

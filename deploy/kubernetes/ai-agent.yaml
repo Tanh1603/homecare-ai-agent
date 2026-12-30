@@ -1,0 +1,137 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-api
+  namespace: homecare
+  labels:
+    app: ai-api
+spec:
+  type: ClusterIP
+  selector:
+    app: ai-api
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-api
+  namespace: homecare
+  labels:
+    app: ai-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ai-api
+  template:
+    metadata:
+      labels:
+        app: ai-api
+    spec:
+      imagePullSecrets:
+        - name: ghcr-pull-secret
+      initContainers:
+        - name: ai-migrate
+          image: ghcr.io/tanh1603/homecare-ai-agent:REPLACE_IMAGE_TAG
+          imagePullPolicy: IfNotPresent
+          command: ["alembic", "upgrade", "head"]
+          envFrom:
+            - secretRef:
+                name: homecare-ai-secrets
+          env:
+            - name: AI_ALLOW_REMOTE_DATABASE
+              value: "true"
+            - name: AI_ALLOW_REMOTE_HTTP
+              value: "true"
+            - name: LLM_ALLOW_REMOTE
+              value: "true"
+      containers:
+        - name: ai-api
+          image: ghcr.io/tanh1603/homecare-ai-agent:REPLACE_IMAGE_TAG
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - secretRef:
+                name: homecare-ai-secrets
+          env:
+            - name: AI_ALLOW_REMOTE_DATABASE
+              value: "true"
+            - name: AI_ALLOW_REMOTE_HTTP
+              value: "true"
+            - name: LLM_ALLOW_REMOTE
+              value: "true"
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8000
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: 8000
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 768Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-worker
+  namespace: homecare
+  labels:
+    app: ai-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ai-worker
+  template:
+    metadata:
+      labels:
+        app: ai-worker
+    spec:
+      imagePullSecrets:
+        - name: ghcr-pull-secret
+      containers:
+        - name: ai-worker
+          image: ghcr.io/tanh1603/homecare-ai-agent:REPLACE_IMAGE_TAG
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "homecare_ai.worker"]
+          envFrom:
+            - secretRef:
+                name: homecare-ai-secrets
+          env:
+            - name: AI_ALLOW_REMOTE_DATABASE
+              value: "true"
+            - name: AI_ALLOW_REMOTE_HTTP
+              value: "true"
+            - name: LLM_ALLOW_REMOTE
+              value: "true"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1024Mi
