@@ -15,6 +15,7 @@ Middleware order (fixed):
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -109,10 +110,16 @@ class UpstreamCircuitBreaker:
     ) -> None:
         self._threshold = max(1, failure_threshold)
         self._recovery_seconds = max(1.0, recovery_timeout_seconds)
+        self._lock = threading.Lock()
         self._failures: dict[str, int] = {}
         self._opened_at: dict[str, float] = {}
+        self._half_open_in_flight: set[str] = set()
 
     def state(self, upstream: str) -> str:
+        with self._lock:
+            return self._state_unlocked(upstream)
+
+    def _state_unlocked(self, upstream: str) -> str:
         opened = self._opened_at.get(upstream)
         if opened is None:
             return "CLOSED"
@@ -121,21 +128,39 @@ class UpstreamCircuitBreaker:
         return "OPEN"
 
     def allow(self, upstream: str) -> bool:
-        return self.state(upstream) != "OPEN"
+        with self._lock:
+            st = self._state_unlocked(upstream)
+            if st == "OPEN":
+                return False
+            if st == "HALF_OPEN":
+                if upstream in self._half_open_in_flight:
+                    return False
+                self._half_open_in_flight.add(upstream)
+            return True
+
+    def release_probe(self, upstream: str) -> None:
+        """Release a HALF_OPEN probe slot if the call exited without recording success/failure."""
+        with self._lock:
+            self._half_open_in_flight.discard(upstream)
 
     def record_success(self, upstream: str) -> None:
-        self._failures[upstream] = 0
-        self._opened_at.pop(upstream, None)
+        with self._lock:
+            self._failures[upstream] = 0
+            self._opened_at.pop(upstream, None)
+            self._half_open_in_flight.discard(upstream)
 
     def record_upstream_failure(self, upstream: str) -> None:
-        count = self._failures.get(upstream, 0) + 1
-        self._failures[upstream] = count
-        if count >= self._threshold:
-            self._opened_at[upstream] = monotonic()
-            METRICS.inc("circuit_breaker_trips_total", upstream=upstream)
+        with self._lock:
+            self._half_open_in_flight.discard(upstream)
+            count = self._failures.get(upstream, 0) + 1
+            self._failures[upstream] = count
+            if count >= self._threshold:
+                self._opened_at[upstream] = monotonic()
+                METRICS.inc("circuit_breaker_trips_total", upstream=upstream)
 
     def failure_count(self, upstream: str) -> int:
-        return self._failures.get(upstream, 0)
+        with self._lock:
+            return self._failures.get(upstream, 0)
 
 
 class ToolGateway:
@@ -232,7 +257,11 @@ class ToolGateway:
         upstream_failed = False
 
         for attempt in range(max_attempts):
-            self._check_cancelled_or_deadline()
+            try:
+                self._check_cancelled_or_deadline()
+            except (asyncio.CancelledError, RunCancelledError):
+                self._cb.release_probe(upstream)
+                raise
             if count_call:
                 if self._calls >= self._read_limit:
                     break
@@ -244,6 +273,7 @@ class ToolGateway:
                 )
             except (asyncio.CancelledError, RunCancelledError):
                 # Cancellation NEVER counts as an upstream circuit breaker failure.
+                self._cb.release_probe(upstream)
                 raise
             except (TimeoutError, httpx.RequestError):
                 upstream_failed = True
@@ -380,14 +410,20 @@ class ToolGateway:
         upstream = "web_search"
         started = perf_counter()
         self._check_cancelled_or_deadline()
+        if self._calls >= self._read_limit:
+            return self._finalize(
+                ReadStatus.UNAVAILABLE, upstream=upstream, started=started
+            )
         if not self._cb.allow(upstream):
             return self._finalize(
                 ReadStatus.UNAVAILABLE, upstream=upstream, started=started
             )
+        self._calls += 1
         eff_timeout = timeout_seconds or self._timeout_seconds
         try:
             result = await asyncio.wait_for(adapter_call(), timeout=eff_timeout)
         except (asyncio.CancelledError, RunCancelledError):
+            self._cb.release_probe(upstream)
             raise
         except (TimeoutError, httpx.RequestError, RuntimeError):
             self._cb.record_upstream_failure(upstream)

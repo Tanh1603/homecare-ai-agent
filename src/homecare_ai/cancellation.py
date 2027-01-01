@@ -116,7 +116,19 @@ class CancellationToken:
             task.cancel()
 
     async def wait(self) -> str:
-        await self._event.wait()
+        if self._event.is_set():
+            return self._reason or "cancelled"
+        if self.deadline_at is None:
+            await self._event.wait()
+            return self._reason or "cancelled"
+        remaining = (self.deadline_at - datetime.now(UTC)).total_seconds()
+        if remaining <= 0:
+            self.trigger("deadline")
+            return self._reason or "deadline"
+        try:
+            await asyncio.wait_for(self._event.wait(), timeout=remaining)
+        except TimeoutError:
+            self.trigger("deadline")
         return self._reason or "cancelled"
 
 
@@ -222,19 +234,38 @@ class CooperativeCancellationMonitor:
                 return
             except TimeoutError:
                 pass
-            await self._check_db_once()
+            try:
+                await self._check_db_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - keep polling on transient DB error
+                logger.warning(
+                    "Cancel DB poll failed run_id=%s error_type=%s",
+                    self._token.run_id,
+                    type(exc).__name__,
+                )
             if self._token.is_cancelled():
                 return
             elapsed_since_hb += self._poll_interval
             if elapsed_since_hb >= self._heartbeat_interval:
                 elapsed_since_hb = 0.0
-                ok = await asyncio.to_thread(
-                    self._store.heartbeat_run,
-                    self._token.run_id,
-                    self._token.worker_id,
-                    self._token.lease_epoch,
-                    self._lease_seconds,
-                )
+                try:
+                    ok = await asyncio.to_thread(
+                        self._store.heartbeat_run,
+                        self._token.run_id,
+                        self._token.worker_id,
+                        self._token.lease_epoch,
+                        self._lease_seconds,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - retry on next heartbeat
+                    logger.warning(
+                        "Lease heartbeat DB call failed run_id=%s error_type=%s",
+                        self._token.run_id,
+                        type(exc).__name__,
+                    )
+                    continue
                 if not ok:
                     self._token.trigger("fencing_lost")
                     return
@@ -247,7 +278,18 @@ class CooperativeCancellationMonitor:
                 if self._stop.is_set() or self._token.is_cancelled():
                     return
                 if await self._try_subscribe():
-                    await self._check_db_once()
+                    try:
+                        await self._check_db_once()
+                    except asyncio.CancelledError:
+                        await self._close_pubsub()
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - keep loop & close broken sub
+                        logger.warning(
+                            "Post-reconnect DB check failed run_id=%s error_type=%s",
+                            self._token.run_id,
+                            type(exc).__name__,
+                        )
+                        await self._close_pubsub()
                 continue
             try:
                 msg = await self._pubsub.get_message(

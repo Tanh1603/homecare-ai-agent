@@ -29,7 +29,7 @@ def estimate_cost_usd(
     key = (model or "").strip().lower()
     in_rate, out_rate = _MODEL_PRICING_PER_1M_USD.get(key, _DEFAULT_PRICING_PER_1M_USD)
     cost = (in_tok * in_rate + out_tok * out_rate) / 1_000_000.0
-    return round(cost, 6)
+    return round(cost, 9)
 
 
 @dataclass

@@ -29,20 +29,29 @@ class HomeCareClient:
     def __init__(
         self,
         client: httpx.AsyncClient,
-        read_limit: int = 16,
+        read_limit: int | None = None,
         headers: Mapping[str, str] | None = None,
         *,
         gateway: ToolGateway | None = None,
         circuit_breaker: UpstreamCircuitBreaker | None = None,
-        timeout_seconds: float = 10.0,
+        timeout_seconds: float | None = None,
     ) -> None:
-        if not 1 <= read_limit <= 100:
+        if gateway is not None and (
+            read_limit is not None
+            or circuit_breaker is not None
+            or timeout_seconds is not None
+        ):
+            raise ValueError(
+                "Cannot specify read_limit, circuit_breaker, or timeout_seconds when passing a custom gateway"
+            )
+        effective_read_limit = 16 if read_limit is None else read_limit
+        if not 1 <= effective_read_limit <= 100:
             raise ValueError("read_limit must be between 1 and 100")
         self._client = client
         self._headers = dict(headers) if headers else None
         self._gateway = gateway or ToolGateway(
-            read_limit=read_limit,
-            timeout_seconds=timeout_seconds,
+            read_limit=effective_read_limit,
+            timeout_seconds=10.0 if timeout_seconds is None else timeout_seconds,
             circuit_breaker=circuit_breaker,
         )
 

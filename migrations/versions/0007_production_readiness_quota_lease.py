@@ -138,10 +138,12 @@ def downgrade() -> None:
     if dialect == "postgresql":
         conn.execute(
             sa.text(
-                "UPDATE ai_turns "
-                "SET status = 'FAILED', "
-                "usage = COALESCE(usage::jsonb, '{}'::jsonb) || '{\"error_code\":\"RUN_TIMED_OUT\"}'::jsonb "
-                "WHERE status = 'TIMED_OUT'"
+                """
+                UPDATE ai_turns
+                SET status = 'FAILED',
+                    usage = COALESCE(usage::jsonb, '{}'::jsonb) || '{"error_code":"RUN_TIMED_OUT"}'::jsonb
+                WHERE status = 'TIMED_OUT'
+                """
             )
         )
     else:

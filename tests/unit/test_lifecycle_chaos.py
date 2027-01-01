@@ -361,3 +361,95 @@ async def test_provider_disconnect_mid_stream_persists_failed_and_settles_quota(
         assert res is not None and res.status == "SETTLED"
         q = s.get(UserQuotaRow, "owner-stream")
         assert q is not None and q.active_runs == 0 and q.reserved_tokens == 0
+
+
+def test_stop_run_timed_out_without_deadline_wins_over_cancel() -> None:
+    store, sessions = _make_store()
+    conv = store.create("owner-no-dl")
+    _, queued = store.enqueue_run(
+        "owner-no-dl",
+        UUID(conv.id),
+        TurnInput(message_id=uuid4(), expected_version=0, message="No deadline"),
+        {"source_text": "Ok"},
+    )
+    assert queued is not None
+    claimed = store.claim_run(UUID(queued.id), "w1", lease_seconds=60)
+    assert claimed is not None
+    with sessions.begin() as s:
+        row = s.get(TurnRow, queued.id)
+        assert row is not None
+        row.deadline_at = None
+        row.cancel_requested = True
+        row.cancel_requested_at = datetime.now(UTC)
+
+    ok = store.stop_run(
+        UUID(queued.id),
+        "w1",
+        cancelled=False,
+        timed_out=True,
+        lease_epoch=claimed.lease_epoch,
+        enable_timed_out_status=True,
+    )
+    assert ok is True
+    assert store.get_run_status(UUID(queued.id)) == "TIMED_OUT"
+
+
+@pytest.mark.asyncio
+async def test_cancellation_token_wait_respects_deadline() -> None:
+    token = CancellationToken(
+        run_id=uuid4(),
+        worker_id="w1",
+        lease_epoch=1,
+        deadline_at=datetime.now(UTC) + timedelta(milliseconds=50),
+    )
+    reason = await asyncio.wait_for(token.wait(), timeout=1.0)
+    assert reason == "deadline"
+    assert token.is_cancelled() is True
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_survives_transient_db_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, _ = _make_store()
+    conv = store.create("owner-poll")
+    _, queued = store.enqueue_run(
+        "owner-poll",
+        UUID(conv.id),
+        TurnInput(message_id=uuid4(), expected_version=0, message="Transient DB"),
+        {"source_text": "Ok"},
+    )
+    assert queued is not None
+    claimed = store.claim_run(UUID(queued.id), "w1", lease_seconds=60)
+    assert claimed is not None
+    token = CancellationToken(
+        run_id=UUID(queued.id),
+        worker_id="w1",
+        lease_epoch=claimed.lease_epoch,
+    )
+    real_check = store.is_cancel_requested
+    calls = {"n": 0}
+
+    def flaky_check(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("transient db error")
+        return real_check(*args, **kwargs)
+
+    monkeypatch.setattr(store, "is_cancel_requested", flaky_check)
+    monitor = CooperativeCancellationMonitor(
+        store=store,
+        token=token,
+        redis=None,
+        poll_interval_seconds=0.05,
+        heartbeat_interval_seconds=10.0,
+    )
+    await monitor.start()
+    try:
+        await asyncio.sleep(0.12)
+        store.cancel_run("owner-poll", UUID(conv.id), UUID(queued.id))
+        reason = await asyncio.wait_for(token.wait(), timeout=1.0)
+        assert reason == "cancelled"
+        assert calls["n"] >= 3
+    finally:
+        await monitor.stop()

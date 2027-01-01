@@ -481,19 +481,28 @@ async def process_run(
                     worker_id,
                     lease_epoch=lease_epoch,
                 ):
-                    await _finalize_interrupted_run(
-                        store,
-                        events,
-                        run_id,
-                        worker_id,
-                        lease_epoch=lease_epoch,
-                        reason=token.reason or "cancelled",
-                        enable_timed_out=enable_timed_out,
-                        usage=prepared.get("usage")
-                        if isinstance(prepared, dict)
-                        else None,
-                        usage_status="KNOWN",
-                    )
+                    state = await asyncio.to_thread(store.inspect_run_state, run_id)
+                    if (
+                        state is not None
+                        and state.get("worker_id") == worker_id
+                        and state.get("lease_epoch") == lease_epoch
+                        and state.get("status") not in TERMINAL_RUN_STATUSES
+                    ):
+                        await _finalize_interrupted_run(
+                            store,
+                            events,
+                            run_id,
+                            worker_id,
+                            lease_epoch=lease_epoch,
+                            reason=token.reason or "cancelled",
+                            enable_timed_out=enable_timed_out,
+                            usage=prepared.get("usage")
+                            if isinstance(prepared, dict)
+                            else None,
+                            usage_status="KNOWN",
+                        )
+                    else:
+                        METRICS.inc("stale_write_rejections_total")
                     return
                 await events.append(run_id, "delta", {"text": delta})
                 accumulated += delta

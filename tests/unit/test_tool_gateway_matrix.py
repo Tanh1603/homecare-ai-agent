@@ -312,3 +312,54 @@ async def test_circuit_breaker_counts_one_failure_per_logical_call_and_ignores_4
     fast_gw = ToolGateway(read_limit=10, max_read_only_retries=0, timeout_seconds=0.05)
     t_res = await fast_gw.execute_backend_get(slow_adapter, "/api/v1/devices")
     assert t_res.status is ReadStatus.UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_half_open_circuit_breaker_allows_single_probe_only() -> None:
+    cb = UpstreamCircuitBreaker(failure_threshold=1, recovery_timeout_seconds=1.0)
+    cb.record_upstream_failure("booking")
+    assert cb.state("booking") == "OPEN"
+    # Force recovery window elapsed -> HALF_OPEN
+    cb._opened_at["booking"] -= 2.0
+    assert cb.state("booking") == "HALF_OPEN"
+    assert cb.allow("booking") is True
+    # Second concurrent caller must be rejected while first probe is in flight
+    assert cb.allow("booking") is False
+    # Releasing probe allows another probe
+    cb.release_probe("booking")
+    assert cb.allow("booking") is True
+    cb.record_success("booking")
+    assert cb.state("booking") == "CLOSED"
+
+
+@pytest.mark.asyncio
+async def test_web_search_enforces_read_limit() -> None:
+    gw = ToolGateway(read_limit=1)
+
+    async def _ok() -> str:
+        return "result"
+
+    first = await gw.execute_web_search(_ok)
+    second = await gw.execute_web_search(_ok)
+    assert first.status is ReadStatus.OK
+    assert second.status is ReadStatus.UNAVAILABLE
+
+
+def test_homecare_client_rejects_gateway_with_conflicting_settings() -> None:
+    gw = ToolGateway(read_limit=4)
+    http = httpx.AsyncClient(base_url="http://gateway.local")
+    with pytest.raises(ValueError, match="custom gateway"):
+        HomeCareClient(http, read_limit=8, gateway=gw)
+    with pytest.raises(ValueError, match="custom gateway"):
+        HomeCareClient(http, timeout_seconds=5.0, gateway=gw)
+    # Passing only gateway succeeds
+    client = HomeCareClient(http, gateway=gw)
+    assert client.gateway is gw
+
+
+def test_estimate_cost_usd_preserves_sub_micro_dollar_precision() -> None:
+    from homecare_ai.metrics import estimate_cost_usd
+
+    cost = estimate_cost_usd(1, 1, "gemini-2.0-flash")
+    assert cost > 0.0
+    assert cost == pytest.approx(5e-7)

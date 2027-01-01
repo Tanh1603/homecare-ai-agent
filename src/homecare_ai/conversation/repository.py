@@ -897,11 +897,14 @@ class ConversationStore:
             cancel_at = _as_utc(row.cancel_requested_at)
             is_cancelled_req = cancelled or bool(row.cancel_requested)
             is_past_deadline = timed_out or (deadline is not None and now >= deadline)
-            # Precedence rule: CANCELLED wins when cancel_requested_at <= deadline_at.
+            # Precedence rule: CANCELLED wins when not past deadline or cancel_requested_at <= deadline_at.
             cancel_wins = is_cancelled_req and (
                 not is_past_deadline
-                or deadline is None
-                or (cancel_at is not None and cancel_at <= deadline)
+                or (
+                    deadline is not None
+                    and cancel_at is not None
+                    and cancel_at <= deadline
+                )
             )
             resolved_error_code = error_code
             if cancel_wins:
