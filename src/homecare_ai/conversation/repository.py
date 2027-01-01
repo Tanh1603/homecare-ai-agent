@@ -565,6 +565,7 @@ class ConversationStore:
             address_id=turn.address_id,
             fingerprint=resolved_fp,
             new_task=turn.new_task,
+            retry_failed=turn.retry_failed,
             lease_seconds=900,
             queued=True,
             prepared_context=prepared_context,
@@ -1334,6 +1335,7 @@ class ConversationStore:
         *,
         fingerprint: str | None = None,
         new_task: bool = False,
+        retry_failed: bool = False,
     ) -> tuple[ClaimStatus, TurnRow | None]:
         """Inspect ownership, replay, or version conflict before upstream address reads."""
         if not 0 <= expected_version or not 1 <= len(prompt.strip()) <= 4000:
@@ -1358,6 +1360,19 @@ class ConversationStore:
             if replay is not None:
                 if not _matches_replay(replay, prompt, expected_fp, address_id):
                     return ClaimStatus.CONFLICT, None
+                if retry_failed and replay.status in {
+                    "FAILED",
+                    "TIMED_OUT",
+                    "CANCELLED",
+                }:
+                    now = datetime.now(UTC)
+                    lease_exp = _as_utc(conversation.busy_until)
+                    lease_expired = (
+                        conversation.busy and lease_exp is not None and lease_exp <= now
+                    )
+                    if conversation.busy and not lease_expired:
+                        return ClaimStatus.CONFLICT, None
+                    return ClaimStatus.CLAIMED, None
                 session.expunge(replay)
                 return ClaimStatus.REPLAY, replay
             now = datetime.now(UTC)
@@ -1387,6 +1402,7 @@ class ConversationStore:
         fingerprint: str | None = None,
         lease_seconds: int = DEFAULT_TURN_LEASE_SECONDS,
         new_task: bool = False,
+        retry_failed: bool = False,
         queued: bool = False,
         prepared_context: dict[str, Any] | None = None,
         attachments: list[dict[str, Any]] | None = None,
@@ -1423,14 +1439,131 @@ class ConversationStore:
             if conversation is None:
                 return ClaimStatus.INACCESSIBLE, None
             replay = session.scalar(
-                select(TurnRow).where(
+                select(TurnRow)
+                .where(
                     TurnRow.conversation_id == conversation_key,
                     TurnRow.message_id == message_key,
                 )
+                .with_for_update()
             )
             if replay is not None:
                 if not _matches_replay(replay, prompt, expected_fp, address_id):
                     return ClaimStatus.CONFLICT, None
+                if retry_failed and replay.status in {
+                    "FAILED",
+                    "TIMED_OUT",
+                    "CANCELLED",
+                }:
+                    lease_exp = _as_utc(conversation.busy_until)
+                    lease_expired = (
+                        conversation.busy and lease_exp is not None and lease_exp <= now
+                    )
+                    if conversation.busy and not lease_expired:
+                        return ClaimStatus.CONFLICT, None
+                    quota_row_retry: UserQuotaRow | None = None
+                    existing_res: QuotaReservationRow | None = None
+                    reserve_retry = 0
+                    if (
+                        daily_token_limit is not None
+                        and max_concurrent_runs is not None
+                    ):
+                        # Canonical lock order: ai_conversations -> ai_turns -> ai_quota_reservations -> ai_user_quotas.
+                        existing_res = session.scalar(
+                            select(QuotaReservationRow)
+                            .where(QuotaReservationRow.run_id == replay.id)
+                            .with_for_update()
+                        )
+                        quota_row_retry = _lock_or_create_user_quota(
+                            session, owner_id, today_vn, now
+                        )
+                        allowed, reason = _evaluate_user_quota(
+                            session,
+                            owner_id,
+                            daily_token_limit=daily_token_limit,
+                            max_concurrent_runs=max_concurrent_runs,
+                            reserved_tokens_per_run=reserved_tokens_per_run,
+                            now=now,
+                            quota_row=quota_row_retry,
+                        )
+                        if not allowed:
+                            raise QuotaExceededError(
+                                reason
+                                or "Bạn đã đạt hạn mức lượt chạy đồng thời hoặc token trong ngày. Vui lòng thử lại sau."
+                            )
+                        reserve_retry = max(
+                            0, min(reserved_tokens_per_run, daily_token_limit)
+                        )
+                    replay.status = "QUEUED" if queued else "RUNNING"
+                    replay.reply = None
+                    replay.reply_meta = None
+                    replay.error_code = None
+                    replay.cancel_requested = False
+                    replay.cancel_requested_at = None
+                    replay.completed_at = None
+                    replay.worker_id = None
+                    replay.attempt_count = 0
+                    replay.lease_epoch = (replay.lease_epoch or 0) + 1
+                    replay.lease_until = None if queued else lease_until
+                    replay.deadline_at = deadline_at
+                    replay.prepared_context = prepared_context if queued else None
+                    replay.started_at = None if queued else now
+                    if attachments is not None:
+                        replay.attachments = attachments
+                    conversation.busy = True
+                    conversation.busy_until = lease_until
+                    conversation.updated_at = now
+                    if quota_row_retry is not None:
+                        if existing_res is not None:
+                            existing_res.quota_date = today_vn
+                            existing_res.reserved_amount = reserve_retry
+                            existing_res.settled_amount = None
+                            existing_res.usage_status = "UNKNOWN"
+                            existing_res.status = "RESERVED"
+                            existing_res.expires_at = deadline_at + timedelta(
+                                seconds=60
+                            )
+                            existing_res.reconciled_at = None
+                        else:
+                            session.add(
+                                QuotaReservationRow(
+                                    id=str(uuid4()),
+                                    run_id=replay.id,
+                                    owner_id=owner_id,
+                                    quota_date=today_vn,
+                                    reserved_amount=reserve_retry,
+                                    settled_amount=None,
+                                    usage_status="UNKNOWN",
+                                    status="RESERVED",
+                                    expires_at=deadline_at + timedelta(seconds=60),
+                                    created_at=now,
+                                )
+                            )
+                        quota_row_retry.active_runs = (
+                            quota_row_retry.active_runs or 0
+                        ) + 1
+                        quota_row_retry.reserved_tokens = (
+                            quota_row_retry.reserved_tokens or 0
+                        ) + reserve_retry
+                        quota_row_retry.updated_at = now
+                    if queued:
+                        outbox = session.scalar(
+                            select(RunOutboxRow).where(RunOutboxRow.run_id == replay.id)
+                        )
+                        if outbox is not None:
+                            outbox.published = False
+                            outbox.created_at = now
+                        else:
+                            session.add(
+                                RunOutboxRow(
+                                    id=str(uuid4()),
+                                    run_id=replay.id,
+                                    published=False,
+                                    created_at=now,
+                                )
+                            )
+                    session.flush()
+                    session.expunge(replay)
+                    return ClaimStatus.CLAIMED, replay
                 session.expunge(replay)
                 return ClaimStatus.REPLAY, replay
             lease_exp = _as_utc(conversation.busy_until)

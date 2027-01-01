@@ -553,3 +553,96 @@ def test_mandatory_fencing_blocks_old_worker_after_reclaim_and_null_or_expired_l
         is True
     )
     assert store.get_run_status(run_id) == "COMPLETED"
+
+
+def test_retry_failed_turn_reuses_message_id_in_place_without_duplicates() -> None:
+    store, sessions = _make_store()
+    conv = store.create("owner-retry")
+    cid = UUID(conv.id)
+    mid = uuid4()
+    turn_in = TurnInput(
+        message_id=mid, expected_version=0, message="Máy lạnh chảy nước"
+    )
+    st, queued = store.enqueue_run(
+        "owner-retry",
+        cid,
+        turn_in,
+        {"source_text": "Ok"},
+        daily_token_limit=300_000,
+        max_concurrent_runs=2,
+    )
+    assert st is ClaimStatus.CLAIMED and queued is not None
+    claimed = store.claim_run(UUID(queued.id), "w1", lease_seconds=60)
+    assert claimed is not None
+    assert (
+        store.stop_run(
+            UUID(queued.id),
+            "w1",
+            lease_epoch=claimed.lease_epoch,
+            cancelled=False,
+            error_reply="Tạm lỗi upstream",
+        )
+        is True
+    )
+    assert store.get_run_status(UUID(queued.id)) == "FAILED"
+
+    # Standard replay without retry_failed keeps idempotency (returns existing FAILED turn).
+    replay_st, replay_row = store.enqueue_run(
+        "owner-retry", cid, turn_in, {"source_text": "Ok"}
+    )
+    assert replay_st is ClaimStatus.REPLAY and replay_row is not None
+    assert replay_row.status == "FAILED"
+
+    # Explicit retry_failed=True resets the exact same turn in-place (no duplicate row).
+    retry_in = TurnInput(
+        message_id=mid,
+        expected_version=1,
+        message="Máy lạnh chảy nước",
+        retry_failed=True,
+    )
+    pf_st, _ = store.preflight(
+        "owner-retry",
+        cid,
+        mid,
+        1,
+        "Máy lạnh chảy nước",
+        retry_failed=True,
+    )
+    assert pf_st is ClaimStatus.CLAIMED
+    retried_st, retried = store.enqueue_run(
+        "owner-retry",
+        cid,
+        retry_in,
+        {"source_text": "Ok retry"},
+        daily_token_limit=300_000,
+        max_concurrent_runs=2,
+    )
+    assert retried_st is ClaimStatus.CLAIMED and retried is not None
+    assert retried.id == queued.id
+    assert retried.status == "QUEUED"
+    assert retried.reply is None
+    assert retried.lease_epoch > claimed.lease_epoch
+
+    _, turns, _, _ = store.list_turns("owner-retry", cid)
+    assert len(turns) == 1 and turns[0].message_id == str(mid)
+
+    # Outbox row must be unpublished again for re-delivery.
+    with sessions() as s:
+        outbox = s.scalar(select(RunOutboxRow).where(RunOutboxRow.run_id == queued.id))
+        assert outbox is not None and outbox.published is False
+
+    # Complete the retried turn and verify retry_failed=True NEVER overwrites a COMPLETED turn.
+    c2 = store.claim_run(UUID(queued.id), "w2", lease_seconds=60)
+    assert c2 is not None
+    assert (
+        store.finish_run(
+            UUID(queued.id), "w2", "Đã xử lý xong", lease_epoch=c2.lease_epoch
+        )
+        is True
+    )
+    done_st, done_row = store.enqueue_run(
+        "owner-retry", cid, retry_in, {"source_text": "Should not overwrite"}
+    )
+    assert done_st is ClaimStatus.REPLAY and done_row is not None
+    assert done_row.status == "COMPLETED"
+    assert done_row.reply == "Đã xử lý xong"

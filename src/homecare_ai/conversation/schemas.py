@@ -75,6 +75,7 @@ class TurnInput(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     address_id: UUID | None = None
     new_task: bool = False
+    retry_failed: bool = False
     turn_type: Literal["text", "selection", "control"] = "text"
     selection_kind: (
         Literal["device", "no_device", "service", "provider", "saved_address"] | None

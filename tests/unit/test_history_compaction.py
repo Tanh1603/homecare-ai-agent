@@ -115,3 +115,73 @@ async def test_usage_limit_exceeded_returns_friendly_vietnamese_reply() -> None:
     assert result.usage.get("error_type") == UsageLimitExceeded.__name__
     assert result.reply.text == CONVERSATION_TOO_LONG_REPLY
     assert "UsageLimitExceeded" not in result.reply.text
+
+
+def test_thirty_turn_conversation_with_tools_and_images_stays_within_char_budget() -> (
+    None
+):
+    raw_history: list[dict[str, object]] = []
+    for idx in range(30):
+        raw_history.append(
+            {
+                "kind": "request",
+                "parts": [
+                    {
+                        "part_kind": "user-prompt",
+                        "content": [
+                            {
+                                "kind": "binary",
+                                "media_type": "image/jpeg",
+                                "data": "AA" * 5000,
+                            },
+                            f"Lượt {idx}: Máy lạnh phòng khách mã Daikin FTKF25 chảy nước "
+                            + ("x" * 900),
+                        ],
+                    }
+                ],
+            }
+        )
+        raw_history.append(
+            {
+                "kind": "response",
+                "parts": [
+                    {
+                        "part_kind": "tool-call",
+                        "tool_name": "check_warranty",
+                        "args": "{}",
+                    },
+                    {
+                        "part_kind": "tool-return",
+                        "content": '{"raw_blob": "' + ("Z" * 8000) + '"}',
+                    },
+                    {
+                        "part_kind": "text",
+                        "content": f"Phản hồi lượt {idx}: Bảo hành còn hiệu lực cho Daikin FTKF25 "
+                        + ("y" * 900),
+                    },
+                ],
+            }
+        )
+
+    compacted = compact_history_messages(
+        raw_history, max_turns=8, max_chars_per_part=1200, max_total_chars=6000
+    )
+    assert len(compacted) >= 2
+    serialized = str(compacted)
+    assert "tool-call" not in serialized
+    assert "tool-return" not in serialized
+    assert "raw_blob" not in serialized
+    assert "Lượt 29:" in serialized
+    assert "Phản hồi lượt 29:" in serialized
+    # Total characters across all retained parts must stay within the fixed budget.
+    total_chars = sum(
+        sum(
+            len(item) if isinstance(item, str) else len(str(item))
+            for item in (
+                p["content"] if isinstance(p["content"], list) else [p["content"]]
+            )
+        )
+        for m in compacted
+        for p in m["parts"]
+    )
+    assert total_chars <= 6000

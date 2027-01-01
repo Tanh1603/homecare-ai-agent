@@ -410,6 +410,7 @@ class ConversationService:
             turn.address_id,
             fingerprint=fp,
             new_task=turn.new_task,
+            retry_failed=turn.retry_failed,
         )
         if status is ClaimStatus.REPLAY and replay is not None:
             return _to_turn_view(replay, replayed=True)
@@ -454,6 +455,7 @@ class ConversationService:
             fingerprint=fp,
             lease_seconds=lease_seconds,
             new_task=turn.new_task,
+            retry_failed=turn.retry_failed,
             daily_token_limit=self._settings.ai_user_daily_token_limit,
             max_concurrent_runs=self._settings.ai_user_max_concurrent_runs,
             reserved_tokens_per_run=reserved_tokens,
