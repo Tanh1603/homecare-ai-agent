@@ -1733,17 +1733,35 @@ def _lock_or_create_user_quota(
         q = q.with_for_update()
     row = session.scalar(q)
     if row is None:
-        row = UserQuotaRow(
-            owner_id=owner_id,
-            quota_date=today_vn,
-            active_runs=0,
-            reserved_tokens=0,
-            actual_tokens=0,
-            updated_at=now,
-        )
-        session.add(row)
-        session.flush()
-    elif row.quota_date != today_vn:
+        if is_pg:
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+            session.execute(
+                pg_insert(UserQuotaRow)
+                .values(
+                    owner_id=owner_id,
+                    quota_date=today_vn,
+                    active_runs=0,
+                    reserved_tokens=0,
+                    actual_tokens=0,
+                    updated_at=now,
+                )
+                .on_conflict_do_nothing(index_elements=["owner_id"])
+            )
+            row = session.scalar(q)
+            assert row is not None
+        else:
+            row = UserQuotaRow(
+                owner_id=owner_id,
+                quota_date=today_vn,
+                active_runs=0,
+                reserved_tokens=0,
+                actual_tokens=0,
+                updated_at=now,
+            )
+            session.add(row)
+            session.flush()
+    if row.quota_date != today_vn:
         row.quota_date = today_vn
         row.actual_tokens = 0
         row.updated_at = now

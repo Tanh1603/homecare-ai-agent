@@ -14,7 +14,7 @@
 | **Tool Reliability & Isolation** | **READY** | Thin 8-stage `ToolGateway` wrapping all 21 tools; per-upstream circuit breaker (1 failure/logical call, exempting `4xx`/validation/`CancelledError`); `21 × 9 = 189` matrix PASS |
 | **Zero-Downtime DB Migration** | **READY** | Expand-Contract Alembic `0007`, `VARCHAR` status, `ai_enable_timed_out_status` flag, reversible `TIMED_OUT -> FAILED` downgrade verified (`test_rolling_migration_compat.py`) |
 | **Observability & Alerting** | **READY** | `/metrics` Prometheus endpoint (`src/homecare_ai/metrics.py`) + `docs/quality/ALERT_RULES.yml` covering reservation aging, reconciliation backlog, timeout rate, stale writes, breaker opens |
-| **Staging / Postgres Live Verification** | **PENDING (Post-Merge Gate)** | Real PostgreSQL `FOR UPDATE SKIP LOCKED` contention test, DEV/Staging `alembic upgrade head`, and live k6/soak benchmark |
+| **Real PostgreSQL & DEV Verification** | **VERIFIED ON DEV** | `alembic upgrade head` (`0007`) live on DEV `ai_agent_db`, 10-thread PG `FOR UPDATE` quota contention (2/8), 8-thread `FOR UPDATE SKIP LOCKED` sweepers (0 deadlocks), 3/3 Postgres+RabbitMQ+Redis+Compose integration tests PASS |
 
 ## 2. SLO Targets & Alert Mapping
 

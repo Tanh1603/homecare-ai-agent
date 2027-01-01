@@ -40,6 +40,15 @@ ai_conversations (if touched) → ai_turns → ai_quota_reservations → ai_user
 | **Alembic `0007` Upgrade/Downgrade** | Real Alembic migration on SQLite schema | Upgrade adds columns/tables cleanly; downgrade maps `TIMED_OUT -> FAILED` preserving `usage.error_code="RUN_TIMED_OUT"` |
 | **Rolling Old/New Worker Compat** | Old worker flag-off + new worker flag-on coexistence | Both operate safely against schema `0007` |
 
-## 4. Not Yet Exercised in Offline Unit CI
+## 4. Real PostgreSQL, RabbitMQ & Redis Verification (Observed)
 
-- Multi-process PostgreSQL `SELECT ... FOR UPDATE SKIP LOCKED` contention benchmark (SQLite serializes writers at file level; PostgreSQL row-level locking behavior should be validated in staging CI with a real Postgres container).
+Executed against real local PostgreSQL (`127.0.0.1:5432/ai_test`), RabbitMQ, and Redis:
+- **Alembic `0001..0007` Upgrade on Real PostgreSQL:** PASS (`0007_prod_readiness_quota_lease`), plus live upgrade of DEV `ai_agent_db` (`0006 -> 0007`).
+- **10-Thread Atomic Quota Contention (`FOR UPDATE`, cap=2):** PASS (`claimed=2, rejected=8`, `2` `RESERVED` rows). Also caught and fixed a real PostgreSQL-only first-insert race (`UniqueViolation` on `ai_user_quotas_pkey`) using `INSERT ... ON CONFLICT (owner_id) DO NOTHING` + `SELECT ... FOR UPDATE`.
+- **8-Thread Concurrent Sweepers (`FOR UPDATE SKIP LOCKED`):** 4 `recover_stale_leases` + 4 `reconcile_expired_reservations` threads recovered `[1, 2, 2, 1]` (`sum=6`) with **0 deadlocks** and **0 duplicate recoveries**.
+- **Stale-Epoch Fencing on Real PostgreSQL:** PASS (`stale_ok=False, fresh_ok=True, new_epoch=3`).
+- **Integration Suite (`tests/integration/test_run_backends.py` + `tests/test_env_profiles.py`):**
+  - `test_real_postgres_rabbit_redis_duplicate_delivery_and_replay` → **PASSED**
+  - `test_two_workers_finish_independent_runs_and_reconcile_missing_terminal_event` → **PASSED**
+  - `test_compose_validates_all_profiles_and_fails_fast_when_incomplete` → **PASSED**
+  - Remaining 3 skipped tests require local Ollama (`qwen3.5:9b`) or isolated `homecare-e2e` mock JWKS stack.

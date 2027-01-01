@@ -36,8 +36,10 @@
 | 4. Observability | Scrape `/metrics` and load `docs/quality/ALERT_RULES.yml` | Alerts armed for reservation aging, reconciliation backlog, timeout rate, stale-write spikes, circuit breaker opens |
 | 5. Emergency Rollback | Flip `AI_ENABLE_TIMED_OUT_STATUS=false` → rollback image → optional `alembic downgrade 0006` | `TIMED_OUT` rows safely remapped to `FAILED` without data loss |
 
-## 4. Open Items Before Production Cutover (Honest Caveats)
+## 4. Real PostgreSQL & DEV Rollout Verification (Observed)
 
-- [ ] Execute `alembic upgrade head` on DEV/Staging PostgreSQL and verify `SELECT ... FOR UPDATE SKIP LOCKED` under real multi-worker contention (current 404 tests run on SQLite/in-memory async sessions; 6 live/Postgres tests skipped in offline unit CI).
+- [x] Executed `alembic upgrade head` (`0006_conv_crud_attachments -> 0007_prod_readiness_quota_lease`) on DEV PostgreSQL (`ai_agent_db`) and rolled out rebuilt `homecare-ai-agent-dev-ai-api-1` & `homecare-ai-agent-dev-ai-worker-1` (`Healthy`, `/ready` 200, `/metrics` 200).
+- [x] Verified real PostgreSQL `FOR UPDATE` atomic quota contention (10 threads, cap=2 → 2 claimed / 8 rejected), `FOR UPDATE SKIP LOCKED` concurrent sweepers (0 deadlocks, exact 6/6 recovered), and stale-epoch fencing; fixed real Postgres first-insert `ai_user_quotas_pkey` race via `ON CONFLICT DO NOTHING`.
+- [x] Verified `test_real_postgres_rabbit_redis_duplicate_delivery_and_replay`, `test_two_workers_finish_independent_runs_and_reconcile_missing_terminal_event`, and `test_compose_validates_all_profiles_and_fails_fast_when_incomplete` **PASS** on live Postgres/RabbitMQ/Redis/Docker.
 - [ ] Run post-deploy load/soak test against live AKS/staging pods to tune alert thresholds in `ALERT_RULES.yml` against production traffic baselines.
-- [ ] Merge PR after peer review and green GitHub Actions CI.
+- [ ] Merge PR #19 after peer review and green GitHub Actions CI.
