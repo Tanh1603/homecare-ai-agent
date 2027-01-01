@@ -12,19 +12,19 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    op.alter_column(
-        "ai_conversations",
-        "condition",
-        existing_type=sa.String(length=1),
-        nullable=True,
-    )
+    with op.batch_alter_table("ai_conversations") as batch_op:
+        batch_op.alter_column(
+            "condition",
+            existing_type=sa.String(length=1),
+            nullable=True,
+        )
 
 
 def downgrade() -> None:
     op.execute("UPDATE ai_conversations SET condition = 'B' WHERE condition IS NULL")
-    op.alter_column(
-        "ai_conversations",
-        "condition",
-        existing_type=sa.String(length=1),
-        nullable=False,
-    )
+    with op.batch_alter_table("ai_conversations") as batch_op:
+        batch_op.alter_column(
+            "condition",
+            existing_type=sa.String(length=1),
+            nullable=False,
+        )
