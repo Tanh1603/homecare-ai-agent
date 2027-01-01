@@ -513,7 +513,7 @@ def _render_evidence_blocks(
 
 
 _META_GUIDANCE_RE = re.compile(
-    r"(?i)^(?:"
+    r"(?i)^[\s•*–—-]*(?:\d+[.)]\s*)?(?:(?:note|summary|guidance|ghi\s+chú)\s*:\s*)?(?:"
     r"(?:present(?:ed|ing)?|show(?:n|ing)?|display(?:ed|ing)?|list(?:ed|ing)?|summariz(?:e|ed|ing)|return(?:ed|ing)?|provid(?:e|ed|ing))\s+(?:the\s+|a\s+|all\s+)?(?:single\s+|recent|customer|matching|available|found|relevant|requested|filtered|list\s+of|order|service|product|booking|device)"
     r"|(?:hiển\s+thị|trình\s+bày|liệt\s+kê|tóm\s+tắt|cung\s+cấp|trả\s+về)\s+(?:tóm\s+tắt\s+|danh\s+sách\s+|các\s+|những\s+|thông\s+tin\s+|chi\s+tiết\s+|về\s+|một\s+)*(?:đơn\s+hàng|dịch\s+vụ|sản\s+phẩm|lịch\s+hẹn|thiết\s+bị|kết\s+quả|thẻ)"
     r")"
@@ -521,15 +521,15 @@ _META_GUIDANCE_RE = re.compile(
 
 
 def _strip_meta_guidance(text: str | None) -> str | None:
-    """Drop LLM-to-UI meta-instructions accidentally placed in guidance_note."""
+    """Drop LLM-to-UI meta-instruction lines accidentally placed in guidance_note."""
     if not text:
         return None
-    cleaned = text.strip()
-    if not cleaned:
-        return None
-    if _META_GUIDANCE_RE.search(cleaned):
-        return None
-    return cleaned
+    kept = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not _META_GUIDANCE_RE.search(line)
+    ]
+    return "\n".join(kept) if kept else None
 
 
 def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:

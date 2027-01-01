@@ -509,6 +509,8 @@ def test_production_app_disables_openapi_and_docs() -> None:
         "Hiển thị tóm tắt danh sách đơn hàng cho người dùng theo yêu cầu.",
         "Hiển thị đơn hàng duy nhất của khách hàng một cách rõ ràng và ngắn gọn.",
         "Hiển thị các dịch vụ vệ sinh máy lạnh có giá dưới 300k từ các nhà cung cấp.",
+        "- Show the recent orders clearly.",
+        "Note: Present the recent order clearly.",
     ],
 )
 def test_meta_guidance_instructions_are_stripped(meta_note: str) -> None:
@@ -534,6 +536,31 @@ def test_meta_guidance_instructions_are_stripped(meta_note: str) -> None:
     assert meta_note not in reply.text
     assert "thuộc tài khoản bạn đang đăng nhập" in reply.text
     assert "Đã giao hàng" in reply.text
+
+
+def test_meta_guidance_drops_only_meta_line_and_keeps_legit_guidance() -> None:
+    evidence = {
+        "ev1": ReadResult(
+            ReadStatus.OK,
+            "orders",
+            items=(
+                {
+                    "ref": "ord_1",
+                    "status": "DELIVERED",
+                    "paymentMethod": "COD",
+                    "paymentStatus": "PAID",
+                    "totalAmount": 165000,
+                },
+            ),
+        )
+    }
+    note = "- Show the recent orders\nBạn có thể mở thẻ bên dưới để xem chi tiết."
+    reply = render_reply(
+        ReplyPlan(kind="answer", evidence_refs=["ev1"], guidance_note=note),
+        evidence,
+    )
+    assert "Show the recent orders" not in reply.text
+    assert "Bạn có thể mở thẻ bên dưới để xem chi tiết." in reply.text
 
 
 # 12. Atomic claim quota + active token reservation + Vietnam midnight + replay allowed
