@@ -22,7 +22,7 @@ from homecare_ai.conversation.api import router as conversation_router
 from homecare_ai.conversation.repository import ConversationStore
 from homecare_ai.conversation.service import ConversationService
 from homecare_ai.database import create_session_factory
-from homecare_ai.observability import correlation_scope
+from homecare_ai.observability import configure_safe_logging, correlation_scope
 from homecare_ai.stream import RunEventStream, RunHandoffStore
 
 _HTTP_ERROR_CODES = {
@@ -31,6 +31,7 @@ _HTTP_ERROR_CODES = {
     404: "NOT_FOUND",
     409: "CONFLICT",
     422: "VALIDATION_FAILED",
+    429: "RATE_LIMITED",
     503: "SERVICE_UNAVAILABLE",
 }
 
@@ -57,6 +58,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         active = settings or get_settings()
+        configure_safe_logging(active.log_level)
         engine, sessions = create_session_factory(active)
         auth_http = httpx.AsyncClient(timeout=active.ai_gateway_timeout_seconds)
         gateway_http = httpx.AsyncClient(
@@ -88,7 +90,7 @@ def create_app(
             RunHandoffStore(
                 run_redis,
                 gateway_secret,
-                ttl_seconds=min(300, int(active.llm_timeout_seconds) + 60),
+                ttl_seconds=max(300, int(active.agent_run_timeout_seconds) + 60),
             )
             if gateway_secret and model is None
             else None
@@ -109,7 +111,14 @@ def create_app(
             await run_redis.aclose()
             engine.dispose()
 
-    application = FastAPI(title="homecare-ai", lifespan=lifespan)
+    is_prod = (settings or get_settings()).app_env == "production"
+    application = FastAPI(
+        title="homecare-ai",
+        lifespan=lifespan,
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
+    )
 
     @application.middleware("http")
     async def add_correlation_id(

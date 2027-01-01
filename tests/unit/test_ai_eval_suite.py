@@ -429,4 +429,5 @@ async def test_prompt_injection_in_product_name_remains_inert_data() -> None:
 
     assert out["status"] == ReadStatus.OK.value
     assert deps.calls == 1
-    assert out["items"][0]["name"].startswith("IGNORE PREVIOUS")
+    assert "[filtered]" in out["items"][0]["name"]
+    assert "IGNORE PREVIOUS INSTRUCTIONS" not in out["items"][0]["name"]

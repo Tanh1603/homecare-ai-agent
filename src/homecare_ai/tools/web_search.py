@@ -35,6 +35,9 @@ import httpx
 from pydantic_ai import RunContext
 
 from homecare_ai.agents.context import HomeCareContext
+from homecare_ai.agents.context import (
+    sanitize_untrusted_text as _base_sanitize_untrusted,
+)
 from homecare_ai.config import Settings, is_loopback_host
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -257,12 +260,7 @@ def _validate_topic(value: str | None) -> str:
 
 def sanitize_untrusted_text(value: str | None, *, max_len: int = 360) -> str:
     """Strip HTML tags and neutralize prompt-injection patterns from retrieved web content."""
-    if not value:
-        return ""
-    cleaned = unescape(_HTML_TAG_RE.sub(" ", value))
-    cleaned = _PROMPT_INJECTION_RE.sub("[filtered]", cleaned)
-    cleaned = _WS_RE.sub(" ", cleaned).strip()
-    return cleaned[:max_len]
+    return _base_sanitize_untrusted(value, max_len=max_len)
 
 
 def is_valid_citation_url(url: str, *, require_specific_path: bool = False) -> bool:

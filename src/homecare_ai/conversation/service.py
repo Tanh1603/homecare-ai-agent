@@ -186,6 +186,14 @@ class ConversationService:
             has_more=has_more,
         )
 
+    async def check_quota(self, owner_id: str) -> tuple[bool, str | None]:
+        return await asyncio.to_thread(
+            self._store.check_user_quota,
+            owner_id,
+            daily_token_limit=self._settings.ai_user_daily_token_limit,
+            max_concurrent_runs=self._settings.ai_user_max_concurrent_runs,
+        )
+
     async def get_run(
         self, owner_id: str, conversation_id: UUID, run_id: UUID
     ) -> TurnView | None:
@@ -789,6 +797,49 @@ def _extract_image_dimensions(raw: bytes, mime: str) -> tuple[int, int]:
     raise ValueError("unsupported image MIME type")
 
 
+def _strip_jpeg_metadata(raw: bytes) -> bytes:
+    """Drop JPEG APP1 (EXIF/GPS/XMP), APP13 (IPTC), and COM segments without re-encoding."""
+    if len(raw) < 4 or not raw.startswith(b"\xff\xd8"):
+        return raw
+    out = bytearray(raw[:2])
+    pos = 2
+    n = len(raw)
+    while pos < n:
+        if raw[pos] != 0xFF:
+            out.extend(raw[pos:])
+            break
+        marker_start = pos
+        while pos < n and raw[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            out.extend(raw[marker_start:])
+            break
+        marker = raw[pos]
+        pos += 1
+        if marker == 0xDA:  # Start of Scan — copy remaining entropy data verbatim
+            out.extend(raw[marker_start:])
+            break
+        if marker == 0xD9:  # End of Image
+            out.extend(raw[marker_start:pos])
+            break
+        if (0xD0 <= marker <= 0xD7) or marker == 0x01:
+            out.extend(raw[marker_start:pos])
+            continue
+        if pos + 2 > n:
+            out.extend(raw[marker_start:])
+            break
+        seg_len = struct.unpack(">H", raw[pos : pos + 2])[0]
+        seg_end = pos + seg_len
+        if seg_len < 2 or seg_end > n:
+            out.extend(raw[marker_start:])
+            break
+        # Drop APP1 (EXIF/GPS/XMP), APP13 (IPTC), and COM comments
+        if marker not in (0xE1, 0xED, 0xFE):
+            out.extend(raw[marker_start:seg_end])
+        pos = seg_end
+    return bytes(out)
+
+
 def _decode_image_attachment(turn: TurnInput) -> tuple[bytes, str] | None:
     if not turn.image_base64:
         return None
@@ -808,6 +859,8 @@ def _decode_image_attachment(turn: TurnInput) -> tuple[bytes, str] | None:
         raise ValueError(f"image dimensions must be between 1 and {_MAX_IMAGE_DIM}px")
     if width * height > _MAX_IMAGE_PIXELS:
         raise ValueError("image exceeds maximum pixel count")
+    if mime == "image/jpeg":
+        raw = _strip_jpeg_metadata(raw)
     return raw, mime
 
 

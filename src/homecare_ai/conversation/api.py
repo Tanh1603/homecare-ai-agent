@@ -275,6 +275,12 @@ async def create_run(
         replay = await service.preflight(actor.subject, conversation_id, turn)
         if replay is not None:
             return envelope_response(status.HTTP_202_ACCEPTED, "Run replayed", replay)
+        allowed, quota_msg = await service.check_quota(actor.subject)
+        if not allowed:
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                quota_msg or "AI usage quota exceeded",
+            )
         settings: Settings = request.app.state.settings
         headers = {"Authorization": f"Bearer {actor.access_token}"}
         if correlation_id := current_correlation_id():
@@ -335,6 +341,12 @@ async def post_message(
             status.HTTP_200_OK,
             "Turn replayed",
             replayed_view,
+        )
+    allowed, quota_msg = await service.check_quota(actor.subject)
+    if not allowed:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            quota_msg or "AI usage quota exceeded",
         )
 
     settings: Settings = request.app.state.settings

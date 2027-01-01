@@ -1,14 +1,71 @@
 """Trusted per-run dependencies; none of these values come from model arguments."""
 
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from html import unescape
 from secrets import token_urlsafe
 from typing import Any
 
 from homecare_ai.clients.homecare import ConfirmedArea, HomeCareClients
 from homecare_ai.tools.evidence import ReadResult
 from homecare_ai.tools.references import ReferenceRegistry
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+_UNTRUSTED_INJECTION_RE = re.compile(
+    r"(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?"
+    r"|disregard\s+(?:all\s+)?(?:previous|prior)\s+instructions?"
+    r"|bỏ\s+qua\s+(?:mọi\s+|tất\s+cả\s+|các\s+)?(?:hướng\s+dẫn|chỉ\s+dẫn|quy\s+tắc)(?:\s+trên|\s+trước(?:\s+đó)?)?"
+    r"|you\s+are\s+now\s+|system\s*:\s*|assistant\s*:\s*"
+    r"|<\s*/?\s*(?:script|system|tool_call|instructions?)\b[^>]*>"
+    r"|call\s+tool\s+|gọi\s+công\s+cụ|execute\s+booking|override\s+policy"
+    r"|(?:reveal|show|print|in\s+ra|tiết\s+lộ)\s+(?:the\s+)?system\s+prompt)",
+    re.IGNORECASE,
+)
+_EXACT_SAFE_FIELDS = frozenset(
+    {
+        "ref",
+        "providerRef",
+        "deviceRef",
+        "requestRef",
+        "scheduleRef",
+        "createdAt",
+        "updatedAt",
+        "occurredAt",
+        "preferredStart",
+        "preferredEnd",
+        "validUntil",
+        "startsOn",
+        "endsOn",
+        "dueOn",
+        "completedAt",
+        "lastServicedAt",
+        "dispatchedAt",
+        "codCollectedAt",
+        "acceptedAt",
+        "reviewDeadlineAt",
+        "editableUntil",
+        "receivedAt",
+        "status",
+        "paymentStatus",
+        "paymentMethod",
+        "category",
+        "deviceType",
+        "priceType",
+    }
+)
+
+
+def sanitize_untrusted_text(value: str | None, *, max_len: int = 500) -> str:
+    """Strip HTML tags and neutralize prompt-injection patterns in untrusted free-text."""
+    if not value:
+        return ""
+    cleaned = unescape(_HTML_TAG_RE.sub(" ", value))
+    cleaned = _UNTRUSTED_INJECTION_RE.sub("[filtered]", cleaned)
+    cleaned = _WS_RE.sub(" ", cleaned).strip()
+    return cleaned[:max_len]
 
 
 @dataclass(frozen=True)
@@ -163,13 +220,15 @@ class HomeCareContext:
             self.delegations.append({"step": step, "status": status, "usable": usable})
 
 
-def _bound(value: Any) -> Any:
+def _bound(value: Any, *, key: str | None = None) -> Any:
     if isinstance(value, str):
-        return value[:500]
+        if key in _EXACT_SAFE_FIELDS:
+            return value[:500]
+        return sanitize_untrusted_text(value, max_len=500)
     if isinstance(value, list):
-        return [_bound(item) for item in value[:20]]
+        return [_bound(item, key=key) for item in value[:20]]
     if isinstance(value, dict):
-        return {key: _bound(item) for key, item in list(value.items())[:30]}
+        return {k: _bound(item, key=k) for k, item in list(value.items())[:30]}
     return value
 
 
