@@ -333,3 +333,37 @@ def test_production_app_disables_openapi_and_docs() -> None:
     assert prod_app.docs_url is None
     assert prod_app.redoc_url is None
     assert prod_app.openapi_url is None
+
+
+# 11. Meta-instructions accidentally put into guidance_note are stripped before rendering
+@pytest.mark.parametrize(
+    "meta_note",
+    [
+        "Present the recent order clearly to the customer.",
+        "Hiển thị tóm tắt danh sách đơn hàng cho người dùng theo yêu cầu.",
+        "Hiển thị các dịch vụ vệ sinh máy lạnh có giá dưới 300k từ các nhà cung cấp.",
+    ],
+)
+def test_meta_guidance_instructions_are_stripped(meta_note: str) -> None:
+    evidence = {
+        "ev1": ReadResult(
+            ReadStatus.OK,
+            "orders",
+            items=(
+                {
+                    "ref": "ord_1",
+                    "status": "DELIVERED",
+                    "paymentMethod": "COD",
+                    "paymentStatus": "PAID",
+                    "totalAmount": 165000,
+                },
+            ),
+        )
+    }
+    reply = render_reply(
+        ReplyPlan(kind="answer", evidence_refs=["ev1"], guidance_note=meta_note),
+        evidence,
+    )
+    assert meta_note not in reply.text
+    assert "thuộc tài khoản bạn đang đăng nhập" in reply.text
+    assert "Đã giao hàng" in reply.text

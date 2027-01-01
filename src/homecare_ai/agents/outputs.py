@@ -512,11 +512,31 @@ def _render_evidence_blocks(
     return blocks, has_actionable_catalog
 
 
+_META_GUIDANCE_RE = re.compile(
+    r"(?i)^(?:"
+    r"(?:present|show|display|list|summarize|return|provide)\s+(?:the\s+|a\s+|all\s+)?(?:recent|customer|matching|available|found|relevant|requested|filtered|list\s+of|order|service|product|booking|device)"
+    r"|(?:hiển\s+thị|trình\s+bày|liệt\s+kê|tóm\s+tắt|cung\s+cấp|trả\s+về)\s+(?:tóm\s+tắt\s+|danh\s+sách\s+|các\s+|những\s+|thông\s+tin\s+)+(?:đơn\s+hàng|dịch\s+vụ|sản\s+phẩm|lịch\s+hẹn|thiết\s+bị|kết\s+quả|thẻ)"
+    r")"
+)
+
+
+def _strip_meta_guidance(text: str | None) -> str | None:
+    """Drop LLM-to-UI meta-instructions accidentally placed in guidance_note."""
+    if not text:
+        return None
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    if _META_GUIDANCE_RE.search(cleaned):
+        return None
+    return cleaned
+
+
 def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
     refs = plan.evidence_refs
     if len(set(refs)) != len(refs) or any(ref not in evidence for ref in refs):
         raise ValueError("Invalid evidence references")
-    clean_guidance = (plan.guidance_note or "").strip() or None
+    clean_guidance = _strip_meta_guidance(plan.guidance_note)
     has_verified_catalog_evidence = any(
         evidence[ref].status == "OK"
         and evidence[ref].operation in {"services", "eligible_services", "products"}
