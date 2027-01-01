@@ -29,7 +29,7 @@ ai_conversations (if touched) → ai_turns → ai_quota_reservations → ai_user
 | --- | --- | --- |
 | **Idempotency Replay** | Duplicate `idempotency_key` on `claim()` | Returns existing turn without double-reserving quota |
 | **Concurrent Quota Contention** | Parallel claims exceeding concurrent/daily cap | Atomic reservation rejects excess claims cleanly (`QuotaExceededError`) |
-| **Midnight UTC Rollover** | Reservation created on `D`, settled on `D+1` | Settlement reconciles against `reservation.quota_date`, never corrupting `D+1` budget |
+| **Midnight Rollover (`Asia/Ho_Chi_Minh`)** | Reservation created on VN date `D`, settled on `D+1` | Settlement reconciles against `reservation.quota_date` (`Asia/Ho_Chi_Minh`), never corrupting `D+1` budget |
 | **Stale Worker Fencing** | Old worker with outdated `lease_epoch` attempts `heartbeat_run` / `mark_streaming` / `finish_run` | Returns `False`, leaves DB untouched, increments `stale_write_rejections_total` |
 | **`finish_run` 0-row CAS Miss** | `cancel_requested_at` or `deadline_at` fires during execution | Worker calls `inspect_run_state()` → transitions cleanly via `stop_run()` under precedence rules |
 | **Outbox Re-queue Reset** | Lease recovery re-queues failed attempt (`attempt_count < max_attempts`) | Resets `published=False, created_at=now` on existing `RunOutboxRow` (no `UNIQUE(run_id)` conflict) |

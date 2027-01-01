@@ -724,10 +724,13 @@ class ConversationStore:
         worker_id: str,
         reply: str,
         *,
+        lease_epoch: int,
         prepared_override: dict[str, Any] | None = None,
-        lease_epoch: int | None = None,
     ) -> bool:
         now = datetime.now(UTC)
+        if lease_epoch <= 0:
+            METRICS.inc("stale_write_rejections_total")
+            return False
         with self._sessions.begin() as session:
             # Canonical lock order: ai_conversations -> ai_turns -> ai_quota_reservations -> ai_user_quotas.
             turn_conv_id = session.scalar(
@@ -751,16 +754,17 @@ class ConversationStore:
                 or row.cancel_requested
             ):
                 return False
-            if row.worker_id != worker_id or (
-                lease_epoch is not None and (row.lease_epoch or 0) != lease_epoch
+            lease_exp = _as_utc(row.lease_until)
+            if (
+                row.worker_id != worker_id
+                or (row.lease_epoch or 0) != lease_epoch
+                or lease_exp is None
+                or lease_exp <= now
             ):
                 METRICS.inc("stale_write_rejections_total")
                 return False
-            lease_exp = _as_utc(row.lease_until)
             deadline = _as_utc(row.deadline_at)
-            if (lease_exp is not None and lease_exp <= now) or (
-                deadline is not None and now >= deadline
-            ):
+            if deadline is not None and now >= deadline:
                 return False
 
             row.reply = bound_reply(reply)
@@ -811,8 +815,11 @@ class ConversationStore:
         run_id: UUID,
         worker_id: str,
         *,
-        lease_epoch: int | None = None,
+        lease_epoch: int,
     ) -> bool:
+        if lease_epoch <= 0:
+            METRICS.inc("stale_write_rejections_total")
+            return False
         now = datetime.now(UTC)
         with self._sessions.begin() as session:
             stmt = (
@@ -820,16 +827,16 @@ class ConversationStore:
                 .where(
                     TurnRow.id == str(run_id),
                     TurnRow.worker_id == worker_id,
+                    TurnRow.lease_epoch == lease_epoch,
                     TurnRow.status == "RUNNING",
                     TurnRow.cancel_requested.is_(False),
-                    or_(TurnRow.lease_until.is_(None), TurnRow.lease_until > now),
+                    TurnRow.lease_until.is_not(None),
+                    TurnRow.lease_until > now,
                     or_(TurnRow.deadline_at.is_(None), TurnRow.deadline_at > now),
                 )
                 .values(status="STREAMING")
                 .returning(TurnRow.id)
             )
-            if lease_epoch is not None:
-                stmt = stmt.where(TurnRow.lease_epoch == lease_epoch)
             changed = session.scalar(stmt)
             return changed is not None
 
@@ -856,15 +863,18 @@ class ConversationStore:
         run_id: UUID,
         worker_id: str,
         *,
+        lease_epoch: int,
         cancelled: bool = False,
         timed_out: bool = False,
         error_reply: str | None = None,
         error_code: str | None = None,
         usage: dict[str, Any] | None = None,
         usage_status: str = "UNKNOWN",
-        lease_epoch: int | None = None,
-        enable_timed_out_status: bool = True,
+        enable_timed_out_status: bool = False,
     ) -> bool:
+        if lease_epoch <= 0:
+            METRICS.inc("stale_write_rejections_total")
+            return False
         now = datetime.now(UTC)
         with self._sessions.begin() as session:
             # Canonical lock order: ai_conversations -> ai_turns -> ai_quota_reservations -> ai_user_quotas.
@@ -881,15 +891,16 @@ class ConversationStore:
             row = session.scalar(
                 select(TurnRow).where(TurnRow.id == str(run_id)).with_for_update()
             )
+            lease_exp = _as_utc(row.lease_until) if row is not None else None
             if (
                 row is None
                 or row.status in TERMINAL_RUN_STATUSES
                 or row.status not in {"RUNNING", "STREAMING"}
                 or row.worker_id != worker_id
+                or (row.lease_epoch or 0) != lease_epoch
+                or lease_exp is None
+                or lease_exp <= now
             ):
-                METRICS.inc("stale_write_rejections_total")
-                return False
-            if lease_epoch is not None and (row.lease_epoch or 0) != lease_epoch:
                 METRICS.inc("stale_write_rejections_total")
                 return False
 

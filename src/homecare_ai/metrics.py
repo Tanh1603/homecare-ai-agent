@@ -6,14 +6,13 @@ import threading
 from collections import defaultdict
 from dataclasses import dataclass
 
-# Conservative per-1M-token USD pricing table (fallback used for unknown models).
+# Conservative per-1M-token USD pricing table for HomeCare Gemini models (+ fallback).
 _MODEL_PRICING_PER_1M_USD: dict[str, tuple[float, float]] = {
-    "gemini-3.5-flash-lite": (0.10, 0.40),
+    "gemini-3.1-flash-lite-preview": (0.10, 0.40),
     "gemini-3.1-flash-lite": (0.10, 0.40),
     "gemini-2.5-flash-lite": (0.10, 0.40),
     "gemini-2.5-flash": (0.15, 0.60),
     "gemini-2.0-flash": (0.10, 0.40),
-    "gpt-4o-mini": (0.15, 0.60),
 }
 _DEFAULT_PRICING_PER_1M_USD: tuple[float, float] = (0.15, 0.60)
 

@@ -69,7 +69,7 @@ class Settings(BaseSettings):
     agent_run_timeout_seconds: float = Field(default=300, gt=0)
     ai_user_daily_token_limit: int = Field(default=300000, gt=0)
     ai_user_max_concurrent_runs: int = Field(default=2, gt=0)
-    ai_enable_timed_out_status: bool = True
+    ai_enable_timed_out_status: bool = False
     ai_run_max_attempts: int = Field(default=3, ge=1, le=5)
     ai_lease_heartbeat_seconds: float = Field(default=15.0, gt=0, le=120)
     ai_cancel_poll_interval_seconds: float = Field(default=0.5, gt=0.05, le=10)

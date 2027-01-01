@@ -463,3 +463,93 @@ async def test_poll_loop_survives_transient_db_error(
         assert calls["n"] >= 3
     finally:
         await monitor.stop()
+
+
+def test_mandatory_fencing_blocks_old_worker_after_reclaim_and_null_or_expired_lease() -> (
+    None
+):
+    store, sessions = _make_store()
+    conv = store.create("owner-fence-strict")
+    _, queued = store.enqueue_run(
+        "owner-fence-strict",
+        UUID(conv.id),
+        TurnInput(message_id=uuid4(), expected_version=0, message="Strict fencing"),
+        {"source_text": "Ok"},
+    )
+    assert queued is not None
+    run_id = UUID(queued.id)
+
+    # Worker 1 claims epoch, then its lease expires and Worker 2 reclaims with a higher epoch.
+    c1 = store.claim_run(run_id, "worker-old", lease_seconds=60)
+    assert c1 is not None and c1.lease_epoch >= 1
+    with sessions.begin() as s:
+        row = s.get(TurnRow, queued.id)
+        assert row is not None
+        row.lease_until = datetime.now(UTC) - timedelta(seconds=5)
+    store.recover_stale_leases(limit=10, allow_requeue=True)
+    c2 = store.claim_run(run_id, "worker-new", lease_seconds=60)
+    assert c2 is not None and c2.lease_epoch > c1.lease_epoch
+
+    # Old worker MUST NOT write STREAMING, COMPLETED, or FAILED (even with new epoch or old epoch).
+    assert (
+        store.mark_streaming(run_id, "worker-old", lease_epoch=c1.lease_epoch) is False
+    )
+    assert (
+        store.finish_run(run_id, "worker-old", "stale", lease_epoch=c1.lease_epoch)
+        is False
+    )
+    assert (
+        store.stop_run(
+            run_id, "worker-old", lease_epoch=c1.lease_epoch, cancelled=False
+        )
+        is False
+    )
+    # Wrong epoch from worker-new is also rejected.
+    assert store.mark_streaming(run_id, "worker-new", lease_epoch=0) is False
+    assert (
+        store.finish_run(run_id, "worker-new", "bad-epoch", lease_epoch=c1.lease_epoch)
+        is False
+    )
+    assert store.stop_run(run_id, "worker-new", lease_epoch=c1.lease_epoch) is False
+
+    # NULL lease_until MUST be rejected on all worker write transitions.
+    with sessions.begin() as s:
+        row = s.get(TurnRow, queued.id)
+        assert row is not None
+        row.lease_until = None
+    assert (
+        store.mark_streaming(run_id, "worker-new", lease_epoch=c2.lease_epoch) is False
+    )
+    assert (
+        store.finish_run(run_id, "worker-new", "null-lease", lease_epoch=c2.lease_epoch)
+        is False
+    )
+    assert store.stop_run(run_id, "worker-new", lease_epoch=c2.lease_epoch) is False
+
+    # Expired lease_until MUST be rejected on all worker write transitions.
+    with sessions.begin() as s:
+        row = s.get(TurnRow, queued.id)
+        assert row is not None
+        row.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+    assert (
+        store.mark_streaming(run_id, "worker-new", lease_epoch=c2.lease_epoch) is False
+    )
+    assert (
+        store.finish_run(run_id, "worker-new", "exp-lease", lease_epoch=c2.lease_epoch)
+        is False
+    )
+    assert store.stop_run(run_id, "worker-new", lease_epoch=c2.lease_epoch) is False
+
+    # Restore valid lease -> worker-new succeeds cleanly with matching epoch.
+    with sessions.begin() as s:
+        row = s.get(TurnRow, queued.id)
+        assert row is not None
+        row.lease_until = datetime.now(UTC) + timedelta(seconds=60)
+    assert (
+        store.mark_streaming(run_id, "worker-new", lease_epoch=c2.lease_epoch) is True
+    )
+    assert (
+        store.finish_run(run_id, "worker-new", "fresh", lease_epoch=c2.lease_epoch)
+        is True
+    )
+    assert store.get_run_status(run_id) == "COMPLETED"

@@ -13,7 +13,7 @@
 | **Cooperative Cancellation** | **READY** | DB source of truth + Redis Pub/Sub fast path (with reconnect + DB re-read) + continuous DB polling fallback + child `asyncio.Task` propagation (`src/homecare_ai/cancellation.py`) |
 | **Tool Reliability & Isolation** | **READY** | Thin 8-stage `ToolGateway` wrapping all 21 tools; per-upstream circuit breaker (1 failure/logical call, exempting `4xx`/validation/`CancelledError`); `21 × 9 = 189` matrix PASS |
 | **Zero-Downtime DB Migration** | **READY** | Expand-Contract Alembic `0007`, `VARCHAR` status, `ai_enable_timed_out_status` flag, reversible `TIMED_OUT -> FAILED` downgrade verified (`test_rolling_migration_compat.py`) |
-| **Observability & Alerting** | **READY** | `/metrics` Prometheus endpoint (`src/homecare_ai/metrics.py`) + `docs/quality/ALERT_RULES.yml` covering reservation aging, reconciliation backlog, timeout rate, stale writes, breaker opens |
+| **Observability & Alerting** | **READY (Lightweight Per-Pod)** | Internal-only `/metrics` Prometheus endpoint (`src/homecare_ai/metrics.py`, blocked for public IPs in prod + ClusterIP only) + `docs/quality/ALERT_RULES.yml`. **Note:** `MetricsRegistry` holds in-process per-pod counters that reset on pod restart (lightweight CI/reference telemetry; persistent multi-pod alerting requires Prometheus/Grafana Alloy scraping). |
 | **Real PostgreSQL & DEV Verification** | **VERIFIED ON DEV** | `alembic upgrade head` (`0007`) live on DEV `ai_agent_db`, 10-thread PG `FOR UPDATE` quota contention (2/8), 8-thread `FOR UPDATE SKIP LOCKED` sweepers (0 deadlocks), 3/3 Postgres+RabbitMQ+Redis+Compose integration tests PASS |
 
 ## 2. SLO Targets & Alert Mapping

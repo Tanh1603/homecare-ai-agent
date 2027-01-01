@@ -14,7 +14,7 @@ from homecare_ai.agents.context import HomeCareContext
 from homecare_ai.cancellation import CancellationToken, RunCancelledError
 from homecare_ai.clients.homecare import ConfirmedArea, HomeCareClient, HomeCareClients
 from homecare_ai.clients.homecare.errors import ReadStatus
-from homecare_ai.tools.gateway import (
+from homecare_ai.clients.homecare.gateway import (
     ToolGateway,
     UpstreamCircuitBreaker,
     safe_enum_label,

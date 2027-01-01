@@ -19,12 +19,12 @@
 ## 2. Correctness Invariants & Refinements Sign-Off
 
 - [x] **Canonical Lock Order:** `ai_conversations` → `ai_turns` → `ai_quota_reservations` → `ai_user_quotas`. Quota Reconciliation Sweeper never calls Lease Recovery under reservation lock (skips non-terminal turns).
-- [x] **Fenced Worker Transitions:** `claim_run`, `heartbeat_run`, `mark_streaming`, `finish_run`, `stop_run` require matching `(worker_id, lease_epoch)`; stale writes return `False` and increment `stale_write_rejections_total`.
+- [x] **Fenced Worker Transitions:** `claim_run`, `heartbeat_run`, `mark_streaming`, `finish_run`, `stop_run` **mandate** matching `(worker_id, lease_epoch)` AND active `lease_until > NOW()` (rejecting `NULL`/expired leases or missing/stale `lease_epoch` and incrementing `stale_write_rejections_total`).
 - [x] **`finish_run` 0-row CAS Miss:** Worker re-reads via `inspect_run_state` — if still owner and blocked by `cancel_requested_at` or `deadline_at`, calls `stop_run` under Cancel-vs-Deadline precedence; if fencing lost or already terminal, exits quietly and increments `stale_write_rejections_total`.
-- [x] **Atomic Quota & Midnight Rollover:** `ai_quota_reservations.quota_date` binds settlement to the reservation's UTC date; `usage_status` (`KNOWN | ESTIMATED | UNKNOWN`) persisted in both `ai_quota_reservations` and `TurnRow.usage`.
+- [x] **Atomic Quota & Midnight Rollover (`Asia/Ho_Chi_Minh`):** `ai_quota_reservations.quota_date` binds settlement to the reservation's Vietnam (`Asia/Ho_Chi_Minh`) date; `usage_status` (`KNOWN | ESTIMATED | UNKNOWN`) persisted in both `ai_quota_reservations` and `TurnRow.usage`.
 - [x] **Outbox Re-queue Safety:** Lease recovery resets `published=False, created_at=now` on existing `ai_run_outbox` row (no `UNIQUE(run_id)` violation).
 - [x] **Thin `ToolGateway` & Circuit Breaker:** 8-stage middleware wrapping Backend HTTP and Web Search; `UpstreamCircuitBreaker` counts 1 failure per logical call after read-only retries exhaust and never counts `CancelledError`, `4xx`, or `InputSchemaValidator`.
-- [x] **Expand-Contract Migration `0007`:** `VARCHAR` status column (no PG `ENUM` lock), nullable/defaulted columns, `ai_enable_timed_out_status` feature flag, reversible downgrade mapping `TIMED_OUT -> FAILED` with `usage.error_code = "RUN_TIMED_OUT"`.
+- [x] **Expand-Contract Migration `0007`:** `VARCHAR` status column (no PG `ENUM` lock), nullable/defaulted columns, `ai_enable_timed_out_status` defaults to `False` for safe rolling rollout, reversible downgrade mapping `TIMED_OUT -> FAILED` with `usage.error_code = "RUN_TIMED_OUT"`.
 
 ## 3. Deployment & Rollback Readiness
 

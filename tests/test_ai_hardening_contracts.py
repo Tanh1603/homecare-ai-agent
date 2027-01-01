@@ -191,7 +191,10 @@ def test_conversation_history_endpoint_pagination_preview_and_owner_isolation() 
     claimed1 = store.claim_run(UUID(row1.id), "w-1", 60)
     assert claimed1 is not None
     assert store.finish_run(
-        UUID(row1.id), "w-1", "Máy lạnh Daikin còn bảo hành đến 2027-06-01."
+        UUID(row1.id),
+        "w-1",
+        "Máy lạnh Daikin còn bảo hành đến 2027-06-01.",
+        lease_epoch=claimed1.lease_epoch,
     )
 
     # Queue second active run (not yet completed)

@@ -310,7 +310,7 @@ async def process_run(
         return  # Duplicate delivery, cancelled run, or prior worker ownership.
     lease_epoch = row.lease_epoch or 0
     enable_timed_out = (
-        settings.ai_enable_timed_out_status if settings is not None else True
+        settings.ai_enable_timed_out_status if settings is not None else False
     )
     poll_s = settings.ai_cancel_poll_interval_seconds if settings is not None else 0.5
     hb_s = settings.ai_lease_heartbeat_seconds if settings is not None else 15.0

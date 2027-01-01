@@ -1,7 +1,7 @@
 # HomeCare AI Agent — Tool Test Matrix (`21 × 9`)
 
 **Test Suite:** `tests/unit/test_tool_gateway_matrix.py`  
-**Gateway Implementation:** `src/homecare_ai/clients/homecare/gateway.py` (re-exported via `src/homecare_ai/tools/gateway.py`)  
+**Gateway Implementation:** `src/homecare_ai/clients/homecare/gateway.py`  
 **Observed Result:** **189/189 parametrized matrix cases PASS** + dedicated Circuit Breaker, Enum Boundary, Upstream Isolation, and Cancellation tests PASS (part of `404 passed, 6 skipped`).
 
 ## 1. Eight-Stage `ToolGateway` Middleware Pipeline
