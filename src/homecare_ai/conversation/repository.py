@@ -422,6 +422,57 @@ class ConversationStore:
                 active_runs[conv_id] = UUID(turn_id)
         return previews, active_runs
 
+    def check_user_quota(
+        self,
+        owner_id: str,
+        *,
+        daily_token_limit: int,
+        max_concurrent_runs: int,
+    ) -> tuple[bool, str | None]:
+        """Enforce per-user concurrent active runs and daily token budget."""
+        now = datetime.now(UTC)
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        with self._sessions() as session:
+            rows = session.execute(
+                select(TurnRow.status, TurnRow.usage, TurnRow.created_at)
+                .join(ConversationRow, TurnRow.conversation_id == ConversationRow.id)
+                .where(
+                    ConversationRow.owner_id == owner_id,
+                    or_(
+                        TurnRow.created_at >= day_start,
+                        TurnRow.status.in_(("QUEUED", "RUNNING", "STREAMING")),
+                    ),
+                )
+            ).all()
+        active_count = 0
+        daily_tokens = 0
+        for row_status, row_usage, created_at in rows:
+            if row_status in {"QUEUED", "RUNNING", "STREAMING"}:
+                active_count += 1
+            created_utc = _as_utc(created_at)
+            if (
+                created_utc is not None
+                and created_utc >= day_start
+                and isinstance(row_usage, dict)
+            ):
+                inp = row_usage.get("input_tokens")
+                out = row_usage.get("output_tokens")
+                if isinstance(inp, int) and not isinstance(inp, bool):
+                    daily_tokens += inp
+                if isinstance(out, int) and not isinstance(out, bool):
+                    daily_tokens += out
+        if active_count >= max_concurrent_runs:
+            return (
+                False,
+                f"Bạn đang có {active_count} lượt xử lý chạy đồng thời. Vui lòng đợi hoàn tất rồi gửi tiếp.",
+            )
+        if daily_tokens >= daily_token_limit:
+            return (
+                False,
+                "Bạn đã đạt hạn mức sử dụng trợ lý AI trong ngày. Vui lòng quay lại vào ngày mai.",
+            )
+        return True, None
+
     def get_turn(
         self, owner_id: str, conversation_id: UUID, run_id: UUID
     ) -> TurnRow | None:

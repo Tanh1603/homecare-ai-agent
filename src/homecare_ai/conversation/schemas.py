@@ -116,6 +116,14 @@ class DiagnosticSource(BaseModel):
     applicable_models: str | None = Field(default=None, max_length=120)
     official_source: bool = False
 
+    @model_validator(mode="after")
+    def validate_safe_url(self) -> "DiagnosticSource":
+        trimmed = self.url.strip()
+        if not trimmed.startswith(("https://", "http://")):
+            raise ValueError("source url must use http or https scheme")
+        self.url = trimmed
+        return self
+
 
 class UiBlock(BaseModel):
     """Bounded, backend-validated native UI block derived strictly from verified tool evidence."""

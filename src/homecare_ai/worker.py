@@ -28,7 +28,7 @@ from homecare_ai.config import Settings, get_settings
 from homecare_ai.conversation.repository import ConversationStore, bound_reply
 from homecare_ai.conversation.service import _build_turn_ui_blocks
 from homecare_ai.database import create_session_factory
-from homecare_ai.observability import correlation_scope
+from homecare_ai.observability import configure_safe_logging, correlation_scope
 from homecare_ai.queue import declare_run_queue, publish_pending_runs
 from homecare_ai.stream import RunEventStream, RunHandoffStore
 from homecare_ai.tools.references import ReferenceRegistry
@@ -450,7 +450,7 @@ async def run_worker(settings: Settings) -> None:
         RunHandoffStore(
             redis,
             gateway_secret,
-            ttl_seconds=min(300, int(settings.llm_timeout_seconds) + 60),
+            ttl_seconds=max(300, int(settings.agent_run_timeout_seconds) + 60),
         )
         if gateway_secret
         else None
@@ -494,8 +494,9 @@ async def run_worker(settings: Settings) -> None:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO)
-    asyncio.run(run_worker(get_settings()))
+    settings = get_settings()
+    configure_safe_logging(settings.log_level)
+    asyncio.run(run_worker(settings))
 
 
 if __name__ == "__main__":
