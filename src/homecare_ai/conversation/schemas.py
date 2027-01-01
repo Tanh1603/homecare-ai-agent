@@ -180,6 +180,13 @@ class UiBlock(BaseModel):
     ends_on: str | None = None
     cadence_months: int | None = None
     scheduled_start: str | None = None
+    coverage_matched: bool | None = None
+    bookable: bool | None = None
+    slot_verified: bool | None = None
+    badge_variant: (
+        Literal["default", "secondary", "outline", "success", "warning", "destructive"]
+        | None
+    ) = None
     items: list[str] | None = None
 
 
@@ -200,6 +207,7 @@ class TurnView(BaseModel):
     message_id: UUID
     version: int
     reply: str | None = None
+    lead_text: str | None = None
     reply_kind: str | None = None
     requested_fields: list[str] = Field(default_factory=list)
     evidence_refs: list[str] = Field(default_factory=list)
@@ -226,6 +234,7 @@ class MessageTurnView(BaseModel):
     prompt: str
     attachments: list[TurnAttachment] = Field(default_factory=list)
     reply: str | None = None
+    lead_text: str | None = None
     reply_kind: str | None = None
     requested_fields: list[str] = Field(default_factory=list)
     ui_blocks: list[UiBlock] = Field(default_factory=list)

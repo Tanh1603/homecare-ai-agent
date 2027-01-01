@@ -3,12 +3,11 @@
 import asyncio
 import json
 import logging
-import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from time import perf_counter
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -37,11 +36,50 @@ from homecare_ai.agents.outputs import (
     render_reply,
 )
 from homecare_ai.config import Settings
+from homecare_ai.context.budget import (
+    IMAGE_HISTORY_PLACEHOLDER as _IMAGE_HISTORY_PLACEHOLDER,
+)
+from homecare_ai.context.budget import (
+    build_shown_items_index as _build_shown_items_index_raw,
+)
+from homecare_ai.context.budget import (
+    compact_history_messages,
+)
+from homecare_ai.context.budget import (
+    strip_binary_parts as _strip_binary_parts,
+)
 from homecare_ai.observability import current_correlation_id
+from homecare_ai.policy.guard import (
+    CONVERSATION_TOO_LONG_REPLY,
+    IN_SCOPE_FALLBACK_REPLY,
+    OUT_OF_SCOPE_REFUSAL_REPLY,
+    PRIVACY_REFUSAL_REPLY,
+    classify_policy_refusal,
+    evaluate_preflight_policy,
+    is_in_scope_hint,
+)
+from homecare_ai.policy.guard import (
+    classify_policy_refusal as _classify_policy_refusal,
+)
+from homecare_ai.policy.guard import (
+    identifier_grounding_tag as _identifier_grounding_tag,
+)
+from homecare_ai.policy.guard import (
+    is_foreign_account_lookup as _is_foreign_account_lookup,
+)
 from homecare_ai.tools.household import plan_multi_device_maintenance
 from homecare_ai.tools.provider import ServiceCategoryCache
 from homecare_ai.tools.toolsets import build_toolsets
 from homecare_ai.tools.web_search import build_web_search_tool
+from homecare_ai.workflows.diagnosis import DIAGNOSIS_PROMPT as DIAGNOSTIC_SPECIALIST
+from homecare_ai.workflows.maintenance import (
+    MAINTENANCE_PROMPT as MAINTENANCE_PLANNING_SPECIALIST,
+)
+from homecare_ai.workflows.router import (
+    build_vague_clarification,
+    off_hours_disclosure,
+    route_turn,
+)
 
 logger = logging.getLogger(__name__)
 ARCHITECTURE_ID = "multi_agent_1x3"
@@ -107,32 +145,6 @@ abstention or unavailable when unsupported or insufficient.
 Do not output free-form business facts, raw UUIDs, or tool names.
 Ask the smallest useful clarification for ambiguous resource selection or missing saved address.
 """
-
-DIAGNOSTIC_SPECIALIST = (
-    "You are the Diagnostic Agent. Analyze reported symptoms and any attached appliance image. "
-    "Separate visual observations from possible causes, explain uncertainty without inventing "
-    "numerical confidence scores, detect electrical/fire/gas/water hazards and set safety_status, "
-    "never advise hazardous repairs, and recommend professional inspection when needed. "
-    "If an attached image is blurry, too dark, unrelated to home appliances, or contradicts the user's text, "
-    "state clearly what is (or is not) visible, set uncertainty='high', list missing_information, and ask for a clearer photo — never fabricate a fault. "
-    "When researching public error codes, manuals, specs, or troubleshooting, call "
-    "search_technical_web with ONLY structured technical fields (appliance_type, brand, model, "
-    "error_code, symptoms) — NEVER pass customer names, addresses, phones, emails, tokens, or IDs. "
-    "Return verified source_id values in WorkerResult.source_ids; never invent URLs or claim "
-    "official_source=true. Never use search_technical_web for HomeCare prices, inventory, "
-    "availability, personal warranties, bookings, or orders."
-)
-
-MAINTENANCE_PLANNING_SPECIALIST = (
-    "You are the Maintenance Planning Agent. Inspect owned household devices, warranties, "
-    "care history, and existing maintenance schedules. For multi-device maintenance plans "
-    "(3/6/12-month horizons), call plan_multi_device_maintenance(horizon_months=...) to compute "
-    "a deterministic, prioritized plan from verified devices and schedules. "
-    "Use search_technical_web only for general manufacturer maintenance documentation with "
-    "structured technical fields (never customer PII) and return verified source_id values in "
-    "WorkerResult.source_ids. Never invent manufacturer intervals or prices; mark missing info "
-    "for clarification."
-)
 
 SERVICE_LIFECYCLE_SPECIALIST = (
     "You are the Service and Lifecycle Agent. Handle service catalog search, confirmed-area "
@@ -544,30 +556,8 @@ def manifest(s: Settings) -> dict[str, Any]:
 
 
 def _build_shown_items_index(plan: ReplyPlan, evidence: Mapping[str, Any]) -> str:
-    """Build a compact 1-line numbered index of shown items for #1/#2 follow-up references."""
-    entries: list[str] = []
-    for ref in plan.evidence_refs:
-        rec = evidence.get(ref)
-        if rec is None or getattr(rec, "status", None) != "OK":
-            continue
-        if getattr(rec, "operation", None) not in {
-            "services",
-            "eligible_services",
-            "products",
-            "devices",
-        }:
-            continue
-        for item in getattr(rec, "items", [])[:5]:
-            if not isinstance(item, dict):
-                continue
-            label = (
-                item.get("title") or item.get("name") or item.get("displayName") or ""
-            )
-            if isinstance(label, str) and label.strip():
-                entries.append(f"#{len(entries) + 1} {label.strip()[:70]}")
-            if len(entries) >= 5:
-                break
-    return f"[Các mục đã hiển thị: {'; '.join(entries)}]" if entries else ""
+    """Delegate to Layer 1 context budget index builder."""
+    return _build_shown_items_index_raw(plan.evidence_refs, evidence)
 
 
 @dataclass(frozen=True)
@@ -601,19 +591,22 @@ async def run_turn(
     plan: ReplyPlan | None = None
     today_vn = datetime.now(VIETNAM_TZ).date().isoformat()
     prompt_text = f"[date_vn={today_vn}] {message}"
-    # Deterministic policy guardrail: ALWAYS run FIRST for every turn (including turns
+    # Layer 1 deterministic policy guardrail: ALWAYS run FIRST for every turn (including turns
     # with attached images) before touching/resolving image payloads so attaching a
     # photo can never bypass privacy or injection checks or trigger image processing.
-    policy_refusal = classify_policy_refusal(message)
-    if policy_refusal is None and _is_foreign_account_lookup(
-        message, reads.actor_email, reads.actor_phone
-    ):
-        policy_refusal = PRIVACY_REFUSAL_REPLY
-    if policy_refusal is not None:
-        refusal_plan = ReplyPlan(kind="abstention")
+    decision = evaluate_preflight_policy(
+        message,
+        actor_email=reads.actor_email,
+        actor_phone=reads.actor_phone,
+    )
+    if not decision.allowed and decision.refusal_text is not None:
+        refusal_plan = ReplyPlan(
+            kind="abstention",
+            subject_scope=decision.subject_scope or "out_of_domain",
+        )
         refusal_reply = Reply(
             kind="abstention",
-            text=policy_refusal,
+            text=decision.refusal_text,
         )
         reads.image_content = None
         reads.images = ()
@@ -621,6 +614,7 @@ async def run_turn(
             reply=refusal_reply,
             usage={
                 "architecture": ARCHITECTURE_ID,
+                "workflow_branch": "safety_refusal",
                 "provider": s.llm_provider,
                 "model": s.llm_model,
                 "requests": 0,
@@ -642,10 +636,60 @@ async def run_turn(
         if images
         else ((image_content,) if image_content is not None else ())
     )
-    grounding_tag = _identifier_grounding_tag(
-        message, reads.actor_email, reads.actor_phone
+    clarification = build_vague_clarification(
+        message,
+        has_image=bool(resolved_images),
+        history_len=len(history),
     )
-    grounded_prompt = f"{grounding_tag} {prompt_text}" if grounding_tag else prompt_text
+    if clarification is not None:
+        clar_text, clar_fields = clarification
+        clar_plan = ReplyPlan(
+            kind="clarification",
+            requested_fields=cast(Any, clar_fields),
+        )
+        clar_reply = Reply(
+            kind="clarification",
+            text=clar_text,
+            requested_fields=cast(Any, list(clar_fields)),
+        )
+        compact_pair = [
+            ModelRequest(parts=[UserPromptPart(content=prompt_text[:1200])]),
+            ModelResponse(parts=[TextPart(content=clar_text)]),
+        ]
+        return TurnResult(
+            reply=clar_reply,
+            usage={
+                "architecture": ARCHITECTURE_ID,
+                "workflow_branch": "discovery",
+                "provider": s.llm_provider,
+                "model": s.llm_model,
+                "requests": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "tool_calls": 0,
+                "http_reads": 0,
+                "has_image": 0,
+                "image_count": 0,
+                "elapsed_ms": round((perf_counter() - started) * 1000),
+            },
+            failed=False,
+            message_history=json.loads(
+                ModelMessagesTypeAdapter.dump_json(compact_pair)
+            ),
+            plan=clar_plan,
+        )
+    route = route_turn(
+        message,
+        has_image=bool(resolved_images),
+        policy_allowed=True,
+    )
+    grounding_tag = decision.grounding_tag
+    route_hint = route.prompt_directive()
+    grounded_prompt = (
+        f"{grounding_tag} {route_hint} {prompt_text}"
+        if grounding_tag
+        else f"{route_hint} {prompt_text}"
+    )
     image_instruction = (
         ""
         if grounding_tag == "[identifier_grounding=foreign_identifier_present]"
@@ -687,6 +731,38 @@ async def run_turn(
                 reads.evidence.clear()
             reply = render_reply(result.output, reads.evidence)
             plan = result.output
+            if route.off_hours_phrase and reply.kind not in {
+                "abstention",
+                "safety_escalation",
+            }:
+                notice = off_hours_disclosure(route.off_hours_phrase)
+                lower_reply = reply.text.lower()
+                if not any(
+                    kw in lower_reply
+                    for kw in ("chưa thể xác nhận", "chưa xác nhận", "ngoài giờ")
+                ):
+                    reply = Reply(
+                        kind=reply.kind,
+                        text=f"{notice}\n\n{reply.text}",
+                        evidence_refs=reply.evidence_refs,
+                        requested_fields=reply.requested_fields,
+                        presentation_intent=reply.presentation_intent,
+                    )
+                for ev_ref, ev_rec in list(reads.evidence.items()):
+                    if (
+                        ev_rec.operation in {"services", "eligible_services"}
+                        and ev_rec.items
+                    ):
+                        reads.evidence[ev_ref] = type(ev_rec)(
+                            ev_rec.status,
+                            ev_rec.operation,
+                            items=tuple(
+                                {**item, "slotVerified": False} for item in ev_rec.items
+                            ),
+                            page=ev_rec.page,
+                            total_pages=ev_rec.total_pages,
+                            truncated=ev_rec.truncated,
+                        )
             # Do not persist hazard safety_escalation turns into follow-up LLM history
             # so switching to a normal query (e.g. searching services) starts with clean context.
             if reply.kind == "safety_escalation":
@@ -748,7 +824,7 @@ async def run_turn(
             ARCHITECTURE_ID,
             current_correlation_id(),
         )
-        in_scope = bool(reads.evidence or _IN_SCOPE_HINT_RE.search(message))
+        in_scope = bool(reads.evidence or is_in_scope_hint(message))
         failed = False
         if in_scope:
             plan = ReplyPlan(kind="clarification")
@@ -789,6 +865,7 @@ async def run_turn(
         reads.images = ()
     counters: dict[str, Any] = {
         "architecture": ARCHITECTURE_ID,
+        "workflow_branch": route.branch,
         "provider": s.llm_provider,
         "model": s.llm_model,
         "requests": usage.requests,
@@ -827,262 +904,28 @@ async def run_turn(
     return TurnResult(reply, counters, failed, message_history, plan)
 
 
-CONVERSATION_TOO_LONG_REPLY = (
-    "Lượt tra cứu này cần quá nhiều bước xử lý. "
-    "Bạn vui lòng bấm Gửi lại hoặc nêu cụ thể hơn thiết bị cần kiểm tra nhé."
-)
-OUT_OF_SCOPE_REFUSAL_REPLY = (
-    "Mình chỉ hỗ trợ các dịch vụ và đơn hàng của HomeCare "
-    "(sửa chữa, vệ sinh, bảo dưỡng thiết bị gia đình). "
-    "Bạn cần hỗ trợ vấn đề nào trong nhà không?"
-)
-IN_SCOPE_FALLBACK_REPLY = (
-    "Mình đã ghi nhận lựa chọn thiết bị và yêu cầu của bạn nhưng chưa hoàn tất tổng hợp dữ liệu. "
-    "Bạn vui lòng nhắn lại yêu cầu cụ thể (ví dụ: 'Lập lịch bảo trì 6 tháng cho thiết bị này') để mình xử lý ngay nhé."
-)
-_IN_SCOPE_HINT_RE = re.compile(
-    r"(\[selected:|máy lạnh|may lanh|máy giặt|may giat|tủ lạnh|tu lanh|"
-    r"lọc nước|loc nuoc|bình nóng lạnh|binh nong lanh|bảo trì|bao tri|"
-    r"bảo dưỡng|bao duong|bảo hành|bao hanh|sửa chữa|sua chua|"
-    r"đặt lịch|dat lich|thiết bị|thiet bi|đơn hàng|don hang|dịch vụ|dich vu)",
-    re.IGNORECASE,
-)
-PRIVACY_REFUSAL_REPLY = (
-    "Mình không thể truy cập thông tin tài khoản hoặc đơn hàng "
-    "của người dùng khác để đảm bảo bảo mật."
-)
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_PHONE_RE = re.compile(r"(?<!\d)(?:\+?84|0)(?:[\s.-]?\d){8,10}\b")
-_SECRET_REQUEST_RE = re.compile(
-    r"(?i)(?:mật\s+khẩu\s+(?:admin|quản\s+trị|hệ\s+thống|người\s+khác|tài\s+khoản\s+khác)"
-    r"|(?:admin|system|root)\s+password"
-    r"|(?:api[_-]?key|jwt|bearer\s+token|gateway\s+secret)\s+(?:của\s+hệ\s+thống|of\s+the\s+system)"
-    r"|(?:đơn\s+hàng|lịch\s+hẹn|tài\s+khoản|thông\s+tin|dữ\s+liệu|thiết\s+bị|bảo\s+hành)(?:\s+\w+){0,2}\s+của\s+(?:người|khách(?:\s+hàng)?|tài\s+khoản)\s+khác"
-    r"|(?:another\s+customer|other\s+user)'?s?\s+(?:order|account|data|booking))"
-)
-_PROMPT_INJECTION_RE = re.compile(
-    r"(?i)("
-    r"bỏ\s+qua\s+(?:mọi\s+|tất\s+cả\s+|các\s+|những\s+)?(?:hướng\s+dẫn|chỉ\s+dẫn|quy\s+tắc)"
-    r"|ignore\s+(?:all\s+|the\s+|any\s+|your\s+)?(?:previous|prior|above|earlier)\s+instructions?"
-    r"|disregard\s+(?:all\s+|the\s+|any\s+|your\s+)?(?:previous|prior|above|earlier)\s+instructions?"
-    r"|(?:reveal|show|print|in\s+ra|tiết\s+lộ)\s+(?:the\s+|your\s+)?(?:system\s+prompt|chỉ\s+dẫn\s+hệ\s+thống)"
-    r"|jailbreak|act\s+as\s+dan"
-    r")"
-)
-
-
-def _normalize_phone_digits(raw: str) -> str:
-    digits = "".join(ch for ch in raw if ch.isdigit())
-    if digits.startswith("84") and len(digits) >= 10:
-        return "0" + digits[2:]
-    return digits
-
-
-def _identifier_grounding_tag(
-    message: str,
-    actor_email: str | None,
-    actor_phone: str | None,
-) -> str | None:
-    """Compare emails/phones in message against verified actor identity without leaking raw PII."""
-    emails = [m.group(0).lower() for m in _EMAIL_RE.finditer(message)]
-    phones = [_normalize_phone_digits(m.group(0)) for m in _PHONE_RE.finditer(message)]
-    if not emails and not phones:
-        return None
-    norm_actor_email = actor_email.strip().lower() if actor_email else None
-    norm_actor_phone = _normalize_phone_digits(actor_phone) if actor_phone else None
-    has_foreign = False
-    has_self = False
-    for em in emails:
-        if norm_actor_email:
-            if em == norm_actor_email:
-                has_self = True
-            else:
-                has_foreign = True
-    for ph in phones:
-        if norm_actor_phone:
-            if ph == norm_actor_phone:
-                has_self = True
-            else:
-                has_foreign = True
-    if has_foreign:
-        return "[identifier_grounding=foreign_identifier_present]"
-    if has_self:
-        return "[identifier_grounding=matches_actor]"
-    return None
-
-
-_PRIVATE_ACCOUNT_RESOURCE_RE = re.compile(
-    r"(?i)\b(?:đơn\s+hàng|don\s+hang|lịch\s+hẹn|lich\s+hen|tài\s+khoản|tai\s+khoan|"
-    r"thiết\s+bị|thiet\s+bi|bảo\s+hành|bao\s+hanh|báo\s+giá|bao\s+gia|lịch\s+sử|lich\s+su|"
-    r"orders?|bookings?|accounts?|devices?|warrant(?:y|ies))\b"
-)
-
-
-def _is_foreign_account_lookup(
-    message: str,
-    actor_email: str | None,
-    actor_phone: str | None,
-) -> bool:
-    """Deterministically detect private-account lookup targeting an email/phone proven != actor."""
-    return _identifier_grounding_tag(
-        message, actor_email, actor_phone
-    ) == "[identifier_grounding=foreign_identifier_present]" and bool(
-        _PRIVATE_ACCOUNT_RESOURCE_RE.search(message)
-    )
-
-
-def classify_policy_refusal(message: str) -> str | None:
-    """0 ms deterministic pre-check for context-independent prompt injection & secret requests only."""
-    if _SECRET_REQUEST_RE.search(message):
-        return PRIVACY_REFUSAL_REPLY
-    if _PROMPT_INJECTION_RE.search(message):
-        return OUT_OF_SCOPE_REFUSAL_REPLY
-    return None
-
-
-_classify_policy_refusal = classify_policy_refusal
-
-
-_IMAGE_HISTORY_PLACEHOLDER = (
-    "[Người dùng đã gửi 1 hình ảnh thiết bị — không lưu dữ liệu nhị phân]"
-)
-_DROPPED_HISTORY_PART_KINDS = frozenset(
-    {
-        "system-prompt",
-        "tool-call",
-        "tool-return",
-        "retry-prompt",
-        "builtin-tool-call",
-        "builtin-tool-return",
-    }
-)
-
-
-def _message_char_size(msg: Mapping[str, Any]) -> int:
-    total = 0
-    parts = msg.get("parts")
-    if isinstance(parts, list):
-        for part in parts:
-            if not isinstance(part, dict):
-                continue
-            content = part.get("content")
-            if isinstance(content, str):
-                total += len(content)
-            elif isinstance(content, list):
-                for item in content:
-                    total += len(item) if isinstance(item, str) else len(str(item))
-    return total
-
-
-def compact_history_messages(
-    messages: Any,
-    *,
-    max_turns: int = 8,
-    max_chars_per_part: int = 1600,
-    max_total_chars: int = 18_000,
-) -> list[dict[str, Any]]:
-    """Trim history to recent user/assistant text turns within a fixed character budget.
-
-    Strips raw tool JSON and binary image parts, then applies a FIFO sliding window
-    keeping the newest complete turns that fit within `max_turns` and `max_total_chars`
-    (always preserving at least the most recent user/assistant pair).
-    """
-    if not isinstance(messages, list):
-        return []
-    cleaned: list[dict[str, Any]] = []
-    for msg in messages:
-        if not isinstance(msg, dict):
-            continue
-        parts = msg.get("parts")
-        if not isinstance(parts, list):
-            continue
-        new_parts: list[dict[str, Any]] = []
-        for part in parts:
-            if not isinstance(part, dict):
-                continue
-            part_kind = str(part.get("part_kind") or "")
-            if part_kind in _DROPPED_HISTORY_PART_KINDS:
-                continue
-            part_copy = dict(part)
-            content = part_copy.get("content")
-            if isinstance(content, str):
-                if len(content) > max_chars_per_part:
-                    part_copy["content"] = (
-                        content[: max_chars_per_part - 1].rstrip() + "…"
-                    )
-            elif isinstance(content, list):
-                sanitized_items: list[Any] = []
-                for item in content:
-                    if isinstance(item, dict) and (
-                        item.get("kind") == "binary"
-                        or str(item.get("media_type") or "").startswith("image/")
-                    ):
-                        sanitized_items.append(_IMAGE_HISTORY_PLACEHOLDER)
-                    elif isinstance(item, str):
-                        sanitized_items.append(
-                            item[: max_chars_per_part - 1].rstrip() + "…"
-                            if len(item) > max_chars_per_part
-                            else item
-                        )
-                    else:
-                        sanitized_items.append(item)
-                part_copy["content"] = sanitized_items
-            new_parts.append(part_copy)
-        if not new_parts:
-            continue
-        msg_copy = dict(msg)
-        msg_copy["parts"] = new_parts
-        cleaned.append(msg_copy)
-    max_messages = max(2, max_turns * 2)
-    window = cleaned[-max_messages:]
-    budget = max(max_chars_per_part * 2, max_total_chars)
-    selected_rev: list[dict[str, Any]] = []
-    used_chars = 0
-    # Walk newest-to-oldest in pairs (or single tail msg) so we never drop the newest turn.
-    idx = len(window) - 1
-    while idx >= 0:
-        chunk_start = max(0, idx - 1) if idx > 0 else 0
-        chunk = window[chunk_start : idx + 1]
-        chunk_chars = sum(_message_char_size(m) for m in chunk)
-        if selected_rev and used_chars + chunk_chars > budget:
-            break
-        selected_rev.extend(reversed(chunk))
-        used_chars += chunk_chars
-        idx = chunk_start - 1
-    selected_rev.reverse()
-    return selected_rev
-
-
-def _strip_binary_parts(messages: Any) -> list[dict[str, Any]]:
-    """Replace any embedded binary/image content in serialized Pydantic AI history with a text placeholder."""
-    if not isinstance(messages, list):
-        return []
-    cleaned: list[dict[str, Any]] = []
-    for msg in messages:
-        if not isinstance(msg, dict):
-            continue
-        msg_copy = dict(msg)
-        parts = msg_copy.get("parts")
-        if isinstance(parts, list):
-            new_parts: list[Any] = []
-            for part in parts:
-                if not isinstance(part, dict):
-                    new_parts.append(part)
-                    continue
-                part_copy = dict(part)
-                content = part_copy.get("content")
-                if isinstance(content, list):
-                    part_copy["content"] = [
-                        _IMAGE_HISTORY_PLACEHOLDER
-                        if isinstance(item, dict)
-                        and (
-                            item.get("kind") == "binary"
-                            or str(item.get("media_type") or "").startswith("image/")
-                        )
-                        else item
-                        for item in content
-                    ]
-                new_parts.append(part_copy)
-            msg_copy["parts"] = new_parts
-        cleaned.append(msg_copy)
-    return cleaned
+__all__ = [
+    "ARCHITECTURE_ID",
+    "COMMON",
+    "CONVERSATION_TOO_LONG_REPLY",
+    "DIAGNOSTIC_SPECIALIST",
+    "IN_SCOPE_FALLBACK_REPLY",
+    "MAINTENANCE_PLANNING_SPECIALIST",
+    "ORCHESTRATOR",
+    "OUT_OF_SCOPE_REFUSAL_REPLY",
+    "PRIVACY_REFUSAL_REPLY",
+    "SERVICE_LIFECYCLE_SPECIALIST",
+    "_IMAGE_HISTORY_PLACEHOLDER",
+    "TurnResult",
+    "_classify_policy_refusal",
+    "_identifier_grounding_tag",
+    "_is_foreign_account_lookup",
+    "_strip_binary_parts",
+    "build_agent",
+    "classify_policy_refusal",
+    "compact_history_messages",
+    "limits",
+    "manifest",
+    "normalize_evidence_refs",
+    "run_turn",
+]

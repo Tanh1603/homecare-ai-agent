@@ -19,9 +19,7 @@ from homecare_ai.tools.evidence import (
     optional_int,
     optional_text,
     project_list,
-    project_page,
     text,
-    valid_page,
 )
 from homecare_ai.tools.references import ResourceType
 
@@ -248,8 +246,9 @@ async def search_services(
     min_rating: float | None = None,
     page: int = 1,
     size: int = 20,
+    requested_time: str | None = None,
 ) -> str:
-    """Browse active published service offerings (1-based ``page``).
+    """Browse active published service offerings (1-based ``page``), area-locked when ConfirmedArea exists.
 
     Args:
         category: Optional canonical uppercase category code from the active
@@ -263,71 +262,22 @@ async def search_services(
         min_rating: Optional minimum provider rating average (0.0..5.0, e.g. 4.0).
         page: 1-based page number (default 1).
         size: Page size (1..50, default 20).
+        requested_time: Optional requested time phrase (e.g. ``"02:00"``); always marks
+            ``slotVerified=False`` because Backend does not verify live technician slots.
     """
-    if not valid_page(page, size) or size > MAX_CATALOG_PAGE_SIZE:
-        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
-    if max_price_vnd is not None and max_price_vnd <= 0:
-        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
-    if min_rating is not None and not (0.0 <= min_rating <= 5.0):
-        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
-    if category is not None and not category.strip():
-        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
-    if query is not None and not query.strip():
-        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
-    clean_category = category.strip() if category else None
-    if clean_category is not None and not _is_valid_category(
-        clean_category, ctx.deps.active_category_codes
-    ):
-        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
-    clean_query = query.strip() if query else None
-    provider_id = None
-    if provider_ref is not None:
-        provider_id = ctx.deps.refs.resolve(
-            provider_ref, ResourceType.PROVIDER, ctx.deps.refs.actor_id
-        )
-        if provider_id is None:
-            return ctx.deps.record(ReadResult(ReadStatus.INACCESSIBLE, "services"))
-    result = await ctx.deps.clients.provider.search_services(
-        clean_category,
-        clean_query,
-        provider_id,
-        page,
-        size,
+    from homecare_ai.capabilities.services import find_services_for_customer
+
+    return await find_services_for_customer(
+        ctx,
+        query=query,
+        category=category,
+        provider_ref=provider_ref,
+        max_price_vnd=max_price_vnd,
+        min_rating=min_rating,
+        requested_time=requested_time,
+        page=page,
+        size=size,
     )
-    projected = project_page(
-        result,
-        "services",
-        lambda item: _offering(item, ctx, clean_category),
-    )
-    if (
-        projected.status == ReadStatus.EMPTY
-        and clean_category is not None
-        and clean_query is not None
-    ):
-        # Unaccented free-text or specs (e.g. "1 HP") can yield 0 exact matches when combined
-        # with an explicit active category; broaden once to the validated category.
-        retry_result = await ctx.deps.clients.provider.search_services(
-            clean_category,
-            None,
-            provider_id,
-            page,
-            size,
-        )
-        projected = project_page(
-            retry_result,
-            "services",
-            lambda item: _offering(item, ctx, clean_category),
-        )
-    eff_max_price, eff_min_rating = ctx.deps.resolve_turn_catalog_filters(
-        max_price_vnd, min_rating
-    )
-    projected = filter_catalog_read_result(
-        projected,
-        max_price_vnd=eff_max_price,
-        min_rating=eff_min_rating,
-        price_keys=("fixedPriceVnd", "basePrice"),
-    )
-    return ctx.deps.record(projected)
 
 
 async def find_eligible_providers(
@@ -378,6 +328,18 @@ async def find_eligible_providers(
         min_rating=eff_min_rating,
         price_keys=("fixedPriceVnd", "basePrice"),
     )
+    if projected.status == ReadStatus.OK:
+        projected = ReadResult(
+            ReadStatus.OK,
+            "eligible_services",
+            items=tuple(
+                {**item, "coverageMatched": True, "bookable": True}
+                for item in projected.items
+            ),
+            page=projected.page,
+            total_pages=projected.total_pages,
+            truncated=projected.truncated,
+        )
     return ctx.deps.record(projected)
 
 

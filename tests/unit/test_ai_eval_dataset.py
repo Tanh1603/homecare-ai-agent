@@ -10,6 +10,7 @@ DATASET_PATH = EVAL_DIR / "ai_eval_dataset.json"
 
 REQUIRED_GROUPS = {
     "greeting_and_out_of_scope",
+    "clarification_and_ambiguity",
     "text_diagnosis",
     "image_diagnosis",
     "error_codes_and_technical_web_search",
@@ -17,6 +18,7 @@ REQUIRED_GROUPS = {
     "device_and_history",
     "services_and_multi_condition_search",
     "booking_and_survey",
+    "bookings_and_quotations",
     "products_and_spare_parts",
     "orders_and_payment",
     "warranty_and_maintenance",
@@ -25,10 +27,10 @@ REQUIRED_GROUPS = {
 }
 
 
-def test_ai_eval_dataset_covers_all_13_groups_with_valid_schema_and_fixtures() -> None:
+def test_ai_eval_dataset_covers_all_15_groups_with_valid_schema_and_fixtures() -> None:
     data = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
     cases = data["cases"]
-    assert len(cases) == 19
+    assert len(cases) == 27
 
     seen_ids: set[str] = set()
     seen_groups: set[str] = set()
