@@ -2,6 +2,7 @@
 
 import logging
 import re
+import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -100,6 +101,15 @@ class SecretRedactingFilter(logging.Filter):
             if sanitized != rendered:
                 record.msg = sanitized
                 record.args = None
+            if (
+                record.exc_info
+                and not record.exc_text
+                and isinstance(record.exc_info, tuple)
+                and len(record.exc_info) == 3
+            ):
+                record.exc_text = "".join(
+                    traceback.format_exception(*record.exc_info)
+                ).rstrip()
             if record.exc_text:
                 record.exc_text = redact_sensitive_text(record.exc_text)
             for attr_key, attr_val in list(record.__dict__.items()):

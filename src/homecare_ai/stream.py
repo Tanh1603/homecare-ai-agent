@@ -93,6 +93,8 @@ class RunHandoff:
     access_token: str
     image_content: tuple[bytes, str] | None = None
     attachment_media_ids: tuple[str, ...] = ()
+    actor_email: str | None = None
+    actor_phone: str | None = None
 
 
 class RunHandoffStore:
@@ -120,6 +122,10 @@ class RunHandoffStore:
             raw, mime = handoff.image_content
             payload["ib"] = base64.b64encode(raw).decode("ascii")
             payload["im"] = mime
+        if handoff.actor_email:
+            payload["ae"] = handoff.actor_email
+        if handoff.actor_phone:
+            payload["ap"] = handoff.actor_phone
         token = self._fernet.encrypt(
             json.dumps(payload, separators=(",", ":")).encode("utf-8")
         )
@@ -147,10 +153,14 @@ class RunHandoffStore:
             if isinstance(raw_ids, list)
             else ()
         )
+        raw_ae = data.get("ae")
+        raw_ap = data.get("ap")
         return RunHandoff(
             access_token=access_token,
             image_content=image_content,
             attachment_media_ids=attachment_media_ids,
+            actor_email=raw_ae if isinstance(raw_ae, str) and raw_ae else None,
+            actor_phone=raw_ap if isinstance(raw_ap, str) and raw_ap else None,
         )
 
     async def delete(self, run_id: UUID) -> None:

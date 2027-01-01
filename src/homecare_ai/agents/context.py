@@ -6,6 +6,7 @@ import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from html import unescape
+from html.parser import HTMLParser
 from secrets import token_urlsafe
 from typing import Any
 
@@ -14,8 +15,6 @@ from homecare_ai.tools.evidence import ReadResult
 from homecare_ai.tools.references import ReferenceRegistry
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
-_SCRIPT_STYLE_BLOCK_RE = re.compile(r"(?is)<(script|style)\b[^>]*>.*?</\1>")
-_HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9_-]{0,24}(?:\s+[^<>]*)?/?>")
 _WS_RE = re.compile(r"\s+")
 _UNTRUSTED_INJECTION_RE = re.compile(
     r"(?:ignore\s+(?:all\s+|the\s+|any\s+|your\s+)?(?:previous|prior|above|earlier)\s+instructions?"
@@ -29,15 +28,48 @@ _UNTRUSTED_INJECTION_RE = re.compile(
 )
 
 
+class _LinearHtmlStripper(HTMLParser):
+    """O(n) HTML/script/style stripper without backtracking; preserves '<2 microns'."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in {"script", "style"}:
+            self._skip_depth += 1
+        elif self._skip_depth == 0:
+            self._parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in {"script", "style"}:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+        elif self._skip_depth == 0:
+            self._parts.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self._parts.append(data)
+
+    def get_text(self) -> str:
+        return "".join(self._parts)
+
+
 def sanitize_untrusted_text(value: str | None, *, max_len: int = 500) -> str:
-    """Normalize Unicode, unescape entities, strip HTML tags, and filter prompt injections."""
+    """Normalize Unicode, unescape entities, strip HTML/scripts in O(n), and filter injections."""
     if not value:
         return ""
-    cleaned = unicodedata.normalize("NFKC", value)
+    # Bound raw untrusted input before parsing so adversarial megabyte strings stay O(max_len).
+    bounded = value[: max(max_len * 4, 2000)]
+    cleaned = unicodedata.normalize("NFKC", bounded)
     cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
     cleaned = unescape(cleaned)
-    cleaned = _SCRIPT_STYLE_BLOCK_RE.sub(" ", cleaned)
-    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    stripper = _LinearHtmlStripper()
+    stripper.feed(cleaned)
+    stripper.close()
+    cleaned = stripper.get_text()
     cleaned = _UNTRUSTED_INJECTION_RE.sub("[filtered]", cleaned)
     cleaned = _WS_RE.sub(" ", cleaned).strip()
     return cleaned[:max_len]
@@ -81,6 +113,8 @@ class HomeCareContext:
     conversation_id: str | None = None
     turn_max_price_vnd: int | None = None
     turn_min_rating: float | None = None
+    actor_email: str | None = None
+    actor_phone: str | None = None
 
     def resolve_turn_catalog_filters(
         self,
