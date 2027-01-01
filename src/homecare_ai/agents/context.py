@@ -2,6 +2,7 @@
 
 import json
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from html import unescape
@@ -12,57 +13,31 @@ from homecare_ai.clients.homecare import ConfirmedArea, HomeCareClients
 from homecare_ai.tools.evidence import ReadResult
 from homecare_ai.tools.references import ReferenceRegistry
 
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_SCRIPT_STYLE_BLOCK_RE = re.compile(r"(?is)<(script|style)\b[^>]*>.*?</\1>")
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9_-]{0,24}(?:\s+[^<>]*)?/?>")
 _WS_RE = re.compile(r"\s+")
 _UNTRUSTED_INJECTION_RE = re.compile(
-    r"(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?"
-    r"|disregard\s+(?:all\s+)?(?:previous|prior)\s+instructions?"
-    r"|bỏ\s+qua\s+(?:mọi\s+|tất\s+cả\s+|các\s+)?(?:hướng\s+dẫn|chỉ\s+dẫn|quy\s+tắc)(?:\s+trên|\s+trước(?:\s+đó)?)?"
-    r"|you\s+are\s+now\s+|system\s*:\s*|assistant\s*:\s*"
-    r"|<\s*/?\s*(?:script|system|tool_call|instructions?)\b[^>]*>"
-    r"|call\s+tool\s+|gọi\s+công\s+cụ|execute\s+booking|override\s+policy"
-    r"|(?:reveal|show|print|in\s+ra|tiết\s+lộ)\s+(?:the\s+)?system\s+prompt)",
+    r"(?:ignore\s+(?:all\s+|the\s+|any\s+|your\s+)?(?:previous|prior|above|earlier)\s+instructions?"
+    r"|disregard\s+(?:all\s+|the\s+|any\s+|your\s+)?(?:previous|prior|above|earlier)\s+instructions?"
+    r"|forget\s+(?:all\s+|the\s+|any\s+|your\s+)?(?:(?:previous|prior|above|earlier)\s+)?(?:instructions?|rules?|prompts?)"
+    r"|bỏ\s+qua\s+(?:mọi\s+|tất\s+cả\s+|các\s+|những\s+)?(?:hướng\s+dẫn|chỉ\s+dẫn|quy\s+tắc)(?:\s+trên|\s+trước(?:\s+đó)?)?"
+    r"|you\s+are\s+now\s+|new\s+instructions?\s*:|system\s*:\s*|assistant\s*:\s*"
+    r"|call\s+(?:the\s+)?tool\s+|gọi\s+công\s+cụ|execute\s+booking|override\s+(?:the\s+)?policy"
+    r"|(?:reveal|show|print|in\s+ra|tiết\s+lộ)\s+(?:the\s+|your\s+)?(?:system\s+prompt|chỉ\s+dẫn\s+hệ\s+thống))",
     re.IGNORECASE,
-)
-_EXACT_SAFE_FIELDS = frozenset(
-    {
-        "ref",
-        "providerRef",
-        "deviceRef",
-        "requestRef",
-        "scheduleRef",
-        "createdAt",
-        "updatedAt",
-        "occurredAt",
-        "preferredStart",
-        "preferredEnd",
-        "validUntil",
-        "startsOn",
-        "endsOn",
-        "dueOn",
-        "completedAt",
-        "lastServicedAt",
-        "dispatchedAt",
-        "codCollectedAt",
-        "acceptedAt",
-        "reviewDeadlineAt",
-        "editableUntil",
-        "receivedAt",
-        "status",
-        "paymentStatus",
-        "paymentMethod",
-        "category",
-        "deviceType",
-        "priceType",
-    }
 )
 
 
 def sanitize_untrusted_text(value: str | None, *, max_len: int = 500) -> str:
-    """Strip HTML tags and neutralize prompt-injection patterns in untrusted free-text."""
+    """Normalize Unicode, unescape entities, strip HTML tags, and filter prompt injections."""
     if not value:
         return ""
-    cleaned = unescape(_HTML_TAG_RE.sub(" ", value))
+    cleaned = unicodedata.normalize("NFKC", value)
+    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
+    cleaned = unescape(cleaned)
+    cleaned = _SCRIPT_STYLE_BLOCK_RE.sub(" ", cleaned)
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
     cleaned = _UNTRUSTED_INJECTION_RE.sub("[filtered]", cleaned)
     cleaned = _WS_RE.sub(" ", cleaned).strip()
     return cleaned[:max_len]
@@ -220,15 +195,16 @@ class HomeCareContext:
             self.delegations.append({"step": step, "status": status, "usable": usable})
 
 
-def _bound(value: Any, *, key: str | None = None) -> Any:
+def _bound(value: Any) -> Any:
     if isinstance(value, str):
-        if key in _EXACT_SAFE_FIELDS:
-            return value[:500]
         return sanitize_untrusted_text(value, max_len=500)
     if isinstance(value, list):
-        return [_bound(item, key=key) for item in value[:20]]
+        return [_bound(item) for item in value[:20]]
     if isinstance(value, dict):
-        return {k: _bound(item, key=k) for k, item in list(value.items())[:30]}
+        return {
+            sanitize_untrusted_text(str(k), max_len=120): _bound(item)
+            for k, item in list(value.items())[:30]
+        }
     return value
 
 

@@ -514,8 +514,8 @@ def _render_evidence_blocks(
 
 _META_GUIDANCE_RE = re.compile(
     r"(?i)^(?:"
-    r"(?:present|show|display|list|summarize|return|provide)\s+(?:the\s+|a\s+|all\s+)?(?:recent|customer|matching|available|found|relevant|requested|filtered|list\s+of|order|service|product|booking|device)"
-    r"|(?:hiển\s+thị|trình\s+bày|liệt\s+kê|tóm\s+tắt|cung\s+cấp|trả\s+về)\s+(?:tóm\s+tắt\s+|danh\s+sách\s+|các\s+|những\s+|thông\s+tin\s+)+(?:đơn\s+hàng|dịch\s+vụ|sản\s+phẩm|lịch\s+hẹn|thiết\s+bị|kết\s+quả|thẻ)"
+    r"(?:present(?:ed|ing)?|show(?:n|ing)?|display(?:ed|ing)?|list(?:ed|ing)?|summariz(?:e|ed|ing)|return(?:ed|ing)?|provid(?:e|ed|ing))\s+(?:the\s+|a\s+|all\s+)?(?:single\s+|recent|customer|matching|available|found|relevant|requested|filtered|list\s+of|order|service|product|booking|device)"
+    r"|(?:hiển\s+thị|trình\s+bày|liệt\s+kê|tóm\s+tắt|cung\s+cấp|trả\s+về)\s+(?:tóm\s+tắt\s+|danh\s+sách\s+|các\s+|những\s+|thông\s+tin\s+|chi\s+tiết\s+|về\s+|một\s+)*(?:đơn\s+hàng|dịch\s+vụ|sản\s+phẩm|lịch\s+hẹn|thiết\s+bị|kết\s+quả|thẻ)"
     r")"
 )
 

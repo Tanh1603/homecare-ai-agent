@@ -19,6 +19,7 @@ dependencies = [
     "pyjwt[crypto]>=2.10.1",
     "redis>=8.2.0",
     "aio-pika>=10.2.3",
+    "pillow>=13.0.0",
 ]
 
 [dependency-groups]

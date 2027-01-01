@@ -90,7 +90,7 @@ def create_app(
             RunHandoffStore(
                 run_redis,
                 gateway_secret,
-                ttl_seconds=max(300, int(active.agent_run_timeout_seconds) + 60),
+                ttl_seconds=min(360, max(180, int(active.llm_timeout_seconds) + 60)),
             )
             if gateway_secret and model is None
             else None

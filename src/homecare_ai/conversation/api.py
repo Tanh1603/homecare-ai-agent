@@ -34,7 +34,11 @@ from homecare_ai.conversation.schemas import (
     TurnInput,
     TurnView,
 )
-from homecare_ai.conversation.service import ConversationService, PreparationUnavailable
+from homecare_ai.conversation.service import (
+    ConversationService,
+    PreparationUnavailable,
+    QuotaExceededError,
+)
 from homecare_ai.observability import current_correlation_id
 from homecare_ai.stream import RunEvent, RunEventStream, valid_cursor
 from homecare_ai.tools.references import ReferenceRegistry
@@ -275,12 +279,6 @@ async def create_run(
         replay = await service.preflight(actor.subject, conversation_id, turn)
         if replay is not None:
             return envelope_response(status.HTTP_202_ACCEPTED, "Run replayed", replay)
-        allowed, quota_msg = await service.check_quota(actor.subject)
-        if not allowed:
-            raise HTTPException(
-                status.HTTP_429_TOO_MANY_REQUESTS,
-                quota_msg or "AI usage quota exceeded",
-            )
         settings: Settings = request.app.state.settings
         headers = {"Authorization": f"Bearer {actor.access_token}"}
         if correlation_id := current_correlation_id():
@@ -306,6 +304,8 @@ async def create_run(
             access_token=actor.access_token,
             correlation_id=current_correlation_id(),
         )
+    except QuotaExceededError as exc:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except ValueError as exc:
@@ -342,12 +342,6 @@ async def post_message(
             "Turn replayed",
             replayed_view,
         )
-    allowed, quota_msg = await service.check_quota(actor.subject)
-    if not allowed:
-        raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            quota_msg or "AI usage quota exceeded",
-        )
 
     settings: Settings = request.app.state.settings
     gateway_http: httpx.AsyncClient = request.app.state.gateway_http
@@ -369,6 +363,8 @@ async def post_message(
     )
     try:
         view = await service.process_turn(actor.subject, conversation_id, turn, deps)
+    except QuotaExceededError as exc:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except ValueError as exc:
