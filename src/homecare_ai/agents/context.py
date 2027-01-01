@@ -115,6 +115,8 @@ class HomeCareContext:
     turn_min_rating: float | None = None
     actor_email: str | None = None
     actor_phone: str | None = None
+    cancel_token: Any | None = field(default=None, repr=False)
+    deadline_at: Any | None = field(default=None, repr=False)
 
     def resolve_turn_catalog_filters(
         self,

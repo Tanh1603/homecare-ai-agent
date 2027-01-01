@@ -206,6 +206,8 @@ ORCHESTRATOR = (
     "with that empty ref and suggest relaxing the budget or rating in customer_note_vi. "
     "DEVICE-HISTORY DIAGNOSIS: When the customer reports a recurring problem on a device they own "
     "(e.g. 'máy lạnh phòng ngủ lại không lạnh'), check get_my_devices -> check_warranty and get_care_history "
+    "ONLY for the 1–2 devices that match the appliance type or room mentioned by the user (NEVER fan out "
+    "check_warranty or get_care_history across all devices in the household), "
     "so you can highlight active warranty or recent repair history in evidence_refs and customer_note_vi before recommending a new paid repair. "
     "Validate all specialist evidence before emitting ReplyPlan."
 )
@@ -826,8 +828,8 @@ async def run_turn(
 
 
 CONVERSATION_TOO_LONG_REPLY = (
-    "Cuộc trò chuyện này đã quá dài để xử lý tiếp. "
-    "Bạn vui lòng tạo cuộc trò chuyện mới nhé."
+    "Lượt tra cứu này cần quá nhiều bước xử lý. "
+    "Bạn vui lòng bấm Gửi lại hoặc nêu cụ thể hơn thiết bị cần kiểm tra nhé."
 )
 OUT_OF_SCOPE_REFUSAL_REPLY = (
     "Mình chỉ hỗ trợ các dịch vụ và đơn hàng của HomeCare "
@@ -956,13 +958,35 @@ _DROPPED_HISTORY_PART_KINDS = frozenset(
 )
 
 
+def _message_char_size(msg: Mapping[str, Any]) -> int:
+    total = 0
+    parts = msg.get("parts")
+    if isinstance(parts, list):
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            content = part.get("content")
+            if isinstance(content, str):
+                total += len(content)
+            elif isinstance(content, list):
+                for item in content:
+                    total += len(item) if isinstance(item, str) else len(str(item))
+    return total
+
+
 def compact_history_messages(
     messages: Any,
     *,
     max_turns: int = 8,
     max_chars_per_part: int = 1600,
+    max_total_chars: int = 18_000,
 ) -> list[dict[str, Any]]:
-    """Trim history to recent user/assistant text turns, stripping raw tool JSON and binary parts."""
+    """Trim history to recent user/assistant text turns within a fixed character budget.
+
+    Strips raw tool JSON and binary image parts, then applies a FIFO sliding window
+    keeping the newest complete turns that fit within `max_turns` and `max_total_chars`
+    (always preserving at least the most recent user/assistant pair).
+    """
     if not isinstance(messages, list):
         return []
     cleaned: list[dict[str, Any]] = []
@@ -1010,7 +1034,23 @@ def compact_history_messages(
         msg_copy["parts"] = new_parts
         cleaned.append(msg_copy)
     max_messages = max(2, max_turns * 2)
-    return cleaned[-max_messages:]
+    window = cleaned[-max_messages:]
+    budget = max(max_chars_per_part * 2, max_total_chars)
+    selected_rev: list[dict[str, Any]] = []
+    used_chars = 0
+    # Walk newest-to-oldest in pairs (or single tail msg) so we never drop the newest turn.
+    idx = len(window) - 1
+    while idx >= 0:
+        chunk_start = max(0, idx - 1) if idx > 0 else 0
+        chunk = window[chunk_start : idx + 1]
+        chunk_chars = sum(_message_char_size(m) for m in chunk)
+        if selected_rev and used_chars + chunk_chars > budget:
+            break
+        selected_rev.extend(reversed(chunk))
+        used_chars += chunk_chars
+        idx = chunk_start - 1
+    selected_rev.reverse()
+    return selected_rev
 
 
 def _strip_binary_parts(messages: Any) -> list[dict[str, Any]]:

@@ -1,0 +1,69 @@
+# Prometheus Alert Rules for HomeCare AI-Agent Production Readiness SLOs
+groups:
+  - name: homecare-ai-agent-slos
+    interval: 30s
+    rules:
+      - alert: AiQuotaReservationAgingHigh
+        expr: homecare_ai_quota_reservation_max_age_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+          service: homecare-ai-agent
+        annotations:
+          summary: "Expired AI quota reservation older than 10 minutes"
+          description: "Oldest unsettled RESERVED quota row exceeds 600s; inspect Lease Recovery and Quota Reconciliation sweepers."
+
+      - alert: AiQuotaReconciliationBacklogHigh
+        expr: homecare_ai_quota_reconciliation_backlog > 25
+        for: 5m
+        labels:
+          severity: critical
+          service: homecare-ai-agent
+        annotations:
+          summary: "AI quota reconciliation backlog exceeds 25 reservations"
+          description: "Multi-instance Quota Reconciliation Sweeper is falling behind or encountering DB errors."
+
+      - alert: AiQuotaReconciliationFailures
+        expr: increase(homecare_ai_reconciliation_failures_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          service: homecare-ai-agent
+        annotations:
+          summary: "AI quota reconciliation errors detected"
+          description: "One or more reservation settlements raised exceptions in the last 5 minutes."
+
+      - alert: AiRunTimeoutRateHigh
+        expr: |
+          increase(homecare_ai_runs_timed_out_total[15m])
+          / clamp_min(
+              increase(homecare_ai_runs_completed_total[15m])
+              + increase(homecare_ai_runs_failed_total[15m])
+              + increase(homecare_ai_runs_timed_out_total[15m]),
+              1
+            ) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          service: homecare-ai-agent
+        annotations:
+          summary: "AI run timeout rate exceeded 5%"
+
+      - alert: AiStaleWriteRejectionsSpike
+        expr: increase(homecare_ai_stale_write_rejections_total[10m]) > 5
+        for: 2m
+        labels:
+          severity: warning
+          service: homecare-ai-agent
+        annotations:
+          summary: "Elevated fenced stale-worker write rejections"
+          description: "Workers are losing lease_epoch fencing; inspect worker GC pauses, DB latency, or lease_seconds tuning."
+
+      - alert: AiUpstreamCircuitBreakerTripped
+        expr: increase(homecare_ai_circuit_breaker_trips_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          service: homecare-ai-agent
+        annotations:
+          summary: "ToolGateway circuit breaker opened for an upstream service"

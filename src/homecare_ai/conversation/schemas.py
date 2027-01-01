@@ -75,6 +75,7 @@ class TurnInput(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     address_id: UUID | None = None
     new_task: bool = False
+    retry_failed: bool = False
     turn_type: Literal["text", "selection", "control"] = "text"
     selection_kind: (
         Literal["device", "no_device", "service", "provider", "saved_address"] | None
@@ -141,6 +142,7 @@ class UiBlock(BaseModel):
         "order_card",
         "quotation_card",
         "saved_address_choice",
+        "quick_replies",
     ]
     selection_ref: str | None = None
     resource_id: UUID | None = None
@@ -178,6 +180,7 @@ class UiBlock(BaseModel):
     ends_on: str | None = None
     cadence_months: int | None = None
     scheduled_start: str | None = None
+    items: list[str] | None = None
 
 
 class ConversationView(BaseModel):
@@ -201,9 +204,15 @@ class TurnView(BaseModel):
     requested_fields: list[str] = Field(default_factory=list)
     evidence_refs: list[str] = Field(default_factory=list)
     ui_blocks: list[UiBlock] = Field(default_factory=list)
-    usage: dict[str, int | str] = Field(default_factory=dict)
+    usage: dict[str, int | float | str] = Field(default_factory=dict)
     status: Literal[
-        "QUEUED", "RUNNING", "STREAMING", "COMPLETED", "FAILED", "CANCELLED"
+        "QUEUED",
+        "RUNNING",
+        "STREAMING",
+        "COMPLETED",
+        "FAILED",
+        "CANCELLED",
+        "TIMED_OUT",
     ]
     replayed: bool = Field(default=False, exclude=True)
 
@@ -221,7 +230,13 @@ class MessageTurnView(BaseModel):
     requested_fields: list[str] = Field(default_factory=list)
     ui_blocks: list[UiBlock] = Field(default_factory=list)
     status: Literal[
-        "QUEUED", "RUNNING", "STREAMING", "COMPLETED", "FAILED", "CANCELLED"
+        "QUEUED",
+        "RUNNING",
+        "STREAMING",
+        "COMPLETED",
+        "FAILED",
+        "CANCELLED",
+        "TIMED_OUT",
     ]
     created_at: datetime
     completed_at: datetime | None = None

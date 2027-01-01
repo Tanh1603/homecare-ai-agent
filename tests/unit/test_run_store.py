@@ -62,9 +62,24 @@ def test_worker_claim_and_finalization_are_single_owner() -> None:
     claimed = store.claim_run(UUID(queued.id), "worker-a", lease_seconds=60)
     assert claimed is not None and claimed.status == "RUNNING"
     assert store.claim_run(UUID(queued.id), "worker-b", lease_seconds=60) is None
-    assert store.finish_run(UUID(queued.id), "worker-b", "Sai worker") is False
-    assert store.finish_run(UUID(queued.id), "worker-a", "Xin chào") is True
-    assert store.finish_run(UUID(queued.id), "worker-a", "Lặp lại") is False
+    assert (
+        store.finish_run(
+            UUID(queued.id), "worker-b", "Sai worker", lease_epoch=claimed.lease_epoch
+        )
+        is False
+    )
+    assert (
+        store.finish_run(
+            UUID(queued.id), "worker-a", "Xin chào", lease_epoch=claimed.lease_epoch
+        )
+        is True
+    )
+    assert (
+        store.finish_run(
+            UUID(queued.id), "worker-a", "Lặp lại", lease_epoch=claimed.lease_epoch
+        )
+        is False
+    )
     finished = store.get_turn("customer-1", UUID(conversation.id), UUID(queued.id))
     assert finished is not None and finished.status == "COMPLETED"
     assert finished.reply == "Xin chào"
