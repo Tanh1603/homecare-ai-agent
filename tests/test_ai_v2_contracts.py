@@ -1393,3 +1393,63 @@ def test_hazard_card_override_uniform_grounding_pagination_and_legacy_outcome() 
     )
     assert res_scoped["conditions"]["MANUAL"]["unverified"] == 1
     assert res_scoped["conditions"]["AI_ASSISTED"]["verified_completed"] == 1
+
+
+def test_quick_replies_and_localized_warranty_card_blocks() -> None:
+    """3-tier UI: quick_replies chips adapt to reply kind and preserve strict hazard contract."""
+    from homecare_ai.agents.outputs import build_quick_replies_block, build_ui_blocks
+    from homecare_ai.tools.evidence import ReadResult, ReadStatus
+    from homecare_ai.tools.references import ReferenceRegistry
+
+    # Hazard safety_escalation must NOT emit quick_replies (strict hazard block contract)
+    assert (
+        build_quick_replies_block(
+            reply_kind="safety_escalation",
+            requested_fields=[],
+            ui_blocks=[{"type": "diagnostic_card"}],
+        )
+        is None
+    )
+
+    # Clarification produces quick_replies chips
+    clar = build_quick_replies_block(
+        reply_kind="clarification",
+        requested_fields=["device"],
+        ui_blocks=[],
+    )
+    assert clar is not None
+    assert clar["type"] == "quick_replies"
+    assert len(clar["items"]) >= 2
+
+    # Service cards produce follow-up quick_replies chips
+    svc = build_quick_replies_block(
+        reply_kind="answer",
+        requested_fields=[],
+        ui_blocks=[{"type": "service_card", "title": "Vệ sinh máy lạnh"}],
+    )
+    assert svc is not None
+    assert svc["type"] == "quick_replies"
+    assert len(svc["items"]) == 2
+
+    # Warranty card localizes English enums into Vietnamese labels
+    ev = {
+        "ev-w1": ReadResult(
+            ReadStatus.OK,
+            "warranties",
+            (
+                {
+                    "warrantyCategory": "PRODUCT_MANUFACTURER",
+                    "warrantyIssuer": "MANUFACTURER",
+                    "validityStatus": "VALID",
+                    "endsOn": "2027-06-30",
+                },
+            ),
+        )
+    }
+    blocks = build_ui_blocks(["ev-w1"], ev, ReferenceRegistry("actor-1"), "actor-1")
+    assert len(blocks) == 1
+    assert blocks[0]["type"] == "warranty_card"
+    assert blocks[0]["title"] == "Bảo hành nhà sản xuất"
+    assert blocks[0]["status"] == "Còn hiệu lực"
+    assert blocks[0]["subtitle"] == "Nhà sản xuất"
+    assert blocks[0]["ends_on"] == "2027-06-30"

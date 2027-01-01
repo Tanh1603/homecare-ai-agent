@@ -142,6 +142,7 @@ class UiBlock(BaseModel):
         "order_card",
         "quotation_card",
         "saved_address_choice",
+        "quick_replies",
     ]
     selection_ref: str | None = None
     resource_id: UUID | None = None
@@ -179,6 +180,7 @@ class UiBlock(BaseModel):
     ends_on: str | None = None
     cadence_months: int | None = None
     scheduled_start: str | None = None
+    items: list[str] | None = None
 
 
 class ConversationView(BaseModel):

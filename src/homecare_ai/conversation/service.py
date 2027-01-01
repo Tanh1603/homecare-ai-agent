@@ -21,6 +21,7 @@ from homecare_ai.agents.outputs import (
     ReplyPlan,
     build_diagnostic_block,
     build_maintenance_action_block,
+    build_quick_replies_block,
     build_saved_address_blocks,
     build_ui_blocks,
 )
@@ -626,6 +627,14 @@ async def _build_turn_ui_blocks(
         listed = await reads.clients.household.list_addresses()
         if listed.status is ReadStatus.OK and listed.data:
             ui_blocks = build_saved_address_blocks(listed.data)
+    quick = build_quick_replies_block(
+        reply_kind=result.reply.kind,
+        requested_fields=list(result.reply.requested_fields),
+        ui_blocks=ui_blocks,
+        subject_scope=result.plan.subject_scope if result.plan is not None else None,
+    )
+    if quick is not None:
+        ui_blocks.append(quick)
     return ui_blocks
 
 
