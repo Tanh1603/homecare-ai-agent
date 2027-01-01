@@ -712,7 +712,13 @@ def _to_turn_view(row: TurnRow, *, replayed: bool = False) -> TurnView:
         usage=_usage(row.usage),
         status=cast(
             Literal[
-                "QUEUED", "RUNNING", "STREAMING", "COMPLETED", "FAILED", "CANCELLED"
+                "QUEUED",
+                "RUNNING",
+                "STREAMING",
+                "COMPLETED",
+                "FAILED",
+                "CANCELLED",
+                "TIMED_OUT",
             ],
             row.status,
         ),
@@ -741,7 +747,13 @@ def _to_message_turn_view(row: TurnRow) -> MessageTurnView:
         ui_blocks=_parse_ui_blocks(meta.get("ui_blocks")),
         status=cast(
             Literal[
-                "QUEUED", "RUNNING", "STREAMING", "COMPLETED", "FAILED", "CANCELLED"
+                "QUEUED",
+                "RUNNING",
+                "STREAMING",
+                "COMPLETED",
+                "FAILED",
+                "CANCELLED",
+                "TIMED_OUT",
             ],
             row.status,
         ),
@@ -903,9 +915,9 @@ def _decode_image_attachment(turn: TurnInput) -> tuple[bytes, str] | None:
     return sanitize_and_decode_image(raw, mime)
 
 
-def _usage(value: dict[str, Any]) -> dict[str, int | str]:
+def _usage(value: dict[str, Any]) -> dict[str, int | float | str]:
     return {
         key: item
         for key, item in value.items()
-        if isinstance(item, (int, str)) and not isinstance(item, bool)
+        if isinstance(item, (int, float, str)) and not isinstance(item, bool)
     }

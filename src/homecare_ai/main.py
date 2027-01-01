@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic_ai.models import Model
 from redis.asyncio import Redis
 from sqlalchemy import Engine, inspect, text
@@ -22,6 +22,7 @@ from homecare_ai.conversation.api import router as conversation_router
 from homecare_ai.conversation.repository import ConversationStore
 from homecare_ai.conversation.service import ConversationService
 from homecare_ai.database import create_session_factory
+from homecare_ai.metrics import METRICS
 from homecare_ai.observability import configure_safe_logging, correlation_scope
 from homecare_ai.stream import RunEventStream, RunHandoffStore
 
@@ -178,6 +179,10 @@ def create_app(
                 status.HTTP_503_SERVICE_UNAVAILABLE, "database unavailable"
             ) from exc
         return {"status": "ready"}
+
+    @application.get("/metrics", include_in_schema=False)
+    async def metrics_endpoint() -> PlainTextResponse:
+        return PlainTextResponse(METRICS.render_prometheus(), media_type="text/plain")
 
     application.include_router(conversation_router)
     return application

@@ -17,6 +17,7 @@ from homecare_ai.auth import (
     SupabaseJwtVerifier,
     verify_gateway_secret,
 )
+from homecare_ai.cancellation import publish_cancel_signal
 from homecare_ai.clients.homecare import (
     ConfirmedArea,
     HomeCareClient,
@@ -405,12 +406,17 @@ async def get_run(
 async def cancel_run(
     conversation_id: UUID,
     run_id: UUID,
+    request: Request,
     actor: ActorDep,
     service: ServiceDep,
 ) -> Response:
     run = await service.cancel_run(actor.subject, conversation_id, run_id)
     if run is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "run not found")
+    # Best-effort Redis Pub/Sub wake-up after DB commit (DB remains source of truth).
+    run_events = getattr(request.app.state, "run_events", None)
+    redis_client = getattr(run_events, "_redis", None)
+    await publish_cancel_signal(redis_client, run_id)
     return envelope_response(status.HTTP_200_OK, "Run cancellation processed", run)
 
 
@@ -463,11 +469,12 @@ async def stream_run(
                 latest = await service.get_run(actor.subject, conversation_id, run_id)
                 if latest is None:
                     return
-                if latest.status in {"COMPLETED", "FAILED", "CANCELLED"}:
+                if latest.status in {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"}:
                     event_name = {
                         "COMPLETED": "done",
                         "FAILED": "error",
                         "CANCELLED": "cancelled",
+                        "TIMED_OUT": "error",
                     }[latest.status]
                     payload: dict[str, Any] = {"status": latest.status}
                     payload["run_id"] = str(run_id)

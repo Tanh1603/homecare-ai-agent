@@ -201,9 +201,15 @@ class TurnView(BaseModel):
     requested_fields: list[str] = Field(default_factory=list)
     evidence_refs: list[str] = Field(default_factory=list)
     ui_blocks: list[UiBlock] = Field(default_factory=list)
-    usage: dict[str, int | str] = Field(default_factory=dict)
+    usage: dict[str, int | float | str] = Field(default_factory=dict)
     status: Literal[
-        "QUEUED", "RUNNING", "STREAMING", "COMPLETED", "FAILED", "CANCELLED"
+        "QUEUED",
+        "RUNNING",
+        "STREAMING",
+        "COMPLETED",
+        "FAILED",
+        "CANCELLED",
+        "TIMED_OUT",
     ]
     replayed: bool = Field(default=False, exclude=True)
 
@@ -221,7 +227,13 @@ class MessageTurnView(BaseModel):
     requested_fields: list[str] = Field(default_factory=list)
     ui_blocks: list[UiBlock] = Field(default_factory=list)
     status: Literal[
-        "QUEUED", "RUNNING", "STREAMING", "COMPLETED", "FAILED", "CANCELLED"
+        "QUEUED",
+        "RUNNING",
+        "STREAMING",
+        "COMPLETED",
+        "FAILED",
+        "CANCELLED",
+        "TIMED_OUT",
     ]
     created_at: datetime
     completed_at: datetime | None = None
