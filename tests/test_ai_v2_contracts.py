@@ -553,9 +553,8 @@ def test_deterministic_maintenance_planner_and_image_validation() -> None:
     assert plan[1]["missing_information"] is True
     assert plan[1]["cadence_months"] is None
 
-    # Valid 1x1 PNG accepted; corrupt header-only PNG & spoofed MIME rejected
+    # Valid 1x1 PNG accepted (re-encoded cleanly via Pillow); corrupt header-only PNG & spoofed MIME rejected
     valid_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-    png_bytes = base64.b64decode(valid_png_b64)
     ok_turn = TurnInput(
         message_id=uuid4(),
         expected_version=0,
@@ -564,7 +563,9 @@ def test_deterministic_maintenance_planner_and_image_validation() -> None:
         image_mime_type="image/png",
     )
     decoded = _decode_image_attachment(ok_turn)
-    assert decoded == (png_bytes, "image/png")
+    assert decoded is not None
+    assert decoded[1] == "image/png"
+    assert decoded[0].startswith(b"\x89PNG\r\n\x1a\n")
 
     corrupt_png = TurnInput(
         message_id=uuid4(),

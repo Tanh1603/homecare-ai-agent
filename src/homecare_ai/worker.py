@@ -19,6 +19,7 @@ from homecare_ai.agents.outputs import ReplyPlan
 from homecare_ai.agents.runtime import (
     CONVERSATION_TOO_LONG_REPLY,
     build_agent,
+    classify_policy_refusal,
     compact_history_messages,
     run_turn,
 )
@@ -26,7 +27,10 @@ from homecare_ai.agents.streaming_reply import stream_direct_verified_reply
 from homecare_ai.clients.homecare import ConfirmedArea, HomeCareClient, HomeCareClients
 from homecare_ai.config import Settings, get_settings
 from homecare_ai.conversation.repository import ConversationStore, bound_reply
-from homecare_ai.conversation.service import _build_turn_ui_blocks
+from homecare_ai.conversation.service import (
+    _build_turn_ui_blocks,
+    sanitize_and_decode_image,
+)
 from homecare_ai.database import create_session_factory
 from homecare_ai.observability import configure_safe_logging, correlation_scope
 from homecare_ai.queue import declare_run_queue, publish_pending_runs
@@ -108,7 +112,12 @@ async def _resolve_handoff_images(
                 )
                 if raw_mime not in _ALLOWED_IMAGE_MIMES:
                     raw_mime = "image/jpeg"
-                resolved.append((raw, raw_mime))
+                clean_raw, clean_mime = sanitize_and_decode_image(
+                    raw,
+                    raw_mime,
+                    max_bytes=settings.ai_max_image_bytes,
+                )
+                resolved.append((clean_raw, clean_mime))
             except (httpx.HTTPError, ValueError) as exc:
                 logger.warning(
                     "Unable to fetch attachment media_id=%s error=%s",
@@ -203,12 +212,17 @@ async def _prepare_pending_run(
     )
 
     cid = correlation_id if isinstance(correlation_id, str) else None
-    resolved_images = await _resolve_handoff_images(
-        settings=settings,
-        gateway_http=gateway_http,
-        access_token=handoff.access_token,
-        attachment_media_ids=handoff.attachment_media_ids,
-        fallback_image=handoff.image_content,
+    # Deterministic policy guard runs BEFORE downloading/decoding any attached media.
+    resolved_images = (
+        []
+        if classify_policy_refusal(model_prompt) is not None
+        else await _resolve_handoff_images(
+            settings=settings,
+            gateway_http=gateway_http,
+            access_token=handoff.access_token,
+            attachment_media_ids=handoff.attachment_media_ids,
+            fallback_image=handoff.image_content,
+        )
     )
     with correlation_scope(cid):
         result = await run_turn(
@@ -450,7 +464,7 @@ async def run_worker(settings: Settings) -> None:
         RunHandoffStore(
             redis,
             gateway_secret,
-            ttl_seconds=max(300, int(settings.agent_run_timeout_seconds) + 60),
+            ttl_seconds=min(360, max(180, int(settings.llm_timeout_seconds) + 60)),
         )
         if gateway_secret
         else None

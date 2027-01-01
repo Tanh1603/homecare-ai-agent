@@ -4,10 +4,12 @@ import asyncio
 import base64
 import binascii
 import hashlib
-import struct
+import io
+import warnings
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import ValidationError
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessagesTypeAdapter
@@ -26,12 +28,14 @@ from homecare_ai.agents.runtime import (
     ARCHITECTURE_ID,
     TurnResult,
     build_agent,
+    classify_policy_refusal,
     compact_history_messages,
     run_turn,
 )
 from homecare_ai.clients.homecare.errors import ReadStatus
 from homecare_ai.config import Settings
 from homecare_ai.conversation.repository import (
+    RESERVED_TOKENS_PER_ACTIVE_RUN,
     ClaimStatus,
     ConversationRow,
     ConversationStore,
@@ -63,6 +67,10 @@ _SELECTION_TYPES = {
 
 class PreparationUnavailable(Exception):
     """Authenticated evidence planning failed before a run was accepted."""
+
+
+class QuotaExceededError(Exception):
+    """Per-user concurrent run or daily token quota was exceeded atomically."""
 
 
 class ConversationService:
@@ -229,19 +237,30 @@ class ConversationService:
         if conversation is None:
             raise LookupError("conversation is inaccessible")
         prompt = turn.message.strip()
+        is_policy_refused = classify_policy_refusal(prompt) is not None
         reads.refs.load_snapshot(conversation.issued_refs)
         model_prompt = _validate_and_format_turn(turn, prompt, reads, owner_id)
-        if len(turn.attachments) > self._settings.ai_max_images_per_turn:
+        if (
+            not is_policy_refused
+            and len(turn.attachments) > self._settings.ai_max_images_per_turn
+        ):
             raise ValueError(
                 f"Tối đa {self._settings.ai_max_images_per_turn} ảnh cho mỗi lượt tư vấn."
             )
-        attachment_media_ids = tuple(
-            a.media_id.strip()
-            for a in turn.attachments
-            if a.media_id and a.media_id.strip()
+        attachment_media_ids = (
+            ()
+            if is_policy_refused
+            else tuple(
+                a.media_id.strip()
+                for a in turn.attachments
+                if a.media_id and a.media_id.strip()
+            )
         )
-        image_content = _decode_image_attachment(turn)
+        image_content = None if is_policy_refused else _decode_image_attachment(turn)
         fp = _fingerprint(turn, prompt, image_content)
+        reserved_tokens = min(
+            RESERVED_TOKENS_PER_ACTIVE_RUN, self._settings.agent_total_token_limit
+        )
 
         # Fast async path (< 1s): store encrypted ephemeral auth + media IDs (not raw bytes when
         # media-service attachments exist) in Redis so the worker fetches & passes list[BinaryContent].
@@ -281,6 +300,9 @@ class ConversationService:
                     turn,
                     pending_prepared,
                     fingerprint=fp,
+                    daily_token_limit=self._settings.ai_user_daily_token_limit,
+                    max_concurrent_runs=self._settings.ai_user_max_concurrent_runs,
+                    reserved_tokens_per_run=reserved_tokens,
                 )
             except Exception:
                 await self._handoff_store.delete(handoff_id)
@@ -291,6 +313,11 @@ class ConversationService:
             if status is ClaimStatus.INACCESSIBLE:
                 await self._handoff_store.delete(handoff_id)
                 raise LookupError("conversation is inaccessible")
+            if status is ClaimStatus.RATE_LIMITED:
+                await self._handoff_store.delete(handoff_id)
+                raise QuotaExceededError(
+                    "Bạn đã đạt hạn mức lượt chạy đồng thời hoặc token trong ngày. Vui lòng thử lại sau."
+                )
             if status is not ClaimStatus.CLAIMED or row is None:
                 await self._handoff_store.delete(handoff_id)
                 raise RuntimeError(status.value)
@@ -335,11 +362,18 @@ class ConversationService:
             turn,
             prepared,
             fingerprint=fp,
+            daily_token_limit=self._settings.ai_user_daily_token_limit,
+            max_concurrent_runs=self._settings.ai_user_max_concurrent_runs,
+            reserved_tokens_per_run=reserved_tokens,
         )
         if status is ClaimStatus.REPLAY and row is not None:
             return _to_turn_view(row, replayed=True)
         if status is ClaimStatus.INACCESSIBLE:
             raise LookupError("conversation is inaccessible")
+        if status is ClaimStatus.RATE_LIMITED:
+            raise QuotaExceededError(
+                "Bạn đã đạt hạn mức lượt chạy đồng thời hoặc token trong ngày. Vui lòng thử lại sau."
+            )
         if status is not ClaimStatus.CLAIMED or row is None:
             raise RuntimeError(status.value)
         return _to_turn_view(row)
@@ -350,7 +384,8 @@ class ConversationService:
         if not isinstance(turn.message, str) or not turn.message.strip():
             raise ValueError("message is required")
         prompt = turn.message.strip()
-        image_content = _decode_image_attachment(turn)
+        is_policy_refused = classify_policy_refusal(prompt) is not None
+        image_content = None if is_policy_refused else _decode_image_attachment(turn)
         fp = _fingerprint(turn, prompt, image_content)
         status, replay = await asyncio.to_thread(
             self._store.preflight,
@@ -386,11 +421,15 @@ class ConversationService:
         if not isinstance(turn.message, str) or not turn.message.strip():
             raise ValueError("message is required")
         prompt = turn.message.strip()
-        image_content = _decode_image_attachment(turn)
+        is_policy_refused = classify_policy_refusal(prompt) is not None
+        image_content = None if is_policy_refused else _decode_image_attachment(turn)
         reads.refs.load_snapshot(conversation.issued_refs)
         model_prompt = _validate_and_format_turn(turn, prompt, reads, owner_id)
         fp = _fingerprint(turn, prompt, image_content)
         lease_seconds = max(60, int(self._settings.agent_run_timeout_seconds) + 30)
+        reserved_tokens = min(
+            RESERVED_TOKENS_PER_ACTIVE_RUN, self._settings.agent_total_token_limit
+        )
         status, claimed = await asyncio.to_thread(
             self._store.claim,
             owner_id,
@@ -402,11 +441,18 @@ class ConversationService:
             fingerprint=fp,
             lease_seconds=lease_seconds,
             new_task=turn.new_task,
+            daily_token_limit=self._settings.ai_user_daily_token_limit,
+            max_concurrent_runs=self._settings.ai_user_max_concurrent_runs,
+            reserved_tokens_per_run=reserved_tokens,
         )
         if status is ClaimStatus.REPLAY and claimed is not None:
             return _to_turn_view(claimed, replayed=True)
         if status is ClaimStatus.INACCESSIBLE:
             raise LookupError("conversation is inaccessible")
+        if status is ClaimStatus.RATE_LIMITED:
+            raise QuotaExceededError(
+                "Bạn đã đạt hạn mức lượt chạy đồng thời hoặc token trong ngày. Vui lòng thử lại sau."
+            )
         if status is not ClaimStatus.CLAIMED:
             raise RuntimeError(status.value)
         assert claimed is not None
@@ -734,134 +780,99 @@ _IMAGE_MAGIC: dict[str, tuple[bytes, ...]] = {
     "image/png": (b"\x89PNG\r\n\x1a\n",),
     "image/webp": (b"RIFF",),
 }
-_JPEG_SOF_MARKERS = frozenset(
-    {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
-)
+_PIL_FORMAT_TO_MIME: dict[str, str] = {
+    "JPEG": "image/jpeg",
+    "PNG": "image/png",
+    "WEBP": "image/webp",
+}
 
 
-def _extract_image_dimensions(raw: bytes, mime: str) -> tuple[int, int]:
-    """Parse structural headers and dimensions for PNG/JPEG/WEBP without extra deps."""
-    if mime == "image/png":
-        if len(raw) < 33 or raw[12:16] != b"IHDR":
-            raise ValueError("corrupt or incomplete PNG header")
-        if b"IDAT" not in raw or b"IEND" not in raw:
-            raise ValueError("corrupt or truncated PNG image")
-        width, height = struct.unpack(">II", raw[16:24])
-        return width, height
+def sanitize_and_decode_image(
+    raw: bytes,
+    mime: str,
+    *,
+    max_bytes: int = _MAX_IMAGE_BYTES,
+    max_dim: int = _MAX_IMAGE_DIM,
+    max_pixels: int = _MAX_IMAGE_PIXELS,
+) -> tuple[bytes, str]:
+    """Fully decode, validate format/bounds, apply EXIF orientation, and re-encode fresh pixels.
 
-    if mime == "image/jpeg":
-        if len(raw) < 12 or b"\xff\xd9" not in raw[-4:]:
-            raise ValueError("corrupt or truncated JPEG image")
-        pos = 2
-        n = len(raw)
-        while pos + 4 <= n:
-            if raw[pos] != 0xFF:
-                raise ValueError("invalid JPEG marker stream")
-            while pos < n and raw[pos] == 0xFF:
-                pos += 1
-            if pos >= n:
-                break
-            marker = raw[pos]
-            pos += 1
-            if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7) or marker == 0x01:
-                continue
-            if pos + 2 > n:
-                break
-            seg_len = struct.unpack(">H", raw[pos : pos + 2])[0]
-            if seg_len < 2 or pos + seg_len > n:
-                raise ValueError("corrupt JPEG segment length")
-            if marker in _JPEG_SOF_MARKERS:
-                if seg_len < 7:
-                    raise ValueError("corrupt JPEG frame header")
-                height, width = struct.unpack(">HH", raw[pos + 3 : pos + 7])
-                return width, height
-            pos += seg_len
-        raise ValueError("JPEG image missing frame dimensions")
+    Strips all JPEG/PNG/WebP metadata (EXIF/GPS/XMP/IPTC/COM/tEXt/iTXt/eXIf) by rebuilding
+    the image strictly from decoded pixel bytes.
+    """
+    normalized_mime = mime.split(";", 1)[0].strip().lower()
+    if normalized_mime not in _IMAGE_MAGIC:
+        raise ValueError("image_mime_type must be image/jpeg, image/png, or image/webp")
+    if not raw or len(raw) > max_bytes:
+        raise ValueError(
+            f"image attachment exceeds {max_bytes // (1024 * 1024)} MB limit"
+        )
+    if not any(raw.startswith(sig) for sig in _IMAGE_MAGIC[normalized_mime]):
+        raise ValueError("image bytes do not match declared MIME type")
+    if normalized_mime == "image/webp" and (len(raw) < 12 or raw[8:12] != b"WEBP"):
+        raise ValueError("image bytes do not match declared MIME type")
 
-    if mime == "image/webp":
-        if len(raw) < 30 or raw[8:12] != b"WEBP":
-            raise ValueError("invalid webp image header")
-        chunk = raw[12:16]
-        if chunk == b"VP8 " and raw[23:26] == b"\x9d\x01\x2a":
-            width, height = struct.unpack("<HH", raw[26:30])
-            return width & 0x3FFF, height & 0x3FFF
-        if chunk == b"VP8L" and raw[20] == 0x2F:
-            bits = struct.unpack("<I", raw[21:25])[0]
-            return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
-        if chunk == b"VP8X":
-            width = 1 + int.from_bytes(raw[24:27], "little")
-            height = 1 + int.from_bytes(raw[27:30], "little")
-            return width, height
-        raise ValueError("unsupported or corrupt webp image")
-
-    raise ValueError("unsupported image MIME type")
-
-
-def _strip_jpeg_metadata(raw: bytes) -> bytes:
-    """Drop JPEG APP1 (EXIF/GPS/XMP), APP13 (IPTC), and COM segments without re-encoding."""
-    if len(raw) < 4 or not raw.startswith(b"\xff\xd8"):
-        return raw
-    out = bytearray(raw[:2])
-    pos = 2
-    n = len(raw)
-    while pos < n:
-        if raw[pos] != 0xFF:
-            out.extend(raw[pos:])
-            break
-        marker_start = pos
-        while pos < n and raw[pos] == 0xFF:
-            pos += 1
-        if pos >= n:
-            out.extend(raw[marker_start:])
-            break
-        marker = raw[pos]
-        pos += 1
-        if marker == 0xDA:  # Start of Scan — copy remaining entropy data verbatim
-            out.extend(raw[marker_start:])
-            break
-        if marker == 0xD9:  # End of Image
-            out.extend(raw[marker_start:pos])
-            break
-        if (0xD0 <= marker <= 0xD7) or marker == 0x01:
-            out.extend(raw[marker_start:pos])
-            continue
-        if pos + 2 > n:
-            out.extend(raw[marker_start:])
-            break
-        seg_len = struct.unpack(">H", raw[pos : pos + 2])[0]
-        seg_end = pos + seg_len
-        if seg_len < 2 or seg_end > n:
-            out.extend(raw[marker_start:])
-            break
-        # Drop APP1 (EXIF/GPS/XMP), APP13 (IPTC), and COM comments
-        if marker not in (0xE1, 0xED, 0xFE):
-            out.extend(raw[marker_start:seg_end])
-        pos = seg_end
-    return bytes(out)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw)) as img:
+                pil_format = (img.format or "").upper()
+                detected_mime = _PIL_FORMAT_TO_MIME.get(pil_format)
+                if detected_mime != normalized_mime:
+                    raise ValueError("image format does not match declared MIME type")
+                width, height = img.size
+                if width < 1 or height < 1 or width > max_dim or height > max_dim:
+                    raise ValueError(
+                        f"image dimensions must be between 1 and {max_dim}px"
+                    )
+                if width * height > max_pixels:
+                    raise ValueError("image exceeds maximum pixel count")
+                img.load()
+                transposed = ImageOps.exif_transpose(img)
+                target_mode = transposed.mode
+                if pil_format == "JPEG" and target_mode not in {"RGB", "L"}:
+                    transposed = transposed.convert("RGB")
+                elif (
+                    pil_format == "PNG"
+                    and target_mode not in {"RGB", "RGBA", "L", "LA"}
+                ) or (pil_format == "WEBP" and target_mode not in {"RGB", "RGBA"}):
+                    transposed = transposed.convert(
+                        "RGBA" if "A" in target_mode else "RGB"
+                    )
+                clean = Image.frombytes(
+                    transposed.mode, transposed.size, transposed.tobytes()
+                )
+                buf = io.BytesIO()
+                if pil_format == "JPEG":
+                    clean.save(buf, format="JPEG", quality=92, optimize=False)
+                elif pil_format == "PNG":
+                    clean.save(buf, format="PNG")
+                else:
+                    clean.save(buf, format="WEBP", quality=90)
+                return buf.getvalue(), normalized_mime
+    except ValueError:
+        raise
+    except (
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        OSError,
+        SyntaxError,
+    ) as exc:
+        raise ValueError("invalid or corrupt image attachment") from exc
 
 
 def _decode_image_attachment(turn: TurnInput) -> tuple[bytes, str] | None:
     if not turn.image_base64:
         return None
-    mime = turn.image_mime_type
+    mime = turn.image_mime_type or ""
     if mime not in _IMAGE_MAGIC:
         raise ValueError("image_mime_type must be image/jpeg, image/png, or image/webp")
     try:
         raw = base64.b64decode(turn.image_base64, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError("invalid base64 image attachment") from exc
-    if not raw or len(raw) > _MAX_IMAGE_BYTES:
-        raise ValueError("image attachment exceeds 5 MB limit")
-    if not any(raw.startswith(sig) for sig in _IMAGE_MAGIC[mime]):
-        raise ValueError("image bytes do not match declared MIME type")
-    width, height = _extract_image_dimensions(raw, mime)
-    if width < 1 or height < 1 or width > _MAX_IMAGE_DIM or height > _MAX_IMAGE_DIM:
-        raise ValueError(f"image dimensions must be between 1 and {_MAX_IMAGE_DIM}px")
-    if width * height > _MAX_IMAGE_PIXELS:
-        raise ValueError("image exceeds maximum pixel count")
-    if mime == "image/jpeg":
-        raw = _strip_jpeg_metadata(raw)
-    return raw, mime
+    return sanitize_and_decode_image(raw, mime)
 
 
 def _usage(value: dict[str, Any]) -> dict[str, int | str]:

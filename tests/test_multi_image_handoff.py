@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 from typing import Any
 from uuid import uuid4
 
 import httpx
 import pytest
+from PIL import Image
 from pydantic_ai import BinaryContent
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -59,6 +61,13 @@ async def test_handoff_store_keeps_media_ids_without_raw_base64() -> None:
 
 @pytest.mark.asyncio
 async def test_resolve_handoff_images_enforces_max_count_and_size() -> None:
+    jpeg_buf = io.BytesIO()
+    Image.new("RGB", (2, 2), (255, 0, 0)).save(jpeg_buf, format="JPEG")
+    valid_jpeg = jpeg_buf.getvalue()
+    png_buf = io.BytesIO()
+    Image.new("RGB", (2, 2), (0, 255, 0)).save(png_buf, format="PNG")
+    valid_png = png_buf.getvalue()
+
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/api/v1/media/m1/read-url":
@@ -77,13 +86,13 @@ async def test_resolve_handoff_images_enforces_max_count_and_size() -> None:
         if path == "/api/v1/media/local/private/m1.jpg":
             return httpx.Response(
                 200,
-                content=b"\xff\xd8\xff" + b"a" * 100,
+                content=valid_jpeg,
                 headers={"content-type": "image/jpeg"},
             )
         if path == "/api/v1/media/local/private/m2.png":
             return httpx.Response(
                 200,
-                content=b"\x89PNG" + b"b" * 100,
+                content=valid_png,
                 headers={"content-type": "image/png"},
             )
         if path == "/api/v1/media/local/private/m3.jpg":

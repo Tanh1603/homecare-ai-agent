@@ -119,7 +119,7 @@ class DiagnosticSource(BaseModel):
     @model_validator(mode="after")
     def validate_safe_url(self) -> "DiagnosticSource":
         trimmed = self.url.strip()
-        if not trimmed.startswith(("https://", "http://")):
+        if not trimmed.lower().startswith(("https://", "http://")):
             raise ValueError("source url must use http or https scheme")
         self.url = trimmed
         return self

@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import (
     JSON,
@@ -20,6 +21,7 @@ from sqlalchemy import (
     exists,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
@@ -27,6 +29,16 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sess
 from homecare_ai.conversation.schemas import StudyTelemetryEventInput, TurnInput
 
 DEFAULT_TURN_LEASE_SECONDS = 330
+RESERVED_TOKENS_PER_ACTIVE_RUN = 15_000
+_VIETNAM_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+
+
+def _vn_day_start_utc(now: datetime | None = None) -> datetime:
+    current = now if now is not None else datetime.now(UTC)
+    local_midnight = current.astimezone(_VIETNAM_TZ).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return local_midnight.astimezone(UTC)
 
 
 MAX_REPLY_CHARS = 12000
@@ -175,6 +187,7 @@ class ClaimStatus(StrEnum):
     CLAIMED = "CLAIMED"
     REPLAY = "REPLAY"
     CONFLICT = "CONFLICT"
+    RATE_LIMITED = "RATE_LIMITED"
     INACCESSIBLE = "INACCESSIBLE"
 
 
@@ -428,50 +441,17 @@ class ConversationStore:
         *,
         daily_token_limit: int,
         max_concurrent_runs: int,
+        reserved_tokens_per_run: int = RESERVED_TOKENS_PER_ACTIVE_RUN,
     ) -> tuple[bool, str | None]:
         """Enforce per-user concurrent active runs and daily token budget."""
-        now = datetime.now(UTC)
-        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         with self._sessions() as session:
-            rows = session.execute(
-                select(TurnRow.status, TurnRow.usage, TurnRow.created_at)
-                .join(ConversationRow, TurnRow.conversation_id == ConversationRow.id)
-                .where(
-                    ConversationRow.owner_id == owner_id,
-                    or_(
-                        TurnRow.created_at >= day_start,
-                        TurnRow.status.in_(("QUEUED", "RUNNING", "STREAMING")),
-                    ),
-                )
-            ).all()
-        active_count = 0
-        daily_tokens = 0
-        for row_status, row_usage, created_at in rows:
-            if row_status in {"QUEUED", "RUNNING", "STREAMING"}:
-                active_count += 1
-            created_utc = _as_utc(created_at)
-            if (
-                created_utc is not None
-                and created_utc >= day_start
-                and isinstance(row_usage, dict)
-            ):
-                inp = row_usage.get("input_tokens")
-                out = row_usage.get("output_tokens")
-                if isinstance(inp, int) and not isinstance(inp, bool):
-                    daily_tokens += inp
-                if isinstance(out, int) and not isinstance(out, bool):
-                    daily_tokens += out
-        if active_count >= max_concurrent_runs:
-            return (
-                False,
-                f"Bạn đang có {active_count} lượt xử lý chạy đồng thời. Vui lòng đợi hoàn tất rồi gửi tiếp.",
+            return _evaluate_user_quota(
+                session,
+                owner_id,
+                daily_token_limit=daily_token_limit,
+                max_concurrent_runs=max_concurrent_runs,
+                reserved_tokens_per_run=reserved_tokens_per_run,
             )
-        if daily_tokens >= daily_token_limit:
-            return (
-                False,
-                "Bạn đã đạt hạn mức sử dụng trợ lý AI trong ngày. Vui lòng quay lại vào ngày mai.",
-            )
-        return True, None
 
     def get_turn(
         self, owner_id: str, conversation_id: UUID, run_id: UUID
@@ -499,6 +479,9 @@ class ConversationStore:
         prepared_context: dict[str, Any],
         *,
         fingerprint: str | None = None,
+        daily_token_limit: int | None = None,
+        max_concurrent_runs: int | None = None,
+        reserved_tokens_per_run: int = RESERVED_TOKENS_PER_ACTIVE_RUN,
     ) -> tuple[ClaimStatus, TurnRow | None]:
         resolved_fp = fingerprint or turn_fingerprint(
             turn.message.strip(),
@@ -525,6 +508,9 @@ class ConversationStore:
             queued=True,
             prepared_context=prepared_context,
             attachments=attachments_payload,
+            daily_token_limit=daily_token_limit,
+            max_concurrent_runs=max_concurrent_runs,
+            reserved_tokens_per_run=reserved_tokens_per_run,
         )
 
     def pending_publications(self, limit: int) -> list[RunOutboxRow]:
@@ -840,6 +826,9 @@ class ConversationStore:
         queued: bool = False,
         prepared_context: dict[str, Any] | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        daily_token_limit: int | None = None,
+        max_concurrent_runs: int | None = None,
+        reserved_tokens_per_run: int = RESERVED_TOKENS_PER_ACTIVE_RUN,
     ) -> tuple[ClaimStatus, TurnRow | None]:
         if not 0 <= expected_version or not 1 <= len(prompt.strip()) <= 4000:
             return ClaimStatus.CONFLICT, None
@@ -849,6 +838,17 @@ class ConversationStore:
         now = datetime.now(UTC)
         lease_until = now + timedelta(seconds=max(1, lease_seconds))
         with self._sessions.begin() as session:
+            # Serialize per-owner quota checks and run claims across conversations.
+            bind = session.get_bind()
+            if (
+                (daily_token_limit is not None or max_concurrent_runs is not None)
+                and bind is not None
+                and bind.dialect.name == "postgresql"
+            ):
+                session.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:owner_id))"),
+                    {"owner_id": owner_id},
+                )
             conversation = session.scalar(
                 select(ConversationRow).where(
                     ConversationRow.id == conversation_key,
@@ -876,6 +876,17 @@ class ConversationStore:
                 conversation.version != expected_version
             ):
                 return ClaimStatus.CONFLICT, None
+            if daily_token_limit is not None and max_concurrent_runs is not None:
+                allowed, _reason = _evaluate_user_quota(
+                    session,
+                    owner_id,
+                    daily_token_limit=daily_token_limit,
+                    max_concurrent_runs=max_concurrent_runs,
+                    reserved_tokens_per_run=reserved_tokens_per_run,
+                    now=now,
+                )
+                if not allowed:
+                    return ClaimStatus.RATE_LIMITED, None
 
             task_id = conversation.active_task_id or conversation.id
             if new_task:
@@ -1070,6 +1081,60 @@ class ConversationStore:
             ) + _int_metric(usage.get("output_tokens"))
             totals["tool_calls"] += _int_metric(usage.get("tool_calls"))
         return totals
+
+
+def _evaluate_user_quota(
+    session: Session,
+    owner_id: str,
+    *,
+    daily_token_limit: int,
+    max_concurrent_runs: int,
+    reserved_tokens_per_run: int = RESERVED_TOKENS_PER_ACTIVE_RUN,
+    now: datetime | None = None,
+) -> tuple[bool, str | None]:
+    """Evaluate per-user concurrent active runs and daily token budget in Vietnam TZ."""
+    day_start = _vn_day_start_utc(now)
+    rows = session.execute(
+        select(TurnRow.status, TurnRow.usage, TurnRow.created_at)
+        .join(ConversationRow, TurnRow.conversation_id == ConversationRow.id)
+        .where(
+            ConversationRow.owner_id == owner_id,
+            or_(
+                TurnRow.created_at >= day_start,
+                TurnRow.status.in_(("QUEUED", "RUNNING", "STREAMING")),
+            ),
+        )
+    ).all()
+    effective_reserve = max(0, min(reserved_tokens_per_run, daily_token_limit))
+    active_count = 0
+    daily_tokens = 0
+    for row_status, row_usage, created_at in rows:
+        created_utc = _as_utc(created_at)
+        is_today = created_utc is not None and created_utc >= day_start
+        turn_tokens = 0
+        if is_today and isinstance(row_usage, dict):
+            turn_tokens = _int_metric(row_usage.get("input_tokens")) + _int_metric(
+                row_usage.get("output_tokens")
+            )
+        if row_status in {"QUEUED", "RUNNING", "STREAMING"}:
+            active_count += 1
+            # Reserve budget for in-flight runs so concurrent calls cannot burst past the cap.
+            daily_tokens += (
+                max(turn_tokens, effective_reserve) if is_today else effective_reserve
+            )
+        elif is_today:
+            daily_tokens += turn_tokens
+    if active_count >= max_concurrent_runs:
+        return (
+            False,
+            f"Bạn đang có {active_count} lượt xử lý chạy đồng thời. Vui lòng đợi hoàn tất rồi gửi tiếp.",
+        )
+    if daily_tokens >= daily_token_limit:
+        return (
+            False,
+            "Bạn đã đạt hạn mức sử dụng trợ lý AI trong ngày. Vui lòng quay lại vào ngày mai.",
+        )
+    return True, None
 
 
 def _can_start_new_task(

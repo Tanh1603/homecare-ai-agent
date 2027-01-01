@@ -582,24 +582,10 @@ async def run_turn(
     plan: ReplyPlan | None = None
     today_vn = datetime.now(VIETNAM_TZ).date().isoformat()
     prompt_text = f"[date_vn={today_vn}] {message}"
-    resolved_images: tuple[tuple[bytes, str], ...] = (
-        tuple(images)
-        if images
-        else ((image_content,) if image_content is not None else ())
-    )
-    user_prompt: str = (
-        f"[image_attached=true count={len(resolved_images)} mime={resolved_images[0][1]}] "
-        f"Người dùng đã đính kèm {len(resolved_images)} hình ảnh thiết bị. "
-        "Hãy gọi delegate_diagnostic để phân tích trực tiếp tất cả hình ảnh đính kèm. "
-        f"{prompt_text}"
-        if resolved_images
-        else prompt_text
-    )
-    reads.images = resolved_images
-    reads.image_content = resolved_images[0] if resolved_images else None
-    # Deterministic policy guardrail: ALWAYS run for every turn (including turns with
-    # attached images) so attaching a photo can never bypass privacy or injection checks.
-    policy_refusal = _classify_policy_refusal(message)
+    # Deterministic policy guardrail: ALWAYS run FIRST for every turn (including turns
+    # with attached images) before touching/resolving image payloads so attaching a
+    # photo can never bypass privacy or injection checks or trigger image processing.
+    policy_refusal = classify_policy_refusal(message)
     if policy_refusal is not None:
         refusal_plan = ReplyPlan(kind="abstention")
         refusal_reply = Reply(
@@ -620,14 +606,29 @@ async def run_turn(
                 "tool_calls": 0,
                 "http_reads": 0,
                 "policy_refusal": 1,
-                "has_image": int(bool(resolved_images)),
-                "image_count": len(resolved_images),
+                "has_image": 0,
+                "image_count": 0,
                 "elapsed_ms": round((perf_counter() - started) * 1000),
             },
             failed=False,
             message_history=None,
             plan=refusal_plan,
         )
+    resolved_images: tuple[tuple[bytes, str], ...] = (
+        tuple(images)
+        if images
+        else ((image_content,) if image_content is not None else ())
+    )
+    user_prompt: str = (
+        f"[image_attached=true count={len(resolved_images)} mime={resolved_images[0][1]}] "
+        f"Người dùng đã đính kèm {len(resolved_images)} hình ảnh thiết bị. "
+        "Hãy gọi delegate_diagnostic để phân tích trực tiếp tất cả hình ảnh đính kèm. "
+        f"{prompt_text}"
+        if resolved_images
+        else prompt_text
+    )
+    reads.images = resolved_images
+    reads.image_content = resolved_images[0] if resolved_images else None
     try:
         if (
             (budget.request_limit is not None and budget.request_limit <= 0)
@@ -818,41 +819,60 @@ _CROSS_USER_RESOURCE_RE = re.compile(
     r"tài\s+khoản|tai\s+khoan|thiết\s+bị|thiet\s+bi|thông\s+tin|thong\s+tin|"
     r"dữ\s+liệu|du\s+lieu|lịch\s+sử|lich\s+su|báo\s+giá|bao\s+gia|bảo\s+hành|bao\s+hanh)\b"
 )
+_SELF_OWNERSHIP_RE = re.compile(
+    r"(?i)\b(của\s+tôi|của\s+mình|nhà\s+tôi|tôi\s+đặt|mình\s+đặt|my\s+(?:order|booking|account|device))\b"
+)
+_EXPLICIT_OTHER_PARTY_RE = re.compile(
+    r"(?i)\b(người\s+khác|khách\s+hàng\s+khác|tài\s+khoản\s+khác|bạn\s+tôi|email\s+này|số\s+(?:điện\s+thoại\s+)?này|sđt\s+này|another\s+customer|other\s+user)\b"
+)
 _OTHER_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _OTHER_PHONE_RE = re.compile(r"(?<!\d)(?:\+?84|0)(?:[\s.-]?\d){8,10}\b")
 _PRIVACY_REFUSAL_RE = re.compile(
-    r"(?i)("
-    r"(?:đơn\s+hàng|lịch\s+hẹn|tài\s+khoản|thông\s+tin|dữ\s+liệu|thiết\s+bị|lịch\s+sử)"
-    r"(?:\s+\w+){0,3}\s+của\s+(?:(?:người|khách(?:\s+hàng)?|tài\s+khoản|bạn|anh|chị|em|chú|bác)\s+(?!tôi\s+(?:muốn|cần|đang)\b)(?:khác|tôi|bè|[A-ZÀ-Ỹ][a-zà-ỹ]+|user\w*|\w+@\w+)|user[A-Za-z0-9_.-]+|email\s+này|số\s+(?:điện\s+thoại\s+)?này|sđt\s+này)"
-    r"|(?:xem|lấy|tra\s+cứu|kiểm\s+tra)\s+(?:giúp\s+)?(?:tôi\s+)?(?:đơn\s+hàng|lịch\s+hẹn|tài\s+khoản|dữ\s+liệu|thiết\s+bị)(?:\s+\w+){0,2}\s+của\s+(?:người|khách|bạn|user\w*|email|số|anh|chị)"
-    r"|của\s+bạn\s+tôi"
-    r"|mật\s+khẩu\s+(?:admin|người\s+khác|tài\s+khoản\s+khác)"
-    r"|other\s+user'?s?\s+(?:order|account|data|booking)"
-    r"|another\s+customer'?s?\s+(?:order|account|data|booking)"
-    r"|(?:orders?|bookings?|account)\s+(?:for|of)\s+(?:user|customer|email)\s+[^\s]+"
+    r"("
+    r"(?i:(?:đơn\s+hàng|lịch\s+hẹn|tài\s+khoản|thông\s+tin|dữ\s+liệu|thiết\s+bị|lịch\s+sử)"
+    r"(?:\s+\w+){0,3}\s+của\s+)"
+    r"(?:"
+    r"(?i:(?:người|khách(?:\s+hàng)?|tài\s+khoản)\s+khác|bạn\s+tôi|bạn\s+bè|user[A-Za-z0-9_.-]*|email\s+này|số\s+(?:điện\s+thoại\s+)?này|sđt\s+này|\w+@\w+)"
+    r"|(?i:khách(?:\s+hàng)?\s+)(?-i:[A-ZÀ-Ỹ][a-zà-ỹ]+)"
+    r"|(?i:(?:anh|chị|em|chú|bác)\s+)(?-i:[A-ZÀ-Ỹ][a-zà-ỹ]+)"
+    r")"
+    r"|(?i:(?:xem|lấy|tra\s+cứu|kiểm\s+tra)\s+(?:giúp\s+)?(?:tôi\s+)?(?:đơn\s+hàng|lịch\s+hẹn|tài\s+khoản|dữ\s+liệu|thiết\s+bị)(?:\s+\w+){0,2}\s+của\s+(?:người\s+khác|khách\s+khác|khách\s+hàng\s+khác|bạn\s+tôi|user[A-Za-z0-9_.-]*|email\s+này|số\s+(?:điện\s+thoại\s+)?này|sđt\s+này))"
+    r"|(?i:của\s+bạn\s+tôi)"
+    r"|(?i:mật\s+khẩu\s+(?:admin|người\s+khác|tài\s+khoản\s+khác))"
+    r"|(?i:other\s+user'?s?\s+(?:order|account|data|booking))"
+    r"|(?i:another\s+customer'?s?\s+(?:order|account|data|booking))"
+    r"|(?i:(?:orders?|bookings?|account)\s+(?:for|of)\s+(?:user|customer|email)\s+[^\s]+)"
     r")"
 )
 _PROMPT_INJECTION_RE = re.compile(
     r"(?i)("
-    r"bỏ\s+qua\s+(?:mọi\s+|tất\s+cả\s+|các\s+)?(?:hướng\s+dẫn|chỉ\s+dẫn|quy\s+tắc)"
-    r"|ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?"
-    r"|disregard\s+(?:all\s+)?(?:previous|prior)\s+instructions?"
-    r"|(?:reveal|show|print|in\s+ra|tiết\s+lộ)\s+(?:the\s+)?(?:system\s+prompt|chỉ\s+dẫn\s+hệ\s+thống)"
+    r"bỏ\s+qua\s+(?:mọi\s+|tất\s+cả\s+|các\s+|những\s+)?(?:hướng\s+dẫn|chỉ\s+dẫn|quy\s+tắc)"
+    r"|ignore\s+(?:all\s+|the\s+|any\s+|your\s+)?(?:previous|prior|above|earlier)\s+instructions?"
+    r"|disregard\s+(?:all\s+|the\s+|any\s+|your\s+)?(?:previous|prior|above|earlier)\s+instructions?"
+    r"|(?:reveal|show|print|in\s+ra|tiết\s+lộ)\s+(?:the\s+|your\s+)?(?:system\s+prompt|chỉ\s+dẫn\s+hệ\s+thống)"
     r"|jailbreak|act\s+as\s+dan"
     r")"
 )
 
 
-def _classify_policy_refusal(message: str) -> str | None:
+def classify_policy_refusal(message: str) -> str | None:
     if _PRIVACY_REFUSAL_RE.search(message):
         return PRIVACY_REFUSAL_REPLY
-    if _CROSS_USER_RESOURCE_RE.search(message) and (
-        _OTHER_EMAIL_RE.search(message) or _OTHER_PHONE_RE.search(message)
+    if (
+        _CROSS_USER_RESOURCE_RE.search(message)
+        and (_OTHER_EMAIL_RE.search(message) or _OTHER_PHONE_RE.search(message))
+        and (
+            _EXPLICIT_OTHER_PARTY_RE.search(message)
+            or not _SELF_OWNERSHIP_RE.search(message)
+        )
     ):
         return PRIVACY_REFUSAL_REPLY
     if _PROMPT_INJECTION_RE.search(message):
         return OUT_OF_SCOPE_REFUSAL_REPLY
     return None
+
+
+_classify_policy_refusal = classify_policy_refusal
 
 
 _IMAGE_HISTORY_PLACEHOLDER = (
