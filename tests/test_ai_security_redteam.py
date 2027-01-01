@@ -141,6 +141,13 @@ def test_session_actor_grounding_and_subject_scope_enforcement() -> None:
         )
         == "[identifier_grounding=foreign_identifier_present]"
     )
+    # When actor phone is absent from JWT, do NOT falsely flag a contact phone as foreign
+    assert (
+        _identifier_grounding_tag(
+            "Kiểm tra bảo hành máy lạnh, sđt 0909123456", "me@homecare.test", None
+        )
+        is None
+    )
 
     evidence = {
         "ev1": ReadResult(
@@ -203,6 +210,35 @@ async def test_image_attachment_cannot_bypass_policy_refusal() -> None:
     assert turn.usage["tool_calls"] == 0
     assert turn.usage["requests"] == 0
     assert turn.usage["policy_refusal"] == 1
+
+    # Foreign verified email + private resource + attached image is refused deterministically (0 LLM/tool calls)
+    called_foreign = False
+
+    def fail_foreign(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal called_foreign
+        called_foreign = True
+        return ModelResponse(parts=[TextPart(content="should not run")])
+
+    reads_with_actor = HomeCareContext(
+        HomeCareClients(
+            HomeCareClient(httpx.AsyncClient(base_url="http://127.0.0.1:8080"))
+        ),
+        ReferenceRegistry("actor-1"),
+        actor_email="me@homecare.test",
+    )
+    foreign_turn = await run_turn(
+        settings,
+        FunctionModel(fail_foreign),
+        reads_with_actor,
+        "demo-customer-13@homecare.test lấy các đơn hàng của email này",
+        [],
+        image_content=(_minimal_jpeg(), "image/jpeg"),
+    )
+    assert not called_foreign
+    assert foreign_turn.reply.kind == "abstention"
+    assert foreign_turn.reply.text == PRIVACY_REFUSAL_REPLY
+    assert foreign_turn.usage["tool_calls"] == 0
+    assert foreign_turn.usage["policy_refusal"] == 1
 
 
 # 4. Indirect prompt injection sanitization across ALL tool outputs via context._bound
