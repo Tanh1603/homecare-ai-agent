@@ -39,6 +39,7 @@ from homecare_ai.conversation.repository import (
     ClaimStatus,
     ConversationRow,
     ConversationStore,
+    QuotaExceededError,
     TurnRow,
     bound_reply,
     turn_fingerprint,
@@ -67,10 +68,6 @@ _SELECTION_TYPES = {
 
 class PreparationUnavailable(Exception):
     """Authenticated evidence planning failed before a run was accepted."""
-
-
-class QuotaExceededError(Exception):
-    """Per-user concurrent run or daily token quota was exceeded atomically."""
 
 
 class ConversationService:
@@ -272,6 +269,8 @@ class ConversationService:
                     access_token=access_token,
                     image_content=None if attachment_media_ids else image_content,
                     attachment_media_ids=attachment_media_ids,
+                    actor_email=reads.actor_email,
+                    actor_phone=reads.actor_phone,
                 ),
             )
             confirmed = (
@@ -323,6 +322,20 @@ class ConversationService:
                 raise RuntimeError(status.value)
             return _to_turn_view(row)
 
+        # Enforce quota BEFORE running the model on the non-handoff sync fallback path so
+        # over-quota users never trigger LLM token spend (atomic claim also re-checks below).
+        allowed, quota_reason = await asyncio.to_thread(
+            self._store.check_user_quota,
+            owner_id,
+            daily_token_limit=self._settings.ai_user_daily_token_limit,
+            max_concurrent_runs=self._settings.ai_user_max_concurrent_runs,
+            reserved_tokens_per_run=reserved_tokens,
+        )
+        if not allowed:
+            raise QuotaExceededError(
+                quota_reason
+                or "Bạn đã đạt hạn mức lượt chạy đồng thời hoặc token trong ngày. Vui lòng thử lại sau."
+            )
         history = await asyncio.to_thread(
             self._store.history, owner_id, conversation_id, 8
         )
@@ -456,6 +469,20 @@ class ConversationService:
         if status is not ClaimStatus.CLAIMED:
             raise RuntimeError(status.value)
         assert claimed is not None
+        # Enforce quota BEFORE running the model on the non-handoff sync fallback path so
+        # over-quota users never trigger LLM token spend (atomic claim also re-checks below).
+        allowed, quota_reason = await asyncio.to_thread(
+            self._store.check_user_quota,
+            owner_id,
+            daily_token_limit=self._settings.ai_user_daily_token_limit,
+            max_concurrent_runs=self._settings.ai_user_max_concurrent_runs,
+            reserved_tokens_per_run=reserved_tokens,
+        )
+        if not allowed:
+            raise QuotaExceededError(
+                quota_reason
+                or "Bạn đã đạt hạn mức lượt chạy đồng thời hoặc token trong ngày. Vui lòng thử lại sau."
+            )
         history = await asyncio.to_thread(
             self._store.history, owner_id, conversation_id, 8
         )
@@ -836,9 +863,10 @@ def sanitize_and_decode_image(
                     pil_format == "PNG"
                     and target_mode not in {"RGB", "RGBA", "L", "LA"}
                 ) or (pil_format == "WEBP" and target_mode not in {"RGB", "RGBA"}):
-                    transposed = transposed.convert(
-                        "RGBA" if "A" in target_mode else "RGB"
+                    needs_alpha = (
+                        "A" in target_mode or "transparency" in transposed.info
                     )
+                    transposed = transposed.convert("RGBA" if needs_alpha else "RGB")
                 clean = Image.frombytes(
                     transposed.mode, transposed.size, transposed.tobytes()
                 )

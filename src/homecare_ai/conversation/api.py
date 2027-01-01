@@ -295,6 +295,8 @@ async def create_run(
             clients,
             ReferenceRegistry(actor.subject),
             confirmed_area=confirmed_area,
+            actor_email=actor.email,
+            actor_phone=actor.phone,
         )
         run = await service.enqueue_turn(
             actor.subject,
@@ -360,6 +362,8 @@ async def post_message(
         clients,
         ReferenceRegistry(actor.subject),
         confirmed_area=confirmed_area,
+        actor_email=actor.email,
+        actor_phone=actor.phone,
     )
     try:
         view = await service.process_turn(actor.subject, conversation_id, turn, deps)

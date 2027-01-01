@@ -31,6 +31,8 @@ class AuthenticatedActor:
     roles: frozenset[str]
     permissions: frozenset[str]
     access_token: str = field(repr=False)
+    email: str | None = None
+    phone: str | None = None
 
 
 class SupabaseJwtVerifier:
@@ -110,11 +112,27 @@ class SupabaseJwtVerifier:
 
         permissions = _claim_strings(claims.get("permissions"))
         permissions.update(_claim_strings(metadata.get("permissions")))
+        user_meta = claims.get("user_metadata")
+        user_meta = user_meta if isinstance(user_meta, dict) else {}
+        raw_email = claims.get("email") or user_meta.get("email")
+        raw_phone = claims.get("phone") or user_meta.get("phone")
+        actor_email = (
+            raw_email.strip().lower()
+            if isinstance(raw_email, str) and raw_email.strip()
+            else None
+        )
+        actor_phone = (
+            raw_phone.strip()
+            if isinstance(raw_phone, str) and raw_phone.strip()
+            else None
+        )
         return AuthenticatedActor(
             subject=subject.strip(),
             roles=frozenset(roles),
             permissions=frozenset(permissions),
             access_token=token,
+            email=actor_email,
+            phone=actor_phone,
         )
 
     async def _key_for(self, key_id: str, algorithm: str) -> PyJWK:

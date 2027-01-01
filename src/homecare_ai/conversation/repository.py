@@ -191,6 +191,10 @@ class ClaimStatus(StrEnum):
     INACCESSIBLE = "INACCESSIBLE"
 
 
+class QuotaExceededError(Exception):
+    """Per-user concurrent run or daily token quota was exceeded atomically."""
+
+
 class ConversationStore:
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self._sessions = sessions
@@ -877,7 +881,7 @@ class ConversationStore:
             ):
                 return ClaimStatus.CONFLICT, None
             if daily_token_limit is not None and max_concurrent_runs is not None:
-                allowed, _reason = _evaluate_user_quota(
+                allowed, reason = _evaluate_user_quota(
                     session,
                     owner_id,
                     daily_token_limit=daily_token_limit,
@@ -886,7 +890,10 @@ class ConversationStore:
                     now=now,
                 )
                 if not allowed:
-                    return ClaimStatus.RATE_LIMITED, None
+                    raise QuotaExceededError(
+                        reason
+                        or "Bạn đã đạt hạn mức lượt chạy đồng thời hoặc token trong ngày. Vui lòng thử lại sau."
+                    )
 
             task_id = conversation.active_task_id or conversation.id
             if new_task:
@@ -1093,9 +1100,16 @@ def _evaluate_user_quota(
     now: datetime | None = None,
 ) -> tuple[bool, str | None]:
     """Evaluate per-user concurrent active runs and daily token budget in Vietnam TZ."""
-    day_start = _vn_day_start_utc(now)
+    current = now if now is not None else datetime.now(UTC)
+    day_start = _vn_day_start_utc(current)
     rows = session.execute(
-        select(TurnRow.status, TurnRow.usage, TurnRow.created_at)
+        select(
+            TurnRow.status,
+            TurnRow.usage,
+            TurnRow.created_at,
+            TurnRow.lease_until,
+            ConversationRow.busy_until,
+        )
         .join(ConversationRow, TurnRow.conversation_id == ConversationRow.id)
         .where(
             ConversationRow.owner_id == owner_id,
@@ -1108,7 +1122,7 @@ def _evaluate_user_quota(
     effective_reserve = max(0, min(reserved_tokens_per_run, daily_token_limit))
     active_count = 0
     daily_tokens = 0
-    for row_status, row_usage, created_at in rows:
+    for row_status, row_usage, created_at, lease_until, busy_until in rows:
         created_utc = _as_utc(created_at)
         is_today = created_utc is not None and created_utc >= day_start
         turn_tokens = 0
@@ -1116,9 +1130,14 @@ def _evaluate_user_quota(
             turn_tokens = _int_metric(row_usage.get("input_tokens")) + _int_metric(
                 row_usage.get("output_tokens")
             )
-        if row_status in {"QUEUED", "RUNNING", "STREAMING"}:
+        lease_exp = _as_utc(lease_until)
+        busy_exp = _as_utc(busy_until)
+        is_stale = (lease_exp is not None and lease_exp <= current) or (
+            busy_exp is not None and busy_exp <= current
+        )
+        if row_status in {"QUEUED", "RUNNING", "STREAMING"} and not is_stale:
             active_count += 1
-            # Reserve budget for in-flight runs so concurrent calls cannot burst past the cap.
+            # Reserve budget for non-expired in-flight runs so concurrent calls cannot burst past cap.
             daily_tokens += (
                 max(turn_tokens, effective_reserve) if is_today else effective_reserve
             )

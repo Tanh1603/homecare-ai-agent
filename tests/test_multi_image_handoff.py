@@ -184,7 +184,7 @@ async def test_run_turn_passes_all_images_as_binary_content() -> None:
                     args=json.dumps(
                         {
                             "kind": "diagnostic",
-                            "guidance_note": "Đã phân tích cả 2 ảnh bạn gửi.",
+                            "customer_note_vi": "Đã phân tích cả 2 ảnh bạn gửi.",
                             "evidence_refs": [],
                             "diagnostic_assessment": {
                                 "device_type": "AC",

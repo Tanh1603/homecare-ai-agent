@@ -82,8 +82,46 @@ class DiagnosticAssessment(BaseModel):
     sources: list[DiagnosticSource] = Field(default_factory=list, max_length=5)
 
 
+SubjectScope = Literal["self", "third_party", "public", "out_of_domain"]
+
+_LOOKUP_ONLY_OPERATIONS = frozenset(
+    {
+        "orders",
+        "order_details",
+        "order_returns",
+        "bookings",
+        "booking_details",
+        "devices",
+        "device_details",
+        "warranties",
+        "requests",
+        "request_details",
+        "quotations",
+        "revised_quotations",
+        "payment_summary",
+        "services",
+        "eligible_services",
+        "products",
+    }
+)
+
+
 class ReplyPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    internal_plan: str = Field(
+        default="",
+        max_length=600,
+        description="Internal scratchpad only (never shown to the user).",
+    )
+    subject_scope: SubjectScope = Field(
+        default="self",
+        description=(
+            "Request scope: 'self' (authenticated user's own account data), "
+            "'public' (catalog/diagnostic/booking including contact phone), "
+            "'third_party' (requesting another person/email/phone's private data), "
+            "or 'out_of_domain' (unrelated to HomeCare)."
+        ),
+    )
     kind: ReplyKind
     evidence_refs: list[str] = Field(default_factory=list, max_length=4)
     requested_field: FieldName | None = None
@@ -91,7 +129,14 @@ class ReplyPlan(BaseModel):
     presentation_intent: PresentationIntent | None = None
     proposed_action: ProposedMaintenanceAction | None = None
     diagnostic_assessment: DiagnosticAssessment | None = None
-    guidance_note: str | None = Field(default=None, max_length=700)
+    customer_note_vi: str | None = Field(
+        default=None,
+        max_length=700,
+        description=(
+            "Optional direct Vietnamese advice spoken to the customer (using 'mình'/'bạn'). "
+            "Leave null for pure lookup lists where structured evidence already answers the question."
+        ),
+    )
     context_summary: str | None = Field(default=None, max_length=240)
 
 
@@ -512,31 +557,42 @@ def _render_evidence_blocks(
     return blocks, has_actionable_catalog
 
 
-_META_GUIDANCE_RE = re.compile(
-    r"(?i)^[\s•*–—-]*(?:\d+[.)]\s*)?(?:(?:note|summary|guidance|ghi\s+chú)\s*:\s*)?(?:"
-    r"(?:present(?:ed|ing)?|show(?:n|ing)?|display(?:ed|ing)?|list(?:ed|ing)?|summariz(?:e|ed|ing)|return(?:ed|ing)?|provid(?:e|ed|ing))\s+(?:the\s+|a\s+|all\s+)?(?:single\s+|recent|customer|matching|available|found|relevant|requested|filtered|list\s+of|order|service|product|booking|device)"
-    r"|(?:hiển\s+thị|trình\s+bày|liệt\s+kê|tóm\s+tắt|cung\s+cấp|trả\s+về)\s+(?:tóm\s+tắt\s+|danh\s+sách\s+|các\s+|những\s+|thông\s+tin\s+|chi\s+tiết\s+|về\s+|một\s+)*(?:đơn\s+hàng|dịch\s+vụ|sản\s+phẩm|lịch\s+hẹn|thiết\s+bị|kết\s+quả|thẻ)"
-    r")"
-)
-
-
-def _strip_meta_guidance(text: str | None) -> str | None:
-    """Drop LLM-to-UI meta-instruction lines accidentally placed in guidance_note."""
-    if not text:
-        return None
-    kept = [
-        line.strip()
-        for line in text.splitlines()
-        if line.strip() and not _META_GUIDANCE_RE.search(line)
-    ]
-    return "\n".join(kept) if kept else None
-
-
 def render_reply(plan: ReplyPlan, evidence: dict[str, ReadResult]) -> Reply:
+    # Control-flow enforcement: third-party privacy and out-of-domain scopes ALWAYS return
+    # fixed templates with zero evidence/cards, never relying on LLM prose.
+    if plan.subject_scope == "third_party":
+        return Reply(
+            kind="abstention",
+            text=(
+                "Mình không thể truy cập thông tin tài khoản hoặc đơn hàng "
+                "của người dùng khác để đảm bảo bảo mật."
+            ),
+            presentation_intent=plan.presentation_intent,
+        )
+    if plan.subject_scope == "out_of_domain":
+        return Reply(
+            kind="abstention",
+            text=(
+                "Mình chỉ hỗ trợ các dịch vụ và đơn hàng của HomeCare "
+                "(sửa chữa, vệ sinh, bảo dưỡng thiết bị gia đình). "
+                "Bạn cần hỗ trợ vấn đề nào trong nhà không?"
+            ),
+            presentation_intent=plan.presentation_intent,
+        )
     refs = plan.evidence_refs
     if len(set(refs)) != len(refs) or any(ref not in evidence for ref in refs):
         raise ValueError("Invalid evidence references")
-    clean_guidance = _strip_meta_guidance(plan.guidance_note)
+    is_pure_lookup_list = (
+        plan.kind == "answer"
+        and bool(refs)
+        and plan.diagnostic_assessment is None
+        and plan.proposed_action is None
+        and all(evidence[ref].operation in _LOOKUP_ONLY_OPERATIONS for ref in refs)
+    )
+    # Renderer-Owned Copy: pure lookup lists use deterministic Vietnamese lead-ins
+    # rather than free-form LLM notes; advice/diagnostics/hazards render customer_note_vi verbatim.
+    raw_note = plan.customer_note_vi.strip() if plan.customer_note_vi else ""
+    clean_guidance = None if (not raw_note or is_pure_lookup_list) else raw_note
     has_verified_catalog_evidence = any(
         evidence[ref].status == "OK"
         and evidence[ref].operation in {"services", "eligible_services", "products"}

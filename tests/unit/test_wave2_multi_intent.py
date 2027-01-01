@@ -49,7 +49,7 @@ def test_hazard_with_cost_guidance_and_survey_evidence_does_not_drop_cost_or_rep
             missing_information=["Hãng và model máy giặt", "Thời gian đã sử dụng"],
             recommended_next_step="Đặt dịch vụ kỹ thuật viên khảo sát trực tiếp để đánh giá mức độ hư hỏng.",
         ),
-        guidance_note=(
+        customer_note_vi=(
             "Về chi phí sửa chữa: hiện chưa đủ thông tin để báo giá chính xác vì còn phụ thuộc "
             "vào các bộ phận bị ảnh hưởng (vỏ máy, bo mạch điều khiển, dây điện, động cơ). "
             "Nếu nhiều bộ phận quan trọng cùng hư hỏng, bạn nên so sánh báo giá sửa chữa với chi phí mua máy mới."
@@ -80,7 +80,7 @@ def test_hazard_with_cost_guidance_and_survey_evidence_does_not_drop_cost_or_rep
 def test_guidance_note_rejects_fabricated_prices_and_slot_claims() -> None:
     plan = ReplyPlan(
         kind="answer",
-        guidance_note="Chi phí sửa bo mạch máy giặt này tầm 1.500.000đ và thợ rảnh lúc 14:00 chiều mai.",
+        customer_note_vi="Chi phí sửa bo mạch máy giặt này tầm 1.500.000đ và thợ rảnh lúc 14:00 chiều mai.",
     )
     with pytest.raises(ValueError, match="unverified prices"):
         render_reply(plan, {})
@@ -128,7 +128,7 @@ def test_device_history_warranty_and_repair_vs_replace_answer_with_evidence() ->
             safety_status="needs_professional_inspection",
             recommended_next_step="Kiểm tra quyền bảo hành thi công trước khi đặt dịch vụ sửa mới.",
         ),
-        guidance_note=(
+        customer_note_vi=(
             "Thiết bị của bạn vừa được sửa gần đây và hiện vẫn có hồ sơ bảo hành thi công đang hoạt động. "
             "Bạn nên kiểm tra điều kiện bảo hành với đơn vị cũ trước khi đặt dịch vụ sửa chữa mới."
         ),

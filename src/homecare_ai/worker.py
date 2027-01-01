@@ -203,6 +203,8 @@ async def _prepare_pending_run(
         on_status=_emit_status,
         run_id=str(run_id),
         conversation_id=str(conversation_id),
+        actor_email=handoff.actor_email,
+        actor_phone=handoff.actor_phone,
     )
     init_label = (
         "Đang phân tích hình ảnh & yêu cầu…" if has_image else "Đang phân tích yêu cầu…"
