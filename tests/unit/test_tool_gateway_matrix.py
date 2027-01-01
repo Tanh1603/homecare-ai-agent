@@ -345,6 +345,27 @@ async def test_web_search_enforces_read_limit() -> None:
     assert second.status is ReadStatus.UNAVAILABLE
 
 
+@pytest.mark.asyncio
+async def test_web_search_unexpected_error_releases_half_open_probe() -> None:
+    cb = UpstreamCircuitBreaker(failure_threshold=1, recovery_timeout_seconds=1.0)
+    cb.record_upstream_failure("web_search")
+    cb._opened_at["web_search"] -= 2.0
+    gw = ToolGateway(read_limit=4, circuit_breaker=cb)
+
+    async def _boom() -> str:
+        raise ValueError("unexpected parser bug")
+
+    async def _ok() -> str:
+        return "recovered"
+
+    with pytest.raises(ValueError, match="unexpected parser bug"):
+        await gw.execute_web_search(_boom)
+    # Probe slot must be released so next call can probe and close the breaker
+    res = await gw.execute_web_search(_ok)
+    assert res.status is ReadStatus.OK
+    assert cb.state("web_search") == "CLOSED"
+
+
 def test_homecare_client_rejects_gateway_with_conflicting_settings() -> None:
     gw = ToolGateway(read_limit=4)
     http = httpx.AsyncClient(base_url="http://gateway.local")

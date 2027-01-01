@@ -422,14 +422,14 @@ class ToolGateway:
         eff_timeout = timeout_seconds or self._timeout_seconds
         try:
             result = await asyncio.wait_for(adapter_call(), timeout=eff_timeout)
-        except (asyncio.CancelledError, RunCancelledError):
-            self._cb.release_probe(upstream)
-            raise
         except (TimeoutError, httpx.RequestError, RuntimeError):
             self._cb.record_upstream_failure(upstream)
             return self._finalize(
                 ReadStatus.UNAVAILABLE, upstream=upstream, started=started
             )
+        except BaseException:
+            self._cb.release_probe(upstream)
+            raise
         self._cb.record_success(upstream)
         return self._finalize(
             ReadStatus.OK, data=result, upstream=upstream, started=started

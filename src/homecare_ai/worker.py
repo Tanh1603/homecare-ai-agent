@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -488,13 +489,26 @@ async def process_run(
                         and state.get("lease_epoch") == lease_epoch
                         and state.get("status") not in TERMINAL_RUN_STATUSES
                     ):
+                        inferred_reason = token.reason or (
+                            "cancelled"
+                            if state.get("cancel_requested")
+                            else (
+                                "deadline"
+                                if token.is_past_deadline()
+                                or (
+                                    state.get("deadline_at") is not None
+                                    and datetime.now(UTC) >= state["deadline_at"]
+                                )
+                                else "failed"
+                            )
+                        )
                         await _finalize_interrupted_run(
                             store,
                             events,
                             run_id,
                             worker_id,
                             lease_epoch=lease_epoch,
-                            reason=token.reason or "cancelled",
+                            reason=inferred_reason,
                             enable_timed_out=enable_timed_out,
                             usage=prepared.get("usage")
                             if isinstance(prepared, dict)

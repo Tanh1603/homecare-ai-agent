@@ -141,7 +141,7 @@ def downgrade() -> None:
                 """
                 UPDATE ai_turns
                 SET status = 'FAILED',
-                    usage = COALESCE(usage::jsonb, '{}'::jsonb) || '{"error_code":"RUN_TIMED_OUT"}'::jsonb
+                    usage = '{"error_code":"RUN_TIMED_OUT"}'::jsonb || COALESCE(usage::jsonb, '{}'::jsonb)
                 WHERE status = 'TIMED_OUT'
                 """
             )

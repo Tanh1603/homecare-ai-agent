@@ -121,7 +121,12 @@ class CancellationToken:
         if self.deadline_at is None:
             await self._event.wait()
             return self._reason or "cancelled"
-        remaining = (self.deadline_at - datetime.now(UTC)).total_seconds()
+        target = (
+            self.deadline_at.replace(tzinfo=UTC)
+            if self.deadline_at.tzinfo is None
+            else self.deadline_at.astimezone(UTC)
+        )
+        remaining = (target - datetime.now(UTC)).total_seconds()
         if remaining <= 0:
             self.trigger("deadline")
             return self._reason or "deadline"

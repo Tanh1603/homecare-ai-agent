@@ -406,6 +406,16 @@ async def test_cancellation_token_wait_respects_deadline() -> None:
     assert reason == "deadline"
     assert token.is_cancelled() is True
 
+    # Naive (timezone-free) deadline must also work without raising TypeError
+    naive_dl = (datetime.now(UTC) + timedelta(milliseconds=50)).replace(tzinfo=None)
+    naive_token = CancellationToken(
+        run_id=uuid4(),
+        worker_id="w1",
+        lease_epoch=1,
+        deadline_at=naive_dl,
+    )
+    assert await asyncio.wait_for(naive_token.wait(), timeout=1.0) == "deadline"
+
 
 @pytest.mark.asyncio
 async def test_poll_loop_survives_transient_db_error(
