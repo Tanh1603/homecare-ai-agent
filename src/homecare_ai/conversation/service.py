@@ -627,6 +627,9 @@ async def _build_turn_ui_blocks(
         listed = await reads.clients.household.list_addresses()
         if listed.status is ReadStatus.OK and listed.data:
             ui_blocks = build_saved_address_blocks(listed.data)
+    from homecare_ai.presentation.card_builders import enrich_ui_blocks
+
+    ui_blocks = enrich_ui_blocks(ui_blocks)
     quick = build_quick_replies_block(
         reply_kind=result.reply.kind,
         requested_fields=list(result.reply.requested_fields),
@@ -710,12 +713,21 @@ def _to_turn_view(row: TurnRow, *, replayed: bool = False) -> TurnView:
         if isinstance(raw_refs, list)
         else []
     )
-    ui_blocks = _parse_ui_blocks(meta.get("ui_blocks"))
+    from homecare_ai.presentation.composer import compose_lead_text
+
+    raw_blocks = meta.get("ui_blocks")
+    ui_blocks = _parse_ui_blocks(raw_blocks)
+    lead_text = compose_lead_text(
+        row.reply,
+        raw_blocks if isinstance(raw_blocks, list) else [],
+        reply_kind=reply_kind,
+    )
     return TurnView(
         run_id=UUID(row.id),
         message_id=UUID(row.message_id),
         version=row.version,
         reply=row.reply,
+        lead_text=lead_text,
         reply_kind=reply_kind,
         requested_fields=requested_fields,
         evidence_refs=evidence_refs,
@@ -746,6 +758,15 @@ def _to_message_turn_view(row: TurnRow) -> MessageTurnView:
         if isinstance(raw_fields, list)
         else []
     )
+    from homecare_ai.presentation.composer import compose_lead_text
+
+    raw_blocks = meta.get("ui_blocks")
+    ui_blocks = _parse_ui_blocks(raw_blocks)
+    lead_text = compose_lead_text(
+        row.reply,
+        raw_blocks if isinstance(raw_blocks, list) else [],
+        reply_kind=reply_kind,
+    )
     return MessageTurnView(
         run_id=UUID(row.id),
         message_id=UUID(row.message_id),
@@ -753,9 +774,10 @@ def _to_message_turn_view(row: TurnRow) -> MessageTurnView:
         prompt=row.prompt,
         attachments=_parse_attachments(row.attachments),
         reply=row.reply,
+        lead_text=lead_text,
         reply_kind=reply_kind,
         requested_fields=requested_fields,
-        ui_blocks=_parse_ui_blocks(meta.get("ui_blocks")),
+        ui_blocks=ui_blocks,
         status=cast(
             Literal[
                 "QUEUED",

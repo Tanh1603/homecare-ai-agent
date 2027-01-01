@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from homecare_ai.agents.context import VerifiedWebSource
 from homecare_ai.conversation.schemas import DiagnosticSource
+from homecare_ai.presentation.composer import compose_quick_replies
+from homecare_ai.presentation.formatter import VI_ENUM_LABELS as _VI_ENUM_LABELS
 from homecare_ai.tools.evidence import ReadResult
 from homecare_ai.tools.references import ReferenceRegistry, ResourceType
 
@@ -787,66 +789,6 @@ def _format_fields(row: dict[str, object]) -> str:
     return "; ".join(parts)
 
 
-_VI_ENUM_LABELS: dict[str, str] = {
-    "AIR_CONDITIONER": "Máy lạnh",
-    "AC": "Máy lạnh",
-    "WATER_PURIFIER": "Máy lọc nước",
-    "WASHING_MACHINE": "Máy giặt",
-    "FRIDGE": "Tủ lạnh",
-    "REFRIGERATOR": "Tủ lạnh",
-    "WATER_HEATER": "Máy nước nóng",
-    "ACTIVE": "Đang hoạt động",
-    "INACTIVE": "Ngừng hoạt động",
-    "CONFIRMED": "Đã xác nhận",
-    "PENDING": "Chờ xử lý",
-    "REQUESTED": "Chờ tiếp nhận",
-    "ACCEPTED": "Đã tiếp nhận",
-    "ASSIGNED": "Đã điều phối",
-    "IN_PROGRESS": "Đang thực hiện",
-    "COMPLETED": "Hoàn thành",
-    "CANCELLED": "Đã hủy",
-    "DELIVERED": "Đã giao hàng",
-    "FULFILLED": "Đã hoàn tất giao hàng",
-    "PARTIALLY_FULFILLED": "Giao hàng một phần",
-    "PENDING_PAYMENT": "Chờ thanh toán",
-    "EXPIRED": "Đã hết hạn",
-    "REFUNDED": "Đã hoàn tiền",
-    "RETURN_REQUESTED": "Đang yêu cầu trả hàng",
-    "APPROVED": "Đã duyệt",
-    "REJECTED": "Đã từ chối",
-    "PAID": "Đã thanh toán",
-    "UNPAID": "Chưa thanh toán",
-    "DIAGNOSTIC": "Khảo sát",
-    "REPAIR": "Sửa chữa",
-    "MAINTENANCE": "Bảo dưỡng",
-    "INSTALLATION": "Lắp đặt",
-    "EMERGENCY_HOME_REPAIR": "Sửa chữa khẩn cấp tại nhà",
-    "NO_FEE": "Miễn phí khảo sát",
-    "CREDIT_FULL": "Khấu trừ 100% khi thi công",
-    "WAIVED_ON_PROCEED": "Miễn phí khi đồng ý thi công",
-    "NON_CREDITABLE": "Không khấu trừ vào chi phí thi công",
-    "PRODUCT_MANUFACTURER": "Bảo hành nhà sản xuất",
-    "SERVICE_WARRANTY": "Bảo hành dịch vụ",
-    "EXTENDED_WARRANTY": "Bảo hành mở rộng",
-    "MANUFACTURER": "Nhà sản xuất",
-    "PROVIDER": "Đơn vị dịch vụ",
-    "MERCHANT": "Nhà bán hàng",
-    "VERIFIED": "Đã xác minh",
-    "UNVERIFIED": "Chưa xác minh",
-    "VALID": "Còn hiệu lực",
-    "EXPIRING_SOON": "Sắp hết hạn",
-    "SHIPPING": "Đang giao hàng",
-    "SHIPPED": "Đã xuất kho",
-    "DISPATCHED": "Đã xuất kho",
-    "PROCESSING": "Đang xử lý",
-    "PENDING_CONFIRMATION": "Chờ xác nhận",
-    "PENDING_ACCEPTANCE": "Chờ nghiệm thu",
-    "COMPLETED_PENDING_ACCEPTANCE": "Chờ nghiệm thu",
-    "PLANNED": "Đã lên lịch",
-    "MATCHING": "Đang tìm thợ",
-}
-
-
 def _format_value(value: object, *, field_key: str | None = None) -> str:
     if isinstance(value, bool):
         return "Có" if value else "Không"
@@ -966,6 +908,20 @@ def _row_to_ui_block(
             if (review_count or 0) > 0
             else None
         )
+        raw_cov = row.get("coverageMatched")
+        coverage_matched: bool | None = (
+            raw_cov
+            if isinstance(raw_cov, bool)
+            else (True if operation == "eligible_services" else None)
+        )
+        raw_bookable = row.get("bookable")
+        bookable: bool = (
+            raw_bookable
+            if isinstance(raw_bookable, bool)
+            else (coverage_matched is not False)
+        )
+        raw_slot = row.get("slotVerified")
+        slot_verified: bool | None = raw_slot if isinstance(raw_slot, bool) else None
         return {
             "type": "service_card",
             "selection_ref": ref,
@@ -980,6 +936,9 @@ def _row_to_ui_block(
             "rating_avg": rating_avg,
             "review_count": review_count,
             "duration_minutes": _int_or_none(row.get("durationMinutes")),
+            "coverage_matched": coverage_matched,
+            "bookable": bookable,
+            "slot_verified": slot_verified,
         }
 
     if operation == "products":
@@ -1489,56 +1448,10 @@ def build_quick_replies_block(
     ui_blocks: list[dict[str, Any]],
     subject_scope: str | None = None,
 ) -> dict[str, Any] | None:
-    """Build 2–3 contextual follow-up action chips rendered as Tier 3 on Web & Android."""
-    if reply_kind == "safety_escalation":
-        # Preserve strict hazard contract: do not append extra blocks beyond diagnostic/service cards.
-        return None
-    if reply_kind == "abstention" or subject_scope in {"third_party", "out_of_domain"}:
-        if subject_scope == "third_party":
-            items = ["Xem đơn hàng của tôi", "Kiểm tra lịch hẹn của tôi"]
-            return {"type": "quick_replies", "title": "Bạn có thể thử", "items": items}
-        items = ["Tra cứu bảo hành", "Tìm thợ sửa chữa", "Xem đơn hàng của tôi"]
-        return {"type": "quick_replies", "title": "Chủ đề hỗ trợ", "items": items}
-    if reply_kind == "clarification":
-        fields = set(requested_fields)
-        if "preferred_window" in fields:
-            items = ["Sáng mai (08:00–11:00)", "Chiều mai (13:30–17:00)"]
-        elif "device" in fields or "symptoms" in fields:
-            items = [
-                "Kiểm tra máy lạnh phòng khách",
-                "Vệ sinh bảo dưỡng định kỳ",
-                "Máy chảy nước & kém lạnh",
-            ]
-        else:
-            items = [
-                "Vệ sinh máy lạnh định kỳ",
-                "Sửa máy lạnh kém lạnh",
-                "Bảo dưỡng máy lọc nước",
-            ]
-        return {"type": "quick_replies", "title": "Gợi ý nhanh", "items": items}
-    if reply_kind == "no_match":
-        items = [
-            "Sáng mai (08:00–11:00)",
-            "Chiều mai (13:30–17:00)",
-            "Tìm dịch vụ phù hợp khác",
-        ]
-        return {"type": "quick_replies", "title": "Khung giờ gợi ý", "items": items}
-
-    block_types = {str(b.get("type") or "") for b in ui_blocks}
-    if "diagnostic_card" in block_types:
-        items = ["Đặt thợ kiểm tra tận nơi", "Tìm linh kiện tương thích"]
-    elif "service_card" in block_types:
-        items = ["Xem khung giờ trống gần nhất", "So sánh các đơn vị phù hợp"]
-    elif (
-        "order_card" in block_types
-        or "booking_card" in block_types
-        or "quotation_card" in block_types
-    ):
-        items = ["Kiểm tra lịch hẹn sắp tới", "Xem đơn hàng gần nhất"]
-    elif "warranty_card" in block_types:
-        items = ["Tìm dịch vụ sửa chữa phù hợp", "Xem lịch bảo dưỡng định kỳ"]
-    elif "product_card" in block_types:
-        items = ["Tìm dịch vụ lắp đặt phù hợp", "Xem đơn hàng của tôi"]
-    else:
-        return None
-    return {"type": "quick_replies", "title": "Bước tiếp theo", "items": items}
+    """Delegate to Layer 4 server-owned Presentation Composer."""
+    return compose_quick_replies(
+        reply_kind=reply_kind,
+        requested_fields=requested_fields,
+        ui_blocks=ui_blocks,
+        subject_scope=subject_scope,
+    )

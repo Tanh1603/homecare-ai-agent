@@ -30,7 +30,7 @@ from homecare_ai.cancellation import (
     CooperativeCancellationMonitor,
     RunCancelledError,
 )
-from homecare_ai.clients.homecare import ConfirmedArea, HomeCareClient, HomeCareClients
+from homecare_ai.clients.homecare import HomeCareClient, HomeCareClients
 from homecare_ai.config import Settings, get_settings
 from homecare_ai.conversation.repository import (
     TERMINAL_RUN_STATUSES,
@@ -183,17 +183,10 @@ async def _prepare_pending_run(
     if cancel_token is not None:
         transport.bind_execution_context(cancel_token, cancel_token.deadline_at)
     clients = HomeCareClients(transport)
+    from homecare_ai.context.hydrator import deserialize_confirmed_area
+
     raw_area = prepared.get("confirmed_area")
-    confirmed_area = (
-        ConfirmedArea(
-            province_code=str(raw_area["province_code"]),
-            ward_code=str(raw_area["ward_code"]),
-        )
-        if isinstance(raw_area, dict)
-        and raw_area.get("province_code")
-        and raw_area.get("ward_code")
-        else None
-    )
+    confirmed_area = deserialize_confirmed_area(raw_area)
     refs = ReferenceRegistry(owner_id)
     refs.load_snapshot(conversation.issued_refs)
 
@@ -530,6 +523,14 @@ async def process_run(
             prepared_override=prepared_override,
             lease_epoch=lease_epoch,
         ):
+            from homecare_ai.presentation.composer import compose_lead_text
+
+            ui_blocks = prepared.get("ui_blocks")
+            lead_text = compose_lead_text(
+                str(prepared.get("reply") or ""),
+                ui_blocks if isinstance(ui_blocks, list) else [],
+                reply_kind=str(prepared.get("reply_kind") or "") or None,
+            )
             done_payload: dict[str, object] = {
                 "status": "COMPLETED",
                 "run_id": str(run_id),
@@ -537,7 +538,8 @@ async def process_run(
                 "reply_kind": prepared.get("reply_kind"),
                 "requested_fields": prepared.get("requested_fields", []),
             }
-            ui_blocks = prepared.get("ui_blocks")
+            if lead_text:
+                done_payload["lead_text"] = lead_text
             if isinstance(ui_blocks, list) and ui_blocks:
                 done_payload["ui_blocks"] = ui_blocks
             await events.append(run_id, "done", done_payload)

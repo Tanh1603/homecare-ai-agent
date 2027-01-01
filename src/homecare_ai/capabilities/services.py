@@ -1,0 +1,317 @@
+"""Intent-oriented service discovery capability with code-enforced ConfirmedArea coverage.
+
+Locks the regional coverage invariant in Python rather than relying on LLM prompt keywords:
+- When ``ctx.deps.confirmed_area`` is known and a category is provided, queries
+  ``/api/v1/services/eligible`` FIRST and marks returned offerings ``coverageMatched=True,
+  bookable=True``.
+- When only free-text ``query`` is provided while ``confirmed_area`` is known, cross-checks
+  the discovered categories against ``/api/v1/services/eligible`` and keeps only eligible
+  offerings when any match; otherwise marks cards ``coverageMatched=False, bookable=False``
+  so Web and Android hide the "Đặt lịch ngay" CTA instead of hitting 409 OUTSIDE_COVERAGE.
+- When ``requested_time`` is provided (or an off-hours time like 02:00 is detected), marks
+  ``slotVerified=False`` because Backend ``GET /services/eligible`` does not verify live
+  technician time slots.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+from uuid import UUID
+
+from pydantic_ai import RunContext
+
+from homecare_ai.agents.context import HomeCareContext
+from homecare_ai.clients.homecare.provider import ConfirmedArea
+from homecare_ai.tools.evidence import (
+    ReadResult,
+    ReadStatus,
+    project_list,
+    project_page,
+    valid_page,
+)
+from homecare_ai.tools.provider import (
+    MAX_CATALOG_PAGE_SIZE,
+    _is_valid_category,
+    _offering,
+    filter_catalog_read_result,
+)
+from homecare_ai.tools.references import ResourceType
+
+_OFF_HOURS_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:0?[0-5])\s*(?:h|giờ|gio)(?:\s*\d{1,2})?\s*(?:sáng|sang|đêm|dem|khuya)\b"
+    r"|\b(?:2[2-3])\s*(?:h|giờ|gio)(?:\s*\d{1,2})?(?:\s*(?:đêm|dem|tối|toi|khuya))?\b"
+    r"|\b(?:0[0-5]|2[2-3]):[0-5]\d\b"
+    r"|\b(?:nửa\s+đêm|nua\s+dem|rạng\s+sáng|rang\s+sang|khuya)\b"
+    r")"
+)
+
+
+def detect_off_hours_time(message: str) -> str | None:
+    """Return the matched late-night / early-morning phrase if outside standard 07:00–21:00 hours."""
+    match = _OFF_HOURS_RE.search(message or "")
+    return match.group(0).strip() if match else None
+
+
+def _has_area(area: ConfirmedArea | None) -> bool:
+    return area is not None and bool(
+        (area.province_code or "").strip() or (area.ward_code or "").strip()
+    )
+
+
+def _tag_items(
+    result: ReadResult,
+    *,
+    operation: str | None = None,
+    coverage_matched: bool | None,
+    bookable: bool,
+    slot_verified: bool | None = None,
+    requested_time: str | None = None,
+) -> ReadResult:
+    op = operation or result.operation
+    if result.status != ReadStatus.OK:
+        return ReadResult(
+            result.status,
+            op,
+            items=result.items,
+            page=result.page,
+            total_pages=result.total_pages,
+            truncated=result.truncated,
+        )
+    tagged: list[dict[str, Any]] = []
+    for item in result.items:
+        enriched = dict(item)
+        enriched["coverageMatched"] = coverage_matched
+        enriched["bookable"] = bookable
+        if slot_verified is not None:
+            enriched["slotVerified"] = slot_verified
+        if requested_time:
+            enriched["requestedTime"] = requested_time
+        tagged.append(enriched)
+    return ReadResult(
+        result.status,
+        op,
+        items=tuple(tagged),
+        page=result.page,
+        total_pages=result.total_pages,
+        truncated=result.truncated,
+    )
+
+
+async def find_services_for_customer(
+    ctx: RunContext[HomeCareContext],
+    query: str | None = None,
+    category: str | None = None,
+    provider_ref: str | None = None,
+    max_price_vnd: int | None = None,
+    min_rating: float | None = None,
+    requested_time: str | None = None,
+    page: int = 1,
+    size: int = 20,
+) -> str:
+    """Discover service offerings while deterministically enforcing ConfirmedArea coverage."""
+    if not valid_page(page, size) or size > MAX_CATALOG_PAGE_SIZE:
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
+    if max_price_vnd is not None and max_price_vnd <= 0:
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
+    if min_rating is not None and not (0.0 <= min_rating <= 5.0):
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
+    if category is not None and not category.strip():
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
+    if query is not None and not query.strip():
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
+
+    clean_category = category.strip() if category else None
+    if clean_category is not None and not _is_valid_category(
+        clean_category, ctx.deps.active_category_codes
+    ):
+        return ctx.deps.record(ReadResult(ReadStatus.INVALID, "services"))
+    clean_query = query.strip() if query else None
+    clean_req_time = (
+        requested_time.strip()
+        if isinstance(requested_time, str) and requested_time.strip()
+        else None
+    )
+    slot_verified: bool | None = False if clean_req_time else None
+
+    provider_id: UUID | None = None
+    if provider_ref is not None:
+        provider_id = ctx.deps.refs.resolve(
+            provider_ref, ResourceType.PROVIDER, ctx.deps.refs.actor_id
+        )
+        if provider_id is None:
+            return ctx.deps.record(ReadResult(ReadStatus.INACCESSIBLE, "services"))
+
+    area = ctx.deps.confirmed_area
+    eff_max_price, eff_min_rating = ctx.deps.resolve_turn_catalog_filters(
+        max_price_vnd, min_rating
+    )
+
+    # Path 1: ConfirmedArea + explicit category (+ no specific provider filter) ->
+    # deterministically query /services/eligible FIRST so out-of-city providers never leak.
+    if _has_area(area) and clean_category is not None and provider_id is None:
+        assert area is not None
+        elig_raw = await ctx.deps.clients.provider.find_eligible_services(
+            clean_category, area
+        )
+        elig_proj = project_list(
+            elig_raw,
+            "eligible_services",
+            lambda item: _offering(item, ctx, clean_category),
+            maximum=100,
+        )
+        elig_proj = filter_catalog_read_result(
+            elig_proj,
+            max_price_vnd=eff_max_price,
+            min_rating=eff_min_rating,
+            price_keys=("fixedPriceVnd", "basePrice"),
+        )
+        tagged = _tag_items(
+            elig_proj,
+            operation="eligible_services",
+            coverage_matched=True,
+            bookable=True,
+            slot_verified=slot_verified,
+            requested_time=clean_req_time,
+        )
+        return ctx.deps.record(tagged)
+
+    # Path 2: General search (/services) — e.g. free-text query, specific provider, or no area yet.
+    raw_page = await ctx.deps.clients.provider.search_services(
+        clean_category,
+        clean_query,
+        provider_id,
+        page,
+        size,
+    )
+    projected = project_page(
+        raw_page,
+        "services",
+        lambda item: _offering(item, ctx, clean_category),
+    )
+    if (
+        projected.status == ReadStatus.EMPTY
+        and clean_category is not None
+        and clean_query is not None
+    ):
+        retry_raw = await ctx.deps.clients.provider.search_services(
+            clean_category,
+            None,
+            provider_id,
+            page,
+            size,
+        )
+        projected = project_page(
+            retry_raw,
+            "services",
+            lambda item: _offering(item, ctx, clean_category),
+        )
+
+    projected = filter_catalog_read_result(
+        projected,
+        max_price_vnd=eff_max_price,
+        min_rating=eff_min_rating,
+        price_keys=("fixedPriceVnd", "basePrice"),
+    )
+
+    if projected.status != ReadStatus.OK:
+        return ctx.deps.record(projected)
+
+    # When ConfirmedArea is known, cross-check discovered categories against /services/eligible
+    # to prevent showing out-of-coverage providers as bookable.
+    if _has_area(area) and provider_id is None:
+        assert area is not None
+        categories: list[str] = []
+        for item in projected.items:
+            cat = str(item.get("category") or "").strip()
+            if cat and cat not in categories:
+                categories.append(cat)
+            if len(categories) >= 2:
+                break
+
+        eligible_offering_ids: set[str] = set()
+        cross_check_ok = False
+        for cat in categories:
+            elig_res = await ctx.deps.clients.provider.find_eligible_services(cat, area)
+            if elig_res.status in {ReadStatus.OK, ReadStatus.EMPTY}:
+                cross_check_ok = True
+                for raw_item in elig_res.data or ():
+                    if isinstance(raw_item, dict) and raw_item.get("id"):
+                        eligible_offering_ids.add(str(raw_item["id"]))
+
+        if cross_check_ok:
+            matched_items: list[dict[str, Any]] = []
+            for item in projected.items:
+                ref = item.get("ref")
+                resolved_id = (
+                    ctx.deps.refs.resolve(
+                        str(ref), ResourceType.OFFERING, ctx.deps.refs.actor_id
+                    )
+                    if ref
+                    else None
+                )
+                if (
+                    resolved_id is not None
+                    and str(resolved_id) in eligible_offering_ids
+                ):
+                    matched_items.append(item)
+
+            if matched_items:
+                matched_result = ReadResult(
+                    ReadStatus.OK,
+                    "eligible_services",
+                    items=tuple(matched_items),
+                    page=projected.page,
+                    total_pages=projected.total_pages,
+                    truncated=projected.truncated,
+                )
+                return ctx.deps.record(
+                    _tag_items(
+                        matched_result,
+                        operation="eligible_services",
+                        coverage_matched=True,
+                        bookable=True,
+                        slot_verified=slot_verified,
+                        requested_time=clean_req_time,
+                    )
+                )
+
+            # None of the searched items cover the customer's ConfirmedArea:
+            # return as reference-only (coverageMatched=False, bookable=False) so UI hides CTA.
+            return ctx.deps.record(
+                _tag_items(
+                    projected,
+                    operation="services",
+                    coverage_matched=False,
+                    bookable=False,
+                    slot_verified=slot_verified,
+                    requested_time=clean_req_time,
+                )
+            )
+
+        # Cross-check unavailable (e.g. partial upstream or mocked transport):
+        # keep items non-bookable rather than risking a false 409 OUTSIDE_COVERAGE.
+        return ctx.deps.record(
+            _tag_items(
+                projected,
+                operation="services",
+                coverage_matched=False,
+                bookable=False,
+                slot_verified=slot_verified,
+                requested_time=clean_req_time,
+            )
+        )
+
+    # No ConfirmedArea yet (or explicit provider_ref): mark coverage unknown (None)
+    # and allow the inline booking form to select/validate the customer's address.
+    return ctx.deps.record(
+        _tag_items(
+            projected,
+            operation="services",
+            coverage_matched=None,
+            bookable=True,
+            slot_verified=slot_verified,
+            requested_time=clean_req_time,
+        )
+    )

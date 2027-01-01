@@ -130,48 +130,29 @@ ServiceDep = Annotated[ConversationService, Depends(_service)]
 async def _resolve_confirmed_area(
     clients: HomeCareClients, address_id: UUID | None
 ) -> ConfirmedArea | None:
+    from homecare_ai.context.hydrator import hydrate_confirmed_area
+
+    area, status_code = await hydrate_confirmed_area(clients, address_id)
+    if status_code is ReadStatus.REAUTH_REQUIRED:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "session expired")
     if address_id is not None:
-        res = await clients.household.get_address(address_id)
-        if res.status is ReadStatus.REAUTH_REQUIRED:
-            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "session expired")
-        if res.status in {ReadStatus.INACCESSIBLE, ReadStatus.INVALID}:
+        if status_code in {ReadStatus.INACCESSIBLE, ReadStatus.INVALID}:
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_CONTENT,
                 "selected service address is invalid or inaccessible",
             )
-        if res.status is ReadStatus.UNAVAILABLE:
+        if status_code is ReadStatus.UNAVAILABLE:
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
                 "selected service address could not be verified",
             )
-        if res.status is not ReadStatus.OK or not res.data:
-            return None
-        return _area_from_address(res.data)
-    listed = await clients.household.list_addresses()
-    if listed.status is ReadStatus.REAUTH_REQUIRED:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "session expired")
-    if listed.status is not ReadStatus.OK or not listed.data:
-        return None
-    default = next(
-        (row for row in listed.data if row.get("defaultShipping") is True), None
-    )
-    if default is not None:
-        return _area_from_address(default)
-    if len(listed.data) == 1:
-        return _area_from_address(listed.data[0])
-    return None
+    return area
 
 
 def _area_from_address(row: dict[str, Any]) -> ConfirmedArea | None:
-    province = row.get("provinceCode")
-    ward = row.get("wardCode")
-    p_code = (
-        province.strip() if isinstance(province, str) and province.strip() else None
-    )
-    w_code = ward.strip() if isinstance(ward, str) and ward.strip() else None
-    if p_code is None and w_code is None:
-        return None
-    return ConfirmedArea(province_code=p_code, ward_code=w_code)
+    from homecare_ai.context.hydrator import area_from_address_row
+
+    return area_from_address_row(row)
 
 
 @router.post(
