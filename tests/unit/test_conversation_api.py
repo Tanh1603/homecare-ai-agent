@@ -281,8 +281,11 @@ def test_completed_run_recovers_when_redis_history_has_expired(tmp_path: Path) -
             headers=_gw_headers(owner),
         ).json()["data"]["run_id"]
         store = app.state.conversation_service._store
-        assert store.claim_run(UUID(run_id), "test-worker", 30)
-        assert store.finish_run(UUID(run_id), "test-worker", "Xin chào")
+        claimed = store.claim_run(UUID(run_id), "test-worker", 30)
+        assert claimed is not None
+        assert store.finish_run(
+            UUID(run_id), "test-worker", "Xin chào", lease_epoch=claimed.lease_epoch
+        )
 
         class EmptyEvents:
             alive = False

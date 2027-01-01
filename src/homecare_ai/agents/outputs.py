@@ -825,6 +825,25 @@ _VI_ENUM_LABELS: dict[str, str] = {
     "CREDIT_FULL": "Khấu trừ 100% khi thi công",
     "WAIVED_ON_PROCEED": "Miễn phí khi đồng ý thi công",
     "NON_CREDITABLE": "Không khấu trừ vào chi phí thi công",
+    "PRODUCT_MANUFACTURER": "Bảo hành nhà sản xuất",
+    "SERVICE_WARRANTY": "Bảo hành dịch vụ",
+    "EXTENDED_WARRANTY": "Bảo hành mở rộng",
+    "MANUFACTURER": "Nhà sản xuất",
+    "PROVIDER": "Đơn vị dịch vụ",
+    "MERCHANT": "Nhà bán hàng",
+    "VERIFIED": "Đã xác minh",
+    "UNVERIFIED": "Chưa xác minh",
+    "VALID": "Còn hiệu lực",
+    "EXPIRING_SOON": "Sắp hết hạn",
+    "SHIPPING": "Đang giao hàng",
+    "SHIPPED": "Đã xuất kho",
+    "DISPATCHED": "Đã xuất kho",
+    "PROCESSING": "Đang xử lý",
+    "PENDING_CONFIRMATION": "Chờ xác nhận",
+    "PENDING_ACCEPTANCE": "Chờ nghiệm thu",
+    "COMPLETED_PENDING_ACCEPTANCE": "Chờ nghiệm thu",
+    "PLANNED": "Đã lên lịch",
+    "MATCHING": "Đang tìm thợ",
 }
 
 
@@ -995,13 +1014,31 @@ def _row_to_ui_block(
         }
 
     if operation == "warranties":
-        title = _str_or_none(row.get("warrantyCategory")) or "Hồ sơ bảo hành"
+        raw_cat = _str_or_none(row.get("warrantyCategory"))
+        title = (
+            _VI_ENUM_LABELS.get(raw_cat, raw_cat)
+            if raw_cat is not None
+            else "Hồ sơ bảo hành"
+        )
+        raw_issuer = _str_or_none(row.get("warrantyIssuer"))
+        subtitle = (
+            _VI_ENUM_LABELS.get(raw_issuer, raw_issuer)
+            if raw_issuer is not None
+            else None
+        )
+        raw_status = _str_or_none(row.get("validityStatus")) or _str_or_none(
+            row.get("verificationStatus")
+        )
+        status = (
+            _VI_ENUM_LABELS.get(raw_status, raw_status)
+            if raw_status is not None
+            else None
+        )
         return {
             "type": "warranty_card",
             "title": title,
-            "subtitle": _str_or_none(row.get("warrantyIssuer")),
-            "status": _str_or_none(row.get("validityStatus"))
-            or _str_or_none(row.get("verificationStatus")),
+            "subtitle": subtitle,
+            "status": status,
             "ends_on": _str_or_none(row.get("endsOn")),
         }
 
@@ -1443,3 +1480,65 @@ def build_diagnostic_block(
         ),
         "sources": verified_sources,
     }
+
+
+def build_quick_replies_block(
+    *,
+    reply_kind: str,
+    requested_fields: list[str],
+    ui_blocks: list[dict[str, Any]],
+    subject_scope: str | None = None,
+) -> dict[str, Any] | None:
+    """Build 2–3 contextual follow-up action chips rendered as Tier 3 on Web & Android."""
+    if reply_kind == "safety_escalation":
+        # Preserve strict hazard contract: do not append extra blocks beyond diagnostic/service cards.
+        return None
+    if reply_kind == "abstention" or subject_scope in {"third_party", "out_of_domain"}:
+        if subject_scope == "third_party":
+            items = ["Xem đơn hàng của tôi", "Kiểm tra lịch hẹn của tôi"]
+            return {"type": "quick_replies", "title": "Bạn có thể thử", "items": items}
+        items = ["Tra cứu bảo hành", "Tìm thợ sửa chữa", "Xem đơn hàng của tôi"]
+        return {"type": "quick_replies", "title": "Chủ đề hỗ trợ", "items": items}
+    if reply_kind == "clarification":
+        fields = set(requested_fields)
+        if "preferred_window" in fields:
+            items = ["Sáng mai (08:00–11:00)", "Chiều mai (13:30–17:00)"]
+        elif "device" in fields or "symptoms" in fields:
+            items = [
+                "Kiểm tra máy lạnh phòng khách",
+                "Vệ sinh bảo dưỡng định kỳ",
+                "Máy chảy nước & kém lạnh",
+            ]
+        else:
+            items = [
+                "Vệ sinh máy lạnh định kỳ",
+                "Sửa máy lạnh kém lạnh",
+                "Bảo dưỡng máy lọc nước",
+            ]
+        return {"type": "quick_replies", "title": "Gợi ý nhanh", "items": items}
+    if reply_kind == "no_match":
+        items = [
+            "Sáng mai (08:00–11:00)",
+            "Chiều mai (13:30–17:00)",
+            "Tìm dịch vụ phù hợp khác",
+        ]
+        return {"type": "quick_replies", "title": "Khung giờ gợi ý", "items": items}
+
+    block_types = {str(b.get("type") or "") for b in ui_blocks}
+    if "diagnostic_card" in block_types:
+        items = ["Đặt thợ kiểm tra tận nơi", "Tìm linh kiện tương thích"]
+    elif "service_card" in block_types:
+        items = ["Xem khung giờ trống gần nhất", "So sánh các đơn vị phù hợp"]
+    elif (
+        "order_card" in block_types
+        or "booking_card" in block_types
+        or "quotation_card" in block_types
+    ):
+        items = ["Kiểm tra lịch hẹn sắp tới", "Xem đơn hàng gần nhất"]
+    elif "warranty_card" in block_types:
+        items = ["Tìm dịch vụ sửa chữa phù hợp", "Xem lịch bảo dưỡng định kỳ"]
+    elif "product_card" in block_types:
+        items = ["Tìm dịch vụ lắp đặt phù hợp", "Xem đơn hàng của tôi"]
+    else:
+        return None
+    return {"type": "quick_replies", "title": "Bước tiếp theo", "items": items}

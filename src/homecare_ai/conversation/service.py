@@ -21,6 +21,7 @@ from homecare_ai.agents.outputs import (
     ReplyPlan,
     build_diagnostic_block,
     build_maintenance_action_block,
+    build_quick_replies_block,
     build_saved_address_blocks,
     build_ui_blocks,
 )
@@ -410,6 +411,7 @@ class ConversationService:
             turn.address_id,
             fingerprint=fp,
             new_task=turn.new_task,
+            retry_failed=turn.retry_failed,
         )
         if status is ClaimStatus.REPLAY and replay is not None:
             return _to_turn_view(replay, replayed=True)
@@ -454,6 +456,7 @@ class ConversationService:
             fingerprint=fp,
             lease_seconds=lease_seconds,
             new_task=turn.new_task,
+            retry_failed=turn.retry_failed,
             daily_token_limit=self._settings.ai_user_daily_token_limit,
             max_concurrent_runs=self._settings.ai_user_max_concurrent_runs,
             reserved_tokens_per_run=reserved_tokens,
@@ -624,6 +627,14 @@ async def _build_turn_ui_blocks(
         listed = await reads.clients.household.list_addresses()
         if listed.status is ReadStatus.OK and listed.data:
             ui_blocks = build_saved_address_blocks(listed.data)
+    quick = build_quick_replies_block(
+        reply_kind=result.reply.kind,
+        requested_fields=list(result.reply.requested_fields),
+        ui_blocks=ui_blocks,
+        subject_scope=result.plan.subject_scope if result.plan is not None else None,
+    )
+    if quick is not None:
+        ui_blocks.append(quick)
     return ui_blocks
 
 
@@ -712,7 +723,13 @@ def _to_turn_view(row: TurnRow, *, replayed: bool = False) -> TurnView:
         usage=_usage(row.usage),
         status=cast(
             Literal[
-                "QUEUED", "RUNNING", "STREAMING", "COMPLETED", "FAILED", "CANCELLED"
+                "QUEUED",
+                "RUNNING",
+                "STREAMING",
+                "COMPLETED",
+                "FAILED",
+                "CANCELLED",
+                "TIMED_OUT",
             ],
             row.status,
         ),
@@ -741,7 +758,13 @@ def _to_message_turn_view(row: TurnRow) -> MessageTurnView:
         ui_blocks=_parse_ui_blocks(meta.get("ui_blocks")),
         status=cast(
             Literal[
-                "QUEUED", "RUNNING", "STREAMING", "COMPLETED", "FAILED", "CANCELLED"
+                "QUEUED",
+                "RUNNING",
+                "STREAMING",
+                "COMPLETED",
+                "FAILED",
+                "CANCELLED",
+                "TIMED_OUT",
             ],
             row.status,
         ),
@@ -903,9 +926,9 @@ def _decode_image_attachment(turn: TurnInput) -> tuple[bytes, str] | None:
     return sanitize_and_decode_image(raw, mime)
 
 
-def _usage(value: dict[str, Any]) -> dict[str, int | str]:
+def _usage(value: dict[str, Any]) -> dict[str, int | float | str]:
     return {
         key: item
         for key, item in value.items()
-        if isinstance(item, (int, str)) and not isinstance(item, bool)
+        if isinstance(item, (int, float, str)) and not isinstance(item, bool)
     }
