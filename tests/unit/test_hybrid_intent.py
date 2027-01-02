@@ -648,3 +648,497 @@ async def test_layer2_retries_once_on_transient_429(
     assert outcome.error_kind == "none"
     assert outcome.intent is not None
     assert outcome.intent.primary_intent == IntentName.SERVICE_DISCOVERY
+
+
+# Phase 2 Service Availability API Integration Tests (Spec §6.2)
+@pytest.mark.asyncio
+async def test_availability_backend_available_true_sets_slot_verified_true_without_off_hours_banner() -> (
+    None
+):
+    from homecare_ai.agents.outputs import build_ui_blocks
+    from homecare_ai.metrics import METRICS
+
+    METRICS.reset()
+    service_id = uuid4()
+    provider_id = uuid4()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/services/eligible":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": [
+                        {
+                            "id": str(service_id),
+                            "providerId": str(provider_id),
+                            "providerName": "Điện Lạnh Gia Đình",
+                            "name": "Vệ sinh máy lạnh tiêu chuẩn",
+                            "category": "AC_CLEANING_MAINTENANCE",
+                            "priceType": "FIXED",
+                            "basePrice": 200000,
+                            "estimatedDurationMinutes": 60,
+                            "active": True,
+                            "publicationStatus": "PUBLISHED",
+                            "priceVersion": 1,
+                        }
+                    ],
+                },
+            )
+        if request.url.path == f"/api/v1/services/{service_id}/availability":
+            assert request.url.params.get("provinceCode") == "79"
+            assert request.url.params.get("startsAt") is not None
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "serviceId": str(service_id),
+                        "providerId": str(provider_id),
+                        "timezone": "Asia/Ho_Chi_Minh",
+                        "date": request.url.params.get("date", "2027-01-03"),
+                        "coverageMatched": True,
+                        "durationMinutes": 60,
+                        "operatingBounds": {
+                            "earliestStart": "08:00",
+                            "latestEnd": "18:00",
+                        },
+                        "requestedWindow": {
+                            "startsAt": "2027-01-03T09:00:00+07:00",
+                            "endsAt": "2027-01-03T10:00:00+07:00",
+                            "available": True,
+                            "reason": "AVAILABLE",
+                        },
+                        "suggestedWindows": [
+                            {
+                                "startsAt": "2027-01-03T08:30:00+07:00",
+                                "endsAt": "2027-01-03T11:30:00+07:00",
+                            }
+                        ],
+                    },
+                },
+            )
+        if request.url.path == "/api/v1/service-categories":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": [
+                        {
+                            "code": "AC_CLEANING_MAINTENANCE",
+                            "name": "Vệ sinh máy lạnh",
+                            "active": True,
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/api/v1/service-categories":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": [
+                        {
+                            "code": "WATER_PURIFIER_SERVICE",
+                            "name": "Bảo dưỡng máy lọc nước",
+                            "active": True,
+                        }
+                    ],
+                },
+            )
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(_handler)
+    ) as http:
+        clients = HomeCareClients(HomeCareClient(http))
+        deps = HomeCareContext(
+            clients=clients,
+            refs=ReferenceRegistry(actor_id="cust-avail-1"),
+            confirmed_area=ConfirmedArea(province_code="79", ward_code="26734"),
+            active_category_codes=frozenset({"AC_CLEANING_MAINTENANCE"}),
+        )
+
+        async def _intent_fn(
+            *_args: Any, **_kwargs: Any
+        ) -> IntentClassificationOutcome:
+            return IntentClassificationOutcome(
+                intent=IntentResult(
+                    primary_intent=IntentName.SERVICE_DISCOVERY,
+                    entities=IntentEntities(
+                        device_type="máy lạnh",
+                        time_request=TimeRequest(
+                            raw_text="9h sáng mai",
+                            start_hour_24h=9,
+                            period=TimePeriod.MORNING,
+                        ),
+                    ),
+                ),
+                requests=1,
+            )
+
+        step = 0
+
+        def _primary(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="find_eligible_providers",
+                            args={"category": "AC_CLEANING_MAINTENANCE"},
+                        )
+                    ]
+                )
+            ev_ref = next(iter(deps.evidence.keys()))
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args=ReplyPlan(
+                            kind="answer",
+                            customer_note_vi="Khung 9h sáng mai hiện còn kỹ thuật viên phục vụ.",
+                            evidence_refs=[ev_ref],
+                        ).model_dump(mode="json"),
+                    )
+                ]
+            )
+
+        turn = await run_turn(
+            _settings(),
+            FunctionModel(_primary),
+            deps,
+            "Tìm thợ vệ sinh máy lạnh lúc 9h sáng mai",
+            [],
+            intent_classifier=_intent_fn,
+        )
+        assert turn.failed is False
+        assert "ngoài giờ" not in turn.reply.text.lower()
+        assert "ngoài khung phục vụ" not in turn.reply.text.lower()
+        assert turn.usage["availability_checked_count"] == 1
+        assert turn.usage["availability_verified_count"] == 1
+        assert turn.usage["availability_fallback_count"] == 0
+        blocks = build_ui_blocks(
+            turn.reply.evidence_refs, deps.evidence, deps.refs, deps.refs.actor_id
+        )
+        service_cards = [b for b in blocks if b.get("type") == "service_card"]
+        assert len(service_cards) == 1
+        assert service_cards[0]["slot_verified"] is True
+        assert service_cards[0]["bookable"] is True
+
+
+@pytest.mark.asyncio
+async def test_availability_backend_outside_hours_uses_real_bounds_and_suggested_windows() -> (
+    None
+):
+    from homecare_ai.agents.outputs import build_ui_blocks
+
+    service_id = uuid4()
+    provider_id = uuid4()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/services/eligible":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": [
+                        {
+                            "id": str(service_id),
+                            "providerId": str(provider_id),
+                            "providerName": "Điện Lạnh Gia Đình",
+                            "name": "Bảo dưỡng máy lọc nước",
+                            "category": "WATER_PURIFIER_SERVICE",
+                            "priceType": "FIXED",
+                            "basePrice": 250000,
+                            "estimatedDurationMinutes": 60,
+                            "active": True,
+                            "publicationStatus": "PUBLISHED",
+                            "priceVersion": 1,
+                        }
+                    ],
+                },
+            )
+        if request.url.path == f"/api/v1/services/{service_id}/availability":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "serviceId": str(service_id),
+                        "providerId": str(provider_id),
+                        "timezone": "Asia/Ho_Chi_Minh",
+                        "date": "2027-01-03",
+                        "coverageMatched": True,
+                        "durationMinutes": 60,
+                        "operatingBounds": {
+                            "earliestStart": "08:00",
+                            "latestEnd": "17:30",
+                        },
+                        "requestedWindow": {
+                            "startsAt": "2027-01-03T02:00:00+07:00",
+                            "endsAt": "2027-01-03T03:00:00+07:00",
+                            "available": False,
+                            "reason": "OUTSIDE_OPERATING_HOURS",
+                        },
+                        "suggestedWindows": [
+                            {
+                                "startsAt": "2027-01-03T08:30:00+07:00",
+                                "endsAt": "2027-01-03T11:30:00+07:00",
+                            },
+                            {
+                                "startsAt": "2027-01-03T14:00:00+07:00",
+                                "endsAt": "2027-01-03T17:00:00+07:00",
+                            },
+                        ],
+                    },
+                },
+            )
+        if request.url.path == "/api/v1/service-categories":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": [
+                        {
+                            "code": "WATER_PURIFIER_SERVICE",
+                            "name": "Bảo dưỡng máy lọc nước",
+                            "active": True,
+                        }
+                    ],
+                },
+            )
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(_handler)
+    ) as http:
+        clients = HomeCareClients(HomeCareClient(http))
+        deps = HomeCareContext(
+            clients=clients,
+            refs=ReferenceRegistry(actor_id="cust-avail-2"),
+            confirmed_area=ConfirmedArea(province_code="79", ward_code="26734"),
+            active_category_codes=frozenset({"WATER_PURIFIER_SERVICE"}),
+        )
+
+        async def _intent_fn(
+            *_args: Any, **_kwargs: Any
+        ) -> IntentClassificationOutcome:
+            return IntentClassificationOutcome(
+                intent=IntentResult(
+                    primary_intent=IntentName.SERVICE_DISCOVERY,
+                    entities=IntentEntities(
+                        device_type="máy lọc nước",
+                        time_request=TimeRequest(
+                            raw_text="2 giờ sáng mai",
+                            start_hour_24h=2,
+                            period=TimePeriod.EARLY_MORNING,
+                        ),
+                    ),
+                ),
+                requests=1,
+            )
+
+        step = 0
+
+        def _primary(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="find_eligible_providers",
+                            args={"category": "WATER_PURIFIER_SERVICE"},
+                        )
+                    ]
+                )
+            ev_ref = next(iter(deps.evidence.keys()))
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args=ReplyPlan(
+                            kind="answer",
+                            customer_note_vi="Mình tìm thấy gói bảo dưỡng máy lọc nước phù hợp khu vực.",
+                            evidence_refs=[ev_ref],
+                        ).model_dump(mode="json"),
+                    )
+                ]
+            )
+
+        turn = await run_turn(
+            _settings(),
+            FunctionModel(_primary),
+            deps,
+            "Có thợ bảo dưỡng máy lọc nước lúc 2 giờ sáng mai không?",
+            [],
+            intent_classifier=_intent_fn,
+        )
+        assert turn.failed is False
+        # Must cite REAL backend operatingBounds (08:00-17:30) and suggestedWindows (08:30-11:30), NOT static 07:00-21:00
+        assert "08:00–17:30" in turn.reply.text
+        assert "08:30–11:30" in turn.reply.text
+        assert "07:00–21:00" not in turn.reply.text
+        blocks = build_ui_blocks(
+            turn.reply.evidence_refs, deps.evidence, deps.refs, deps.refs.actor_id
+        )
+        service_cards = [b for b in blocks if b.get("type") == "service_card"]
+        assert len(service_cards) == 1
+        assert service_cards[0]["slot_verified"] is False
+        assert service_cards[0]["bookable"] is True
+
+
+@pytest.mark.asyncio
+async def test_availability_backend_no_technician_cites_next_day_suggestions() -> None:
+    from homecare_ai.workflows.router import format_availability_disclosure
+
+    msg = format_availability_disclosure(
+        {
+            "verified_count": 1,
+            "any_available": False,
+            "reason": "NO_AVAILABLE_TECHNICIAN",
+            "operating_bounds": {"earliestStart": "08:00", "latestEnd": "18:00"},
+            "suggested_windows": [
+                {
+                    "startsAt": "2027-01-04T08:30:00+07:00",
+                    "endsAt": "2027-01-04T11:30:00+07:00",
+                }
+            ],
+            "requested_label": "10h sáng mai",
+        }
+    )
+    assert "hết kỹ thuật viên" in msg.lower()
+    assert "08:00–18:00" in msg
+    assert "08:30–11:30 (04/01)" in msg
+
+
+@pytest.mark.asyncio
+async def test_availability_backend_timeout_or_5xx_falls_back_safely_with_slot_verified_false() -> (
+    None
+):
+    from homecare_ai.agents.outputs import build_ui_blocks
+
+    service_id = uuid4()
+    provider_id = uuid4()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/services/eligible":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": [
+                        {
+                            "id": str(service_id),
+                            "providerId": str(provider_id),
+                            "providerName": "Điện Lạnh Gia Đình",
+                            "name": "Vệ sinh máy lạnh tiêu chuẩn",
+                            "category": "AC_CLEANING_MAINTENANCE",
+                            "priceType": "FIXED",
+                            "basePrice": 200000,
+                            "estimatedDurationMinutes": 60,
+                            "active": True,
+                            "publicationStatus": "PUBLISHED",
+                            "priceVersion": 1,
+                        }
+                    ],
+                },
+            )
+        if request.url.path == f"/api/v1/services/{service_id}/availability":
+            return httpx.Response(
+                503, json={"success": False, "message": "Service Unavailable"}
+            )
+        if request.url.path == "/api/v1/service-categories":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": [
+                        {
+                            "code": "AC_CLEANING_MAINTENANCE",
+                            "name": "Vệ sinh máy lạnh",
+                            "active": True,
+                        }
+                    ],
+                },
+            )
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(_handler)
+    ) as http:
+        clients = HomeCareClients(HomeCareClient(http))
+        deps = HomeCareContext(
+            clients=clients,
+            refs=ReferenceRegistry(actor_id="cust-avail-3"),
+            confirmed_area=ConfirmedArea(province_code="79", ward_code="26734"),
+            active_category_codes=frozenset({"AC_CLEANING_MAINTENANCE"}),
+        )
+
+        async def _intent_fn(
+            *_args: Any, **_kwargs: Any
+        ) -> IntentClassificationOutcome:
+            return IntentClassificationOutcome(
+                intent=IntentResult(
+                    primary_intent=IntentName.SERVICE_DISCOVERY,
+                    entities=IntentEntities(
+                        device_type="máy lạnh",
+                        time_request=TimeRequest(
+                            raw_text="9h sáng mai",
+                            start_hour_24h=9,
+                            period=TimePeriod.MORNING,
+                        ),
+                    ),
+                ),
+                requests=1,
+            )
+
+        step = 0
+
+        def _primary(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="find_eligible_providers",
+                            args={"category": "AC_CLEANING_MAINTENANCE"},
+                        )
+                    ]
+                )
+            ev_ref = next(iter(deps.evidence.keys()))
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args=ReplyPlan(
+                            kind="answer",
+                            customer_note_vi="Mình tìm thấy các gói dịch vụ vệ sinh máy lạnh phù hợp khu vực.",
+                            evidence_refs=[ev_ref],
+                        ).model_dump(mode="json"),
+                    )
+                ]
+            )
+
+        turn = await run_turn(
+            _settings(),
+            FunctionModel(_primary),
+            deps,
+            "Tìm thợ vệ sinh máy lạnh lúc 9h sáng mai",
+            [],
+            intent_classifier=_intent_fn,
+        )
+        assert turn.failed is False
+        assert turn.usage["availability_checked_count"] == 1
+        assert turn.usage["availability_verified_count"] == 0
+        assert turn.usage["availability_fallback_count"] == 1
+        assert "chưa xác nhận được lịch trống" in turn.reply.text.lower()
+        blocks = build_ui_blocks(
+            turn.reply.evidence_refs, deps.evidence, deps.refs, deps.refs.actor_id
+        )
+        service_cards = [b for b in blocks if b.get("type") == "service_card"]
+        assert len(service_cards) == 1
+        assert service_cards[0]["slot_verified"] is False

@@ -90,6 +90,7 @@ class HomeCareClient:
         *,
         allow_missing: bool = False,
         count_call: bool = True,
+        timeout_seconds: float | None = None,
     ) -> GatewayResult[Any]:
         return await self._gateway.execute_backend_get(
             self.send_raw_get,
@@ -98,6 +99,7 @@ class HomeCareClient:
             allow_missing=allow_missing,
             count_call=count_call,
             read_only=True,
+            timeout_seconds=timeout_seconds,
         )
 
 

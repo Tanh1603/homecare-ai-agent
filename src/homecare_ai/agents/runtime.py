@@ -91,6 +91,7 @@ from homecare_ai.workflows.maintenance import (
 from homecare_ai.workflows.router import (
     DispatchDecision,
     dispatch_intent,
+    format_availability_disclosure,
     off_hours_disclosure,
 )
 
@@ -894,6 +895,10 @@ async def run_turn(
     reads.images = resolved_images
     reads.image_content = resolved_images[0] if resolved_images else None
     reads.allowed_tools = dispatch.allowed_tools
+    reads.turn_time_request = (
+        outcome.intent.entities.time_request if outcome.intent is not None else None
+    )
+    reads.availability_summary = None
     if outcome.intent is not None:
         if (
             reads.turn_max_price_vnd is None
@@ -922,7 +927,37 @@ async def run_turn(
                 reads.evidence.clear()
             reply = render_reply(result.output, reads.evidence)
             plan = result.output
-            if dispatch.off_hours_label and reply.kind not in {
+            avail_summary = reads.availability_summary
+            if avail_summary is not None and reply.kind not in {
+                "abstention",
+                "safety_escalation",
+            }:
+                if not avail_summary.get("any_available", False):
+                    notice = format_availability_disclosure(
+                        avail_summary,
+                        requested_label=dispatch.off_hours_label
+                        or avail_summary.get("requested_label"),
+                    )
+                    lower_reply = reply.text.lower()
+                    if not any(
+                        kw in lower_reply
+                        for kw in (
+                            "chưa thể xác nhận",
+                            "chưa xác nhận",
+                            "ngoài khung phục vụ",
+                            "ngoài giờ",
+                            "hết kỹ thuật viên",
+                            "khung giờ còn trống gần nhất",
+                        )
+                    ):
+                        reply = Reply(
+                            kind=reply.kind,
+                            text=f"{notice}\n\n{reply.text}",
+                            evidence_refs=reply.evidence_refs,
+                            requested_fields=reply.requested_fields,
+                            presentation_intent=reply.presentation_intent,
+                        )
+            elif dispatch.off_hours_label and reply.kind not in {
                 "abstention",
                 "safety_escalation",
             }:
@@ -1072,9 +1107,12 @@ async def run_turn(
             ),
         )
     finally:
+        avail_snapshot = reads.availability_summary
         reads.image_content = None
         reads.images = ()
         reads.allowed_tools = None
+        reads.turn_time_request = None
+        reads.availability_summary = None
     counters: dict[str, Any] = {
         "architecture": ARCHITECTURE_ID,
         "workflow_branch": dispatch.branch,
@@ -1087,6 +1125,15 @@ async def run_turn(
         "intent_elapsed_ms": outcome.elapsed_ms,
         "intent_input_tokens": outcome.input_tokens,
         "intent_output_tokens": outcome.output_tokens,
+        "availability_checked_count": int(
+            (avail_snapshot or {}).get("checked_count", 0) or 0
+        ),
+        "availability_verified_count": int(
+            (avail_snapshot or {}).get("verified_count", 0) or 0
+        ),
+        "availability_fallback_count": int(
+            (avail_snapshot or {}).get("fallback_count", 0) or 0
+        ),
         "provider": s.llm_provider,
         "model": s.llm_model,
         "requests": usage.requests,

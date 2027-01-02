@@ -1,28 +1,35 @@
-"""Intent-oriented service discovery capability with code-enforced ConfirmedArea coverage.
+"""Intent-oriented service discovery capability with code-enforced ConfirmedArea coverage
+and live backend availability verification.
 
-Locks the regional coverage invariant in Python rather than relying on LLM prompt keywords:
+Locks both regional coverage and live schedule availability in Python:
 - When ``ctx.deps.confirmed_area`` is known and a category is provided, queries
   ``/api/v1/services/eligible`` FIRST and marks returned offerings ``coverageMatched=True,
   bookable=True``.
-- When only free-text ``query`` is provided while ``confirmed_area`` is known, cross-checks
-  the discovered categories against ``/api/v1/services/eligible`` and keeps only eligible
-  offerings when any match; otherwise marks cards ``coverageMatched=False, bookable=False``
-  so Web and Android hide the "Đặt lịch ngay" CTA instead of hitting 409 OUTSIDE_COVERAGE.
-- When ``requested_time`` is provided (or an off-hours time like 02:00 is detected), marks
-  ``slotVerified=False`` because Backend ``GET /services/eligible`` does not verify live
-  technician time slots.
+- When ``TimeRequest`` carries a concrete hour/window (or ``requested_time`` is passed),
+  verifies up to top 3 ``coverageMatched=True`` offerings in parallel against
+  ``GET /api/v1/services/{serviceId}/availability`` (timeout 2.5s) using internal UUIDs
+  resolved from opaque ``ReferenceRegistry`` refs (never exposing raw ``serviceId`` to LLM):
+  - ``available=True`` -> ``slotVerified=True, bookable=True``
+  - ``available=False`` -> ``slotVerified=False, bookable=True`` + real ``operatingBounds`` & ``suggestedWindows``
+  - timeout / 5xx -> safe fallback ``slotVerified=False`` (never crashes, never fakes True)
 """
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import re
+from datetime import date, datetime, timedelta
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from pydantic_ai import RunContext
 
 from homecare_ai.agents.context import HomeCareContext
 from homecare_ai.clients.homecare.provider import ConfirmedArea
+from homecare_ai.clients.homecare.schemas import ServiceAvailabilityResponse
+from homecare_ai.metrics import METRICS
 from homecare_ai.tools.evidence import (
     ReadResult,
     ReadStatus,
@@ -39,10 +46,331 @@ from homecare_ai.tools.provider import (
 from homecare_ai.tools.references import ResourceType
 from homecare_ai.workflows.intent_schema import TimePeriod, TimeRequest
 
-# shortcut: homecare-api /api/v1/services/eligible does not expose provider-specific operatingHours yet;
-# upgrade when ServiceOfferingResponse carries openHour/closeHour per provider.
+VN_ZONE = ZoneInfo("Asia/Ho_Chi_Minh")
+AVAILABILITY_TOP_K = 3
+AVAILABILITY_TIMEOUT_S = 2.5
+AVAILABILITY_MAX_HORIZON_DAYS = 30
+
+# Fallback bounds used ONLY when no live /services/{id}/availability response is available.
 DEFAULT_OPEN_HOUR = 7
 DEFAULT_CLOSE_HOUR = 21
+
+_ISO_DATE_RE = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
+_DM_DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/(20\d{2}))?\b")
+_HOUR_MIN_RE = re.compile(r"(?i)\b(\d{1,2})(?:h|:| giờ\s*)(\d{2})?\b")
+
+
+@dataclasses.dataclass(frozen=True)
+class AvailabilityQueryWindow:
+    """Resolved Asia/Ho_Chi_Minh query parameters for GET /services/{id}/availability."""
+
+    date_iso: str
+    starts_at: str | None = None
+    ends_at: str | None = None
+    label: str | None = None
+
+
+def resolve_availability_query(
+    time_request: TimeRequest | None,
+    requested_time_text: str | None = None,
+    *,
+    now: datetime | None = None,
+) -> AvailabilityQueryWindow | None:
+    """Translate structured TimeRequest (or raw time phrase) into valid VN-timezone query params."""
+    if time_request is None and not (
+        requested_time_text and requested_time_text.strip()
+    ):
+        return None
+
+    ref_now = (now or datetime.now(VN_ZONE)).astimezone(VN_ZONE)
+    today = ref_now.date()
+    raw = (
+        (time_request.raw_text if time_request and time_request.raw_text else None)
+        or (requested_time_text.strip() if requested_time_text else None)
+        or ""
+    ).strip()
+    lower_raw = raw.casefold()
+
+    start_h = time_request.start_hour_24h if time_request else None
+    end_h = time_request.end_hour_24h if time_request else None
+    start_m = 0
+    end_m = 0
+
+    if start_h is None and raw:
+        m_hr = _HOUR_MIN_RE.search(raw)
+        if m_hr:
+            parsed_h = int(m_hr.group(1))
+            parsed_m = int(m_hr.group(2)) if m_hr.group(2) else 0
+            if 0 <= parsed_h <= 23 and 0 <= parsed_m <= 59:
+                if (
+                    any(k in lower_raw for k in ("chiều", "tối", "pm"))
+                    and 1 <= parsed_h <= 11
+                ):
+                    parsed_h += 12
+                start_h = parsed_h
+                start_m = parsed_m
+
+    if start_h is None and time_request is not None and time_request.period is not None:
+        if time_request.period == TimePeriod.EARLY_MORNING:
+            start_h = 5
+        elif time_request.period == TimePeriod.LATE_NIGHT:
+            start_h = 22
+
+    # Parse target local date
+    target_date: date | None = None
+    m_iso = _ISO_DATE_RE.search(raw)
+    if m_iso:
+        try:
+            target_date = date(
+                int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+            )
+        except ValueError:
+            target_date = None
+    if target_date is None:
+        m_dm = _DM_DATE_RE.search(raw)
+        if m_dm:
+            day_i, mon_i = int(m_dm.group(1)), int(m_dm.group(2))
+            yr_i = int(m_dm.group(3)) if m_dm.group(3) else today.year
+            try:
+                cand = date(yr_i, mon_i, day_i)
+                if not m_dm.group(3) and cand < today:
+                    cand = date(yr_i + 1, mon_i, day_i)
+                target_date = cand
+            except ValueError:
+                target_date = None
+    if target_date is None:
+        if any(k in lower_raw for k in ("ngày kia", "ngay kia", "mốt", "mot")):
+            target_date = today + timedelta(days=2)
+        elif any(
+            k in lower_raw
+            for k in (
+                "ngày mai",
+                "ngay mai",
+                "sáng mai",
+                "sang mai",
+                "chiều mai",
+                "chieu mai",
+                "tối mai",
+                "toi mai",
+                "mai",
+            )
+        ):
+            target_date = today + timedelta(days=1)
+        elif any(
+            k in lower_raw
+            for k in ("hôm nay", "hom nay", "sáng nay", "chiều nay", "tối nay", "nay")
+        ):
+            target_date = today
+
+    if target_date is None and start_h is not None:
+        target_date = (
+            today
+            if (start_h, start_m) > (ref_now.hour, ref_now.minute)
+            else today + timedelta(days=1)
+        )
+
+    if target_date is None:
+        return None
+    if target_date < today or target_date > today + timedelta(
+        days=AVAILABILITY_MAX_HORIZON_DAYS
+    ):
+        return None
+
+    starts_at_iso: str | None = None
+    ends_at_iso: str | None = None
+    if start_h is not None:
+        start_dt = datetime(
+            target_date.year,
+            target_date.month,
+            target_date.day,
+            start_h,
+            start_m,
+            tzinfo=VN_ZONE,
+        )
+        starts_at_iso = start_dt.isoformat()
+        if end_h is not None and (end_h, end_m) > (start_h, start_m):
+            end_dt = datetime(
+                target_date.year,
+                target_date.month,
+                target_date.day,
+                end_h,
+                end_m,
+                tzinfo=VN_ZONE,
+            )
+            ends_at_iso = end_dt.isoformat()
+
+    label = raw or (
+        f"{start_h:02d}:{start_m:02d}"
+        if start_h is not None
+        else target_date.isoformat()
+    )
+    return AvailabilityQueryWindow(
+        date_iso=target_date.isoformat(),
+        starts_at=starts_at_iso,
+        ends_at=ends_at_iso,
+        label=label,
+    )
+
+
+async def enrich_services_with_live_availability(
+    ctx: RunContext[HomeCareContext],
+    result: ReadResult,
+    *,
+    requested_time: str | None = None,
+) -> ReadResult:
+    """Verify up to top-3 coverageMatched offerings against GET /services/{id}/availability in parallel."""
+    if result.status != ReadStatus.OK or not result.items:
+        return result
+
+    time_request = (
+        ctx.deps.turn_time_request
+        if isinstance(ctx.deps.turn_time_request, TimeRequest)
+        else None
+    )
+    query_win = resolve_availability_query(time_request, requested_time)
+    if query_win is None:
+        return result
+
+    # Pick up to top 3 offerings with coverageMatched=True (resolving opaque ref -> internal UUID).
+    targets: list[tuple[int, UUID]] = []
+    for idx, item in enumerate(result.items):
+        if item.get("coverageMatched") is not True:
+            continue
+        ref = item.get("ref")
+        if not isinstance(ref, str) or not ref:
+            continue
+        service_uuid = ctx.deps.refs.resolve(
+            ref, ResourceType.OFFERING, ctx.deps.refs.actor_id
+        )
+        if service_uuid is None:
+            continue
+        targets.append((idx, service_uuid))
+        if len(targets) >= AVAILABILITY_TOP_K:
+            break
+
+    if not targets:
+        return result
+
+    area = ctx.deps.confirmed_area
+    province_code = area.province_code if area else None
+    ward_code = area.ward_code if area else None
+
+    async def _check_one(service_uuid: UUID):
+        return await ctx.deps.clients.provider.get_service_availability(
+            service_uuid,
+            date=query_win.date_iso,
+            starts_at=query_win.starts_at,
+            ends_at=query_win.ends_at,
+            province_code=province_code,
+            ward_code=ward_code,
+            timeout_seconds=AVAILABILITY_TIMEOUT_S,
+        )
+
+    raw_results = await asyncio.gather(
+        *(_check_one(uid) for _, uid in targets), return_exceptions=True
+    )
+
+    items_mut = [dict(item) for item in result.items]
+    checked_count = len(targets)
+    verified_count = 0
+    fallback_count = 0
+    any_available = False
+    first_reason: str | None = None
+    best_bounds: dict[str, str] | None = None
+    best_suggestions: list[dict[str, str]] = []
+
+    METRICS.inc("availability_checked_count", checked_count)
+
+    for (idx, _uid), res in zip(targets, raw_results, strict=True):
+        entry = items_mut[idx]
+        if (
+            isinstance(res, BaseException)
+            or res.status is not ReadStatus.OK
+            or res.data is None
+        ):
+            fallback_count += 1
+            entry["slotVerified"] = False
+            continue
+
+        avail: ServiceAvailabilityResponse = res.data
+        verified_count += 1
+        if avail.operatingBounds is not None and best_bounds is None:
+            best_bounds = {
+                "earliestStart": avail.operatingBounds.earliestStart,
+                "latestEnd": avail.operatingBounds.latestEnd,
+            }
+        if avail.suggestedWindows and not best_suggestions:
+            best_suggestions = [
+                {"startsAt": w.startsAt, "endsAt": w.endsAt}
+                for w in avail.suggestedWindows[:6]
+            ]
+
+        if not avail.coverageMatched:
+            entry["coverageMatched"] = False
+            entry["bookable"] = False
+            entry["slotVerified"] = False
+            entry["availabilityReason"] = "OUT_OF_COVERAGE"
+            if first_reason is None:
+                first_reason = "OUT_OF_COVERAGE"
+            continue
+
+        req_status = avail.requestedWindow
+        if req_status is not None:
+            if req_status.available:
+                any_available = True
+                entry["slotVerified"] = True
+                entry["bookable"] = True
+                entry["availabilityReason"] = req_status.reason
+            else:
+                entry["slotVerified"] = False
+                entry["bookable"] = True
+                entry["availabilityReason"] = req_status.reason
+                if first_reason is None:
+                    first_reason = req_status.reason
+        else:
+            has_slots = bool(avail.suggestedWindows)
+            if has_slots:
+                any_available = True
+            entry["slotVerified"] = has_slots
+            entry["bookable"] = True
+
+        if avail.operatingBounds is not None:
+            entry["operatingBounds"] = {
+                "earliestStart": avail.operatingBounds.earliestStart,
+                "latestEnd": avail.operatingBounds.latestEnd,
+            }
+        if avail.suggestedWindows:
+            entry["suggestedWindows"] = [
+                {"startsAt": w.startsAt, "endsAt": w.endsAt}
+                for w in avail.suggestedWindows[:6]
+            ]
+
+    if verified_count > 0:
+        METRICS.inc("availability_verified_count", verified_count)
+    if fallback_count > 0:
+        METRICS.inc("availability_fallback_count", fallback_count)
+
+    prev = ctx.deps.availability_summary or {}
+    ctx.deps.availability_summary = {
+        "checked_count": int(prev.get("checked_count", 0)) + checked_count,
+        "verified_count": int(prev.get("verified_count", 0)) + verified_count,
+        "fallback_count": int(prev.get("fallback_count", 0)) + fallback_count,
+        "any_available": bool(prev.get("any_available", False)) or any_available,
+        "reason": first_reason or prev.get("reason"),
+        "operating_bounds": best_bounds or prev.get("operating_bounds"),
+        "suggested_windows": best_suggestions or prev.get("suggested_windows", []),
+        "requested_label": query_win.label,
+        "date": query_win.date_iso,
+    }
+
+    return ReadResult(
+        result.status,
+        result.operation,
+        items=tuple(items_mut),
+        page=result.page,
+        total_pages=result.total_pages,
+        truncated=result.truncated,
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -254,6 +582,9 @@ async def find_services_for_customer(
             slot_verified=slot_verified,
             requested_time=clean_req_time,
         )
+        tagged = await enrich_services_with_live_availability(
+            ctx, tagged, requested_time=clean_req_time
+        )
         return ctx.deps.record(tagged)
 
     # Path 2: General search (/services) — e.g. free-text query, specific provider, or no area yet.
@@ -345,16 +676,18 @@ async def find_services_for_customer(
                     total_pages=projected.total_pages,
                     truncated=projected.truncated,
                 )
-                return ctx.deps.record(
-                    _tag_items(
-                        matched_result,
-                        operation="eligible_services",
-                        coverage_matched=True,
-                        bookable=True,
-                        slot_verified=slot_verified,
-                        requested_time=clean_req_time,
-                    )
+                tagged_matched = _tag_items(
+                    matched_result,
+                    operation="eligible_services",
+                    coverage_matched=True,
+                    bookable=True,
+                    slot_verified=slot_verified,
+                    requested_time=clean_req_time,
                 )
+                tagged_matched = await enrich_services_with_live_availability(
+                    ctx, tagged_matched, requested_time=clean_req_time
+                )
+                return ctx.deps.record(tagged_matched)
 
             # None of the searched items cover the customer's ConfirmedArea:
             # return as reference-only (coverageMatched=False, bookable=False) so UI hides CTA.

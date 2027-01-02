@@ -13,7 +13,8 @@ from Layer 2 against hard Python invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from datetime import datetime
+from typing import Any, Literal
 
 from homecare_ai.capabilities.services import (
     DEFAULT_CLOSE_HOUR,
@@ -179,13 +180,84 @@ def off_hours_disclosure(
     open_hour: int = DEFAULT_OPEN_HOUR,
     close_hour: int = DEFAULT_CLOSE_HOUR,
 ) -> str:
-    """Deterministic Vietnamese disclosure when Backend has no live time-slot API."""
+    """Fallback Vietnamese disclosure when live backend availability was not queried."""
     return (
         f"Hệ thống hiện chưa thể xác nhận lịch trống kỹ thuật viên theo giờ cụ thể, "
         f"và khung {off_hours_phrase} nằm ngoài giờ phục vụ thông thường "
         f"({open_hour:02d}:00–{close_hour:02d}:00). "
         "Bạn có thể tham khảo các gói dịch vụ phù hợp khu vực bên dưới và chọn khung giờ "
-        "sáng (08:00–11:00) hoặc chiều (13:30–17:00) khi gửi yêu cầu đặt lịch."
+        "còn trống khi gửi yêu cầu đặt lịch."
+    )
+
+
+def _format_suggested_window_vn(window: dict[str, str]) -> str | None:
+    raw_start = window.get("startsAt")
+    raw_end = window.get("endsAt")
+    if not raw_start or not raw_end:
+        return None
+    try:
+        s_dt = datetime.fromisoformat(raw_start)
+        e_dt = datetime.fromisoformat(raw_end)
+        return f"{s_dt:%H:%M}–{e_dt:%H:%M} ({s_dt:%d/%m})"
+    except ValueError:
+        return None
+
+
+def format_availability_disclosure(
+    summary: dict[str, Any],
+    *,
+    requested_label: str | None = None,
+) -> str:
+    """Build an authoritative Vietnamese schedule notice from real backend availability data."""
+    label = requested_label or str(
+        summary.get("requested_label") or "khung giờ bạn chọn"
+    )
+    verified_count = int(summary.get("verified_count", 0) or 0)
+    if verified_count == 0:
+        return (
+            f"Hệ thống tạm thời chưa xác nhận được lịch trống kỹ thuật viên cho khung {label}. "
+            "Bạn có thể mở thẻ dịch vụ bên dưới để kiểm tra lại lịch trống theo ngày khi đặt lịch."
+        )
+
+    reason = str(summary.get("reason") or "")
+    bounds = summary.get("operating_bounds")
+    bounds_str = ""
+    if (
+        isinstance(bounds, dict)
+        and bounds.get("earliestStart")
+        and bounds.get("latestEnd")
+    ):
+        bounds_str = f" ({bounds['earliestStart']}–{bounds['latestEnd']})"
+
+    raw_windows = summary.get("suggested_windows") or []
+    formatted_slots = [
+        slot
+        for slot in (
+            _format_suggested_window_vn(w) for w in raw_windows if isinstance(w, dict)
+        )
+        if slot
+    ][:4]
+    suggestion_tail = (
+        f" Các khung giờ còn trống gần nhất từ hệ thống: {', '.join(formatted_slots)}."
+        if formatted_slots
+        else " Bạn vui lòng chọn ngày hoặc khung giờ khác trên form đặt lịch."
+    )
+
+    if reason == "OUTSIDE_OPERATING_HOURS":
+        return (
+            f"Khung giờ {label} nằm ngoài khung phục vụ thực tế{bounds_str} của đơn vị."
+            f"{suggestion_tail}"
+        )
+    if reason == "NO_AVAILABLE_TECHNICIAN":
+        return (
+            f"Khung giờ {label} hiện đã hết kỹ thuật viên trống lịch{bounds_str}."
+            f"{suggestion_tail}"
+        )
+    if reason == "PROVIDER_INELIGIBLE":
+        return "Đơn vị hiện tạm chưa đủ điều kiện tiếp nhận danh mục này."
+    return (
+        f"Hệ thống chưa ghi nhận khung giờ trống cho {label}{bounds_str}."
+        f"{suggestion_tail}"
     )
 
 
@@ -298,9 +370,14 @@ class DispatchDecision:
             )
         if self.time_eval.is_off_hours and self.time_eval.label:
             notes.append(
-                f"[slot_honesty_required off_hours={self.time_eval.label!r} "
-                f"operating_hours={self.time_eval.open_hour:02d}:00-{self.time_eval.close_hour:02d}:00: "
-                "Hệ thống chưa xác nhận được lịch trống theo giờ chính xác; nêu rõ khung giờ này nằm ngoài giờ phục vụ thông thường.]"
+                f"[live_availability_check slot_honesty_required requested_time={self.time_eval.label!r}: "
+                "Ưu tiên sử dụng đúng operatingBounds, availabilityReason và suggestedWindows trả về từ công cụ dịch vụ; "
+                "nếu slotVerified=false hoặc không có dữ liệu kiểm tra lịch, nêu rõ chưa xác nhận được lịch trống cho khung giờ này và gợi ý khung giờ thực tế.]"
+            )
+        elif self.time_eval.label:
+            notes.append(
+                f"[live_availability_check requested_time={self.time_eval.label!r}: "
+                "Kiểm tra trường slotVerified, operatingBounds và suggestedWindows từ công cụ dịch vụ để trả lời trung thực về lịch trống.]"
             )
         if self.max_price_vnd is not None or self.min_rating is not None:
             parts: list[str] = []

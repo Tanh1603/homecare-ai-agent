@@ -31,6 +31,14 @@ from homecare_ai.metrics import METRICS
 
 _RETRYABLE_SERVER_STATUSES = frozenset({429, 502, 503, 504})
 _DEFAULT_MAX_READ_ONLY_RETRIES = 2
+READ_ONLY_OPERATIONS = frozenset(
+    {
+        "search_services",
+        "find_eligible_services",
+        "list_service_categories",
+        "get_service_availability",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -225,6 +233,7 @@ class ToolGateway:
         allow_missing: bool = False,
         count_call: bool = True,
         read_only: bool = True,
+        timeout_seconds: float | None = None,
     ) -> GatewayResult[Any]:
         upstream = upstream_for_path(path)
         started = perf_counter()
@@ -253,6 +262,11 @@ class ToolGateway:
         # 5. TimeoutAndReadOnlyRetry + 6. ToolAdapter
         retries = 0
         max_attempts = (self._max_retries + 1) if read_only else 1
+        eff_timeout = (
+            max(0.05, timeout_seconds)
+            if timeout_seconds is not None
+            else self._timeout_seconds
+        )
         response: httpx.Response | None = None
         upstream_failed = False
 
@@ -268,8 +282,8 @@ class ToolGateway:
                 self._calls += 1
             try:
                 response = await asyncio.wait_for(
-                    adapter_call(path, params, self._timeout_seconds),
-                    timeout=self._timeout_seconds,
+                    adapter_call(path, params, eff_timeout),
+                    timeout=eff_timeout,
                 )
             except (asyncio.CancelledError, RunCancelledError):
                 # Cancellation NEVER counts as an upstream circuit breaker failure.

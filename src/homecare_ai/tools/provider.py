@@ -340,6 +340,11 @@ async def find_eligible_providers(
             total_pages=projected.total_pages,
             truncated=projected.truncated,
         )
+        from homecare_ai.capabilities.services import (
+            enrich_services_with_live_availability,
+        )
+
+        projected = await enrich_services_with_live_availability(ctx, projected)
     return ctx.deps.record(projected)
 
 

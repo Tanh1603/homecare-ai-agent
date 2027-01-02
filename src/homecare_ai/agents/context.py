@@ -119,6 +119,8 @@ class HomeCareContext:
     cancel_token: Any | None = field(default=None, repr=False)
     deadline_at: Any | None = field(default=None, repr=False)
     allowed_tools: frozenset[str] | None = None
+    turn_time_request: Any | None = None
+    availability_summary: dict[str, Any] | None = None
 
     def resolve_turn_catalog_filters(
         self,
