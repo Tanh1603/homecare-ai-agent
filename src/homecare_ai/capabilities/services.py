@@ -15,7 +15,7 @@ Locks the regional coverage invariant in Python rather than relying on LLM promp
 
 from __future__ import annotations
 
-import re
+import dataclasses
 from typing import Any
 from uuid import UUID
 
@@ -37,21 +37,100 @@ from homecare_ai.tools.provider import (
     filter_catalog_read_result,
 )
 from homecare_ai.tools.references import ResourceType
+from homecare_ai.workflows.intent_schema import TimePeriod, TimeRequest
 
-_OFF_HOURS_RE = re.compile(
-    r"(?i)(?:"
-    r"\b(?:0?[0-5])\s*(?:h|giờ|gio)(?:\s*\d{1,2})?\s*(?:sáng|sang|đêm|dem|khuya)\b"
-    r"|\b(?:2[2-3])\s*(?:h|giờ|gio)(?:\s*\d{1,2})?(?:\s*(?:đêm|dem|tối|toi|khuya))?\b"
-    r"|\b(?:0[0-5]|2[2-3]):[0-5]\d\b"
-    r"|\b(?:nửa\s+đêm|nua\s+dem|rạng\s+sáng|rang\s+sang|khuya)\b"
-    r")"
-)
+# shortcut: homecare-api /api/v1/services/eligible does not expose provider-specific operatingHours yet;
+# upgrade when ServiceOfferingResponse carries openHour/closeHour per provider.
+DEFAULT_OPEN_HOUR = 7
+DEFAULT_CLOSE_HOUR = 21
 
 
-def detect_off_hours_time(message: str) -> str | None:
-    """Return the matched late-night / early-morning phrase if outside standard 07:00–21:00 hours."""
-    match = _OFF_HOURS_RE.search(message or "")
-    return match.group(0).strip() if match else None
+@dataclasses.dataclass(frozen=True)
+class TimeEvaluation:
+    """Structured operating-hours evaluation derived from Layer 2 TimeRequest."""
+
+    is_off_hours: bool
+    label: str | None = None
+    open_hour: int = DEFAULT_OPEN_HOUR
+    close_hour: int = DEFAULT_CLOSE_HOUR
+
+
+def evaluate_time_request(
+    time_request: TimeRequest | None,
+    *,
+    open_hour: int = DEFAULT_OPEN_HOUR,
+    close_hour: int = DEFAULT_CLOSE_HOUR,
+) -> TimeEvaluation:
+    """Evaluate a structured TimeRequest against provider operating hours (Asia/Ho_Chi_Minh).
+
+    Explicit start/end hours always take precedence over vague period hints (so
+    "về khuya nhưng hẹn 9h sáng" with start_hour_24h=9 is NOT flagged off-hours).
+    """
+    if time_request is None:
+        return TimeEvaluation(
+            is_off_hours=False, open_hour=open_hour, close_hour=close_hour
+        )
+
+    start_h = time_request.start_hour_24h
+    end_h = time_request.end_hour_24h
+    raw_label = (time_request.raw_text or "").strip() or None
+
+    if start_h is not None:
+        start_outside = start_h < open_hour or start_h >= close_hour
+        end_outside = end_h is not None and (end_h < open_hour or end_h > close_hour)
+        if start_outside or end_outside:
+            fallback_label = (
+                f"{start_h:02d}:00–{end_h:02d}:00"
+                if end_h is not None
+                else f"{start_h:02d}:00"
+            )
+            return TimeEvaluation(
+                is_off_hours=True,
+                label=raw_label or fallback_label,
+                open_hour=open_hour,
+                close_hour=close_hour,
+            )
+        return TimeEvaluation(
+            is_off_hours=False,
+            label=raw_label,
+            open_hour=open_hour,
+            close_hour=close_hour,
+        )
+
+    if end_h is not None:
+        if end_h < open_hour or end_h > close_hour:
+            return TimeEvaluation(
+                is_off_hours=True,
+                label=raw_label or f"{end_h:02d}:00",
+                open_hour=open_hour,
+                close_hour=close_hour,
+            )
+        return TimeEvaluation(
+            is_off_hours=False,
+            label=raw_label,
+            open_hour=open_hour,
+            close_hour=close_hour,
+        )
+
+    if time_request.period in {TimePeriod.EARLY_MORNING, TimePeriod.LATE_NIGHT}:
+        default_period_label = (
+            "sáng sớm (trước 07:00)"
+            if time_request.period == TimePeriod.EARLY_MORNING
+            else "đêm muộn (sau 21:00)"
+        )
+        return TimeEvaluation(
+            is_off_hours=True,
+            label=raw_label or default_period_label,
+            open_hour=open_hour,
+            close_hour=close_hour,
+        )
+
+    return TimeEvaluation(
+        is_off_hours=False,
+        label=raw_label,
+        open_hour=open_hour,
+        close_hour=close_hour,
+    )
 
 
 def _has_area(area: ConfirmedArea | None) -> bool:

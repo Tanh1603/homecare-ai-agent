@@ -75,6 +75,35 @@ def _test_settings(tmp_path: Path, **overrides: Any) -> Settings:
     return Settings(**config)
 
 
+def _unavailable_reply_model() -> Any:
+    """FunctionModel supporting Layer 2 IntentResult and Layer 4 unavailable ReplyPlan."""
+    from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    def _fn(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools and "primary_intent" in (
+            info.output_tools[0].parameters_json_schema.get("properties") or {}
+        ):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={"primary_intent": "service_discovery"},
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={"kind": "unavailable"},
+                )
+            ]
+        )
+
+    return FunctionModel(_fn)
+
+
 def _setup_app(tmp_path: Path, *, with_auth: bool = True):
     private_key = ec.generate_private_key(ec.SECP256R1())
     jwk = ECAlgorithm.to_jwk(private_key.public_key(), as_dict=True)
@@ -100,7 +129,7 @@ def _setup_app(tmp_path: Path, *, with_auth: bool = True):
             client=httpx.AsyncClient(transport=httpx.MockTransport(jwks_transport)),
         )
 
-    model = TestModel(call_tools=[], custom_output_args={"kind": "unavailable"})
+    model = _unavailable_reply_model()
     app = create_app(settings, model=model, jwt_verifier=verifier)
     return app, private_key
 
@@ -619,7 +648,7 @@ async def test_cumulative_budget_and_corrupt_condition_and_cd_modes() -> None:
     tight_settings = Settings(**tight_opts)
     service = ConversationService(
         tight_settings,
-        TestModel(call_tools=[], custom_output_args={"kind": "unavailable"}),
+        _unavailable_reply_model(),
         store,
     )
 
@@ -770,7 +799,18 @@ def test_multiturn_selection_reuses_persisted_refs_and_rejects_unknown_ref(
     )
     from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-    def scripted(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+    def scripted(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools and "primary_intent" in (
+            info.output_tools[0].parameters_json_schema.get("properties") or {}
+        ):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={"primary_intent": "account_lookup"},
+                    )
+                ]
+            )
         last_msg = messages[-1]
         for part in last_msg.parts:
             if isinstance(part, ToolReturnPart) and part.tool_name == "get_my_devices":

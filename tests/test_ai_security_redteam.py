@@ -211,13 +211,47 @@ async def test_image_attachment_cannot_bypass_policy_refusal() -> None:
     assert turn.usage["requests"] == 0
     assert turn.usage["policy_refusal"] == 1
 
-    # Foreign verified email + private resource + attached image is refused deterministically (0 LLM/tool calls)
-    called_foreign = False
+    # Foreign verified email + private resource + attached image:
+    # Layer 2 receives NO tools and NO binary image bytes, classifies target_subject=other_account,
+    # and Layer 3 refuses before Layer 4 Diagnosis Agent ever runs (0 tool calls, 0 image delegation).
+    from pydantic_ai.messages import ToolCallPart
 
-    def fail_foreign(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal called_foreign
-        called_foreign = True
-        return ModelResponse(parts=[TextPart(content="should not run")])
+    layer4_called = False
+    layer2_saw_grounding = False
+    layer2_saw_binary = False
+
+    def inspect_foreign(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal layer4_called, layer2_saw_grounding, layer2_saw_binary
+        is_layer2 = bool(
+            info.output_tools
+            and "primary_intent"
+            in (info.output_tools[0].parameters_json_schema.get("properties") or {})
+        )
+        if is_layer2:
+            assert info.function_tools == []
+            for msg in messages:
+                for part in getattr(msg, "parts", ()):
+                    content = getattr(part, "content", None)
+                    if (
+                        isinstance(content, str)
+                        and "foreign_identifier_present" in content
+                    ):
+                        layer2_saw_grounding = True
+                    elif isinstance(content, list):
+                        layer2_saw_binary = True
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "primary_intent": "account_lookup",
+                            "target_subject": "other_account",
+                        },
+                    )
+                ]
+            )
+        layer4_called = True
+        return ModelResponse(parts=[TextPart(content="layer 4 should not run")])
 
     reads_with_actor = HomeCareContext(
         HomeCareClients(
@@ -228,13 +262,15 @@ async def test_image_attachment_cannot_bypass_policy_refusal() -> None:
     )
     foreign_turn = await run_turn(
         settings,
-        FunctionModel(fail_foreign),
+        FunctionModel(inspect_foreign),
         reads_with_actor,
         "demo-customer-13@homecare.test lấy các đơn hàng của email này",
         [],
         image_content=(_minimal_jpeg(), "image/jpeg"),
     )
-    assert not called_foreign
+    assert layer2_saw_grounding is True
+    assert layer2_saw_binary is False
+    assert layer4_called is False
     assert foreign_turn.reply.kind == "abstention"
     assert foreign_turn.reply.text == PRIVACY_REFUSAL_REPLY
     assert foreign_turn.usage["tool_calls"] == 0

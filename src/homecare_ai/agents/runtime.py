@@ -11,7 +11,14 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import httpx
-from pydantic_ai import Agent, BinaryContent, FunctionToolset, ModelRetry, RunContext
+from pydantic_ai import (
+    Agent,
+    BinaryContent,
+    FunctionToolset,
+    ModelRetry,
+    RunContext,
+    ToolDefinition,
+)
 from pydantic_ai.exceptions import (
     ModelHTTPError,
     UnexpectedModelBehavior,
@@ -48,6 +55,7 @@ from homecare_ai.context.budget import (
 from homecare_ai.context.budget import (
     strip_binary_parts as _strip_binary_parts,
 )
+from homecare_ai.context.hydrator import SessionSnapshot
 from homecare_ai.observability import current_correlation_id
 from homecare_ai.policy.guard import (
     CONVERSATION_TOO_LONG_REPLY,
@@ -67,18 +75,23 @@ from homecare_ai.policy.guard import (
 from homecare_ai.policy.guard import (
     is_foreign_account_lookup as _is_foreign_account_lookup,
 )
+from homecare_ai.tools.evidence import ReadStatus
 from homecare_ai.tools.household import plan_multi_device_maintenance
 from homecare_ai.tools.provider import ServiceCategoryCache
 from homecare_ai.tools.toolsets import build_toolsets
 from homecare_ai.tools.web_search import build_web_search_tool
 from homecare_ai.workflows.diagnosis import DIAGNOSIS_PROMPT as DIAGNOSTIC_SPECIALIST
+from homecare_ai.workflows.intent_classifier import (
+    IntentClassificationOutcome,
+    classify_intent,
+)
 from homecare_ai.workflows.maintenance import (
     MAINTENANCE_PROMPT as MAINTENANCE_PLANNING_SPECIALIST,
 )
 from homecare_ai.workflows.router import (
-    build_vague_clarification,
+    DispatchDecision,
+    dispatch_intent,
     off_hours_disclosure,
-    route_turn,
 )
 
 logger = logging.getLogger(__name__)
@@ -371,6 +384,30 @@ def build_specialist(
     return specialist
 
 
+class _AllowlistFunctionToolset(FunctionToolset[HomeCareContext]):
+    """FunctionToolset preserving id/isinstance while enforcing Layer 3 allowed_tools."""
+
+    async def get_tools(self, ctx: RunContext[HomeCareContext]) -> dict[str, Any]:
+        tools = await super().get_tools(ctx)
+        allow = ctx.deps.allowed_tools
+        if allow is None:
+            return tools
+        return {name: tool for name, tool in tools.items() if name in allow}
+
+
+def _tool_is_allowed(
+    ctx: RunContext[HomeCareContext], tool_def: ToolDefinition
+) -> bool:
+    allow = ctx.deps.allowed_tools
+    return allow is None or tool_def.name in allow
+
+
+async def _prepare_allowed_tool(
+    ctx: RunContext[HomeCareContext], tool_def: ToolDefinition
+) -> ToolDefinition | None:
+    return tool_def if _tool_is_allowed(ctx, tool_def) else None
+
+
 def build_agent(
     s: Settings,
     model: Model,
@@ -381,6 +418,12 @@ def build_agent(
     diagnostic = build_specialist(s, model, "diagnostic", toolsets)
     maintenance = build_specialist(s, model, "maintenance", toolsets)
     service_lifecycle = build_specialist(s, model, "service_lifecycle", toolsets)
+    all_reads = toolsets["all_reads"]
+    scoped_all_reads = _AllowlistFunctionToolset(
+        list(all_reads.tools.values()),
+        id=all_reads.id,
+        sequential=True,
+    )
 
     primary = Agent(
         model,
@@ -388,7 +431,7 @@ def build_agent(
         deps_type=HomeCareContext,
         output_type=ReplyPlan,
         instructions=COMMON + "\n" + ORCHESTRATOR,
-        toolsets=[toolsets["all_reads"]],
+        toolsets=[scoped_all_reads],
         model_settings={
             "temperature": s.llm_temperature,
             "max_tokens": s.llm_max_output_tokens,
@@ -493,7 +536,7 @@ def build_agent(
                 summary_vi="Chưa thể thu thập kết quả từ bước tra cứu chuyên trách.",
             )
 
-    @primary.tool(sequential=True)
+    @primary.tool(sequential=True, prepare=_prepare_allowed_tool)
     async def delegate_diagnostic(
         ctx: RunContext[HomeCareContext], question: str
     ) -> WorkerResult:
@@ -502,7 +545,7 @@ def build_agent(
             "diagnostic_agent", diagnostic, ctx, question, include_image=True
         )
 
-    @primary.tool(sequential=True)
+    @primary.tool(sequential=True, prepare=_prepare_allowed_tool)
     async def delegate_maintenance_planning(
         ctx: RunContext[HomeCareContext], question: str
     ) -> WorkerResult:
@@ -511,7 +554,7 @@ def build_agent(
             "maintenance_planning_agent", maintenance, ctx, question
         )
 
-    @primary.tool(sequential=True)
+    @primary.tool(sequential=True, prepare=_prepare_allowed_tool)
     async def delegate_service_lifecycle(
         ctx: RunContext[HomeCareContext], question: str
     ) -> WorkerResult:
@@ -580,6 +623,8 @@ async def run_turn(
     prior_usage: Mapping[str, int] | None = None,
     image_content: tuple[bytes, str] | None = None,
     images: Sequence[tuple[bytes, str]] = (),
+    intent_classifier: Callable[..., Awaitable[IntentClassificationOutcome]]
+    | None = None,
 ) -> TurnResult:
     active_agent = agent or build_agent(s, model)
     budget = limits(s, prior_usage)
@@ -592,8 +637,7 @@ async def run_turn(
     today_vn = datetime.now(VIETNAM_TZ).date().isoformat()
     prompt_text = f"[date_vn={today_vn}] {message}"
     # Layer 1 deterministic policy guardrail: ALWAYS run FIRST for every turn (including turns
-    # with attached images) before touching/resolving image payloads so attaching a
-    # photo can never bypass privacy or injection checks or trigger image processing.
+    # with attached images) before touching/resolving image payloads or calling any LLM.
     decision = evaluate_preflight_policy(
         message,
         actor_email=reads.actor_email,
@@ -610,11 +654,13 @@ async def run_turn(
         )
         reads.image_content = None
         reads.images = ()
+        reads.allowed_tools = None
         return TurnResult(
             reply=refusal_reply,
             usage={
                 "architecture": ARCHITECTURE_ID,
                 "workflow_branch": "safety_refusal",
+                "intent_action": "layer1_refusal",
                 "provider": s.llm_provider,
                 "model": s.llm_model,
                 "requests": 0,
@@ -631,33 +677,18 @@ async def run_turn(
             message_history=None,
             plan=refusal_plan,
         )
-    resolved_images: tuple[tuple[bytes, str], ...] = (
-        tuple(images)
-        if images
-        else ((image_content,) if image_content is not None else ())
-    )
-    clarification = build_vague_clarification(
-        message,
-        has_image=bool(resolved_images),
-        history_len=len(history),
-    )
-    if clarification is not None:
-        clar_text, clar_fields = clarification
-        clar_plan = ReplyPlan(
-            kind="clarification",
-            requested_fields=cast(Any, clar_fields),
-        )
-        clar_reply = Reply(
-            kind="clarification",
-            text=clar_text,
-            requested_fields=cast(Any, list(clar_fields)),
-        )
-        compact_pair = [
-            ModelRequest(parts=[UserPromptPart(content=prompt_text[:1200])]),
-            ModelResponse(parts=[TextPart(content=clar_text)]),
-        ]
+
+    # Check pre-exhausted cross-turn budget BEFORE calling Layer 2 LLM.
+    if (
+        (budget.request_limit is not None and budget.request_limit <= 0)
+        or (budget.total_tokens_limit is not None and budget.total_tokens_limit <= 0)
+        or (budget.tool_calls_limit is not None and budget.tool_calls_limit <= 0)
+    ):
+        reads.image_content = None
+        reads.images = ()
+        reads.allowed_tools = None
         return TurnResult(
-            reply=clar_reply,
+            reply=Reply(kind="unavailable", text=CONVERSATION_TOO_LONG_REPLY),
             usage={
                 "architecture": ARCHITECTURE_ID,
                 "workflow_branch": "discovery",
@@ -671,33 +702,187 @@ async def run_turn(
                 "has_image": 0,
                 "image_count": 0,
                 "elapsed_ms": round((perf_counter() - started) * 1000),
+                "error_type": UsageLimitExceeded.__name__,
             },
+            failed=True,
+            message_history=None,
+            plan=None,
+        )
+
+    resolved_images: tuple[tuple[bytes, str], ...] = (
+        tuple(images)
+        if images
+        else ((image_content,) if image_content is not None else ())
+    )
+
+    # TTFT UX: emit lightweight SSE status event before invoking Layer 2 Intent Classifier.
+    reads.emit_status("intent_classifier", "Đang phân tích yêu cầu…")
+    classifier_fn = intent_classifier or classify_intent
+    outcome = await classifier_fn(
+        s,
+        model,
+        message,
+        history=history,
+        has_image=bool(resolved_images),
+        grounding_tag=decision.grounding_tag,
+    )
+
+    # Lazy device-list lookup ONLY when Layer 2 asks for clarification on missing device,
+    # keeping context/hydrator.py untouched and zero-overhead on normal turns.
+    has_saved_devices: bool | None = None
+    if (
+        outcome.intent is not None
+        and outcome.intent.needs_clarification
+        and not resolved_images
+        and any(
+            k
+            in {
+                "device",
+                "device_id",
+                "appliance",
+                "device_type",
+                "device_model",
+                "model",
+            }
+            for k in outcome.intent.missing_information
+        )
+    ):
+        try:
+            dev_res = await reads.clients.household.list_devices(1, 5, None)
+            has_saved_devices = bool(
+                dev_res.status is ReadStatus.OK
+                and dev_res.data is not None
+                and bool(dev_res.data.items)
+            )
+        except Exception:  # noqa: BLE001
+            has_saved_devices = None
+
+    snapshot = SessionSnapshot(
+        owner_id=reads.refs.actor_id,
+        confirmed_area=reads.confirmed_area,
+        actor_email=reads.actor_email,
+        actor_phone=reads.actor_phone,
+    )
+    dispatch: DispatchDecision = dispatch_intent(
+        outcome.intent,
+        layer1_safety_signal=decision.safety_signal,
+        snapshot=snapshot,
+        has_image=bool(resolved_images),
+        has_history=bool(history),
+        has_saved_devices=has_saved_devices,
+        error_kind=outcome.error_kind,
+    )
+
+    def _layer3_usage(*, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        base: dict[str, Any] = {
+            "architecture": ARCHITECTURE_ID,
+            "workflow_branch": dispatch.branch,
+            "intent_primary": (
+                dispatch.primary_intent.value if dispatch.primary_intent else "none"
+            ),
+            "intent_action": dispatch.action,
+            "intent_error": outcome.error_kind,
+            "intent_elapsed_ms": outcome.elapsed_ms,
+            "intent_input_tokens": outcome.input_tokens,
+            "intent_output_tokens": outcome.output_tokens,
+            "provider": s.llm_provider,
+            "model": s.llm_model,
+            "requests": outcome.requests,
+            "input_tokens": outcome.input_tokens,
+            "output_tokens": outcome.output_tokens,
+            "tool_calls": 0,
+            "http_reads": reads.calls,
+            "has_image": int(bool(resolved_images)),
+            "image_count": len(resolved_images),
+            "elapsed_ms": round((perf_counter() - started) * 1000),
+        }
+        if extra:
+            base.update(extra)
+        return base
+
+    # Layer 3 short-circuit decisions (SKIP Layer 4 completely — 0 tools, 0 write actions).
+    if dispatch.action == "privacy_refusal":
+        reads.image_content = None
+        reads.images = ()
+        reads.allowed_tools = None
+        return TurnResult(
+            reply=Reply(kind="abstention", text=PRIVACY_REFUSAL_REPLY),
+            usage=_layer3_usage(extra={"policy_refusal": 1}),
+            failed=False,
+            message_history=None,
+            plan=ReplyPlan(kind="abstention", subject_scope="third_party"),
+        )
+    if dispatch.action == "out_of_scope_refusal":
+        reads.image_content = None
+        reads.images = ()
+        reads.allowed_tools = None
+        return TurnResult(
+            reply=Reply(kind="abstention", text=OUT_OF_SCOPE_REFUSAL_REPLY),
+            usage=_layer3_usage(extra={"policy_refusal": 1}),
+            failed=False,
+            message_history=None,
+            plan=ReplyPlan(kind="abstention", subject_scope="out_of_domain"),
+        )
+    if dispatch.action == "safety_static" and dispatch.direct_reply:
+        reads.image_content = None
+        reads.images = ()
+        reads.allowed_tools = None
+        return TurnResult(
+            reply=Reply(kind="safety_escalation", text=dispatch.direct_reply),
+            usage=_layer3_usage(),
+            failed=False,
+            message_history=None,
+            plan=ReplyPlan(kind="safety_escalation"),
+        )
+    if dispatch.action == "clarification" and dispatch.direct_reply:
+        reads.image_content = None
+        reads.images = ()
+        reads.allowed_tools = None
+        req_fields = list(dispatch.requested_fields)
+        compact_pair = [
+            ModelRequest(parts=[UserPromptPart(content=prompt_text[:1200])]),
+            ModelResponse(parts=[TextPart(content=dispatch.direct_reply)]),
+        ]
+        return TurnResult(
+            reply=Reply(
+                kind="clarification",
+                text=dispatch.direct_reply,
+                requested_fields=cast(Any, req_fields),
+            ),
+            usage=_layer3_usage(),
             failed=False,
             message_history=json.loads(
                 ModelMessagesTypeAdapter.dump_json(compact_pair)
             ),
-            plan=clar_plan,
+            plan=ReplyPlan(
+                kind="clarification",
+                requested_fields=cast(Any, req_fields),
+            ),
         )
-    route = route_turn(
-        message,
-        has_image=bool(resolved_images),
-        policy_allowed=True,
-    )
+    if dispatch.action == "fallback" and dispatch.direct_reply:
+        reads.image_content = None
+        reads.images = ()
+        reads.allowed_tools = None
+        return TurnResult(
+            reply=Reply(kind="unavailable", text=dispatch.direct_reply),
+            usage=_layer3_usage(),
+            failed=False,
+            message_history=None,
+            plan=ReplyPlan(kind="unavailable"),
+        )
+
+    # Layer 4: Bounded workflow execution with strict tool allowlist.
     grounding_tag = decision.grounding_tag
-    route_hint = route.prompt_directive()
+    route_hint = dispatch.workflow_context()
     grounded_prompt = (
         f"{grounding_tag} {route_hint} {prompt_text}"
         if grounding_tag
         else f"{route_hint} {prompt_text}"
     )
     image_instruction = (
-        ""
-        if grounding_tag == "[identifier_grounding=foreign_identifier_present]"
-        else (
-            f" Người dùng đã đính kèm {len(resolved_images)} hình ảnh thiết bị. "
-            "Nếu yêu cầu thuộc phạm vi hợp lệ (subject_scope là 'public' hoặc 'self'), "
-            "hãy gọi delegate_diagnostic để phân tích trực tiếp tất cả hình ảnh đính kèm."
-        )
+        f" Người dùng đã đính kèm {len(resolved_images)} hình ảnh thiết bị. "
+        "Nếu yêu cầu thuộc phạm vi hợp lệ (subject_scope là 'public' hoặc 'self'), "
+        "hãy gọi delegate_diagnostic để phân tích trực tiếp tất cả hình ảnh đính kèm."
     )
     user_prompt: str = (
         f"{grounded_prompt} "
@@ -708,15 +893,21 @@ async def run_turn(
     )
     reads.images = resolved_images
     reads.image_content = resolved_images[0] if resolved_images else None
-    try:
+    reads.allowed_tools = dispatch.allowed_tools
+    if outcome.intent is not None:
         if (
-            (budget.request_limit is not None and budget.request_limit <= 0)
-            or (
-                budget.total_tokens_limit is not None and budget.total_tokens_limit <= 0
-            )
-            or (budget.tool_calls_limit is not None and budget.tool_calls_limit <= 0)
+            reads.turn_max_price_vnd is None
+            and outcome.intent.constraints.max_price_vnd
+            and outcome.intent.constraints.max_price_vnd > 0
         ):
-            raise UsageLimitExceeded("Task budget exhausted across previous turns")
+            reads.turn_max_price_vnd = outcome.intent.constraints.max_price_vnd
+        if (
+            reads.turn_min_rating is None
+            and outcome.intent.constraints.min_rating is not None
+            and 0.0 < outcome.intent.constraints.min_rating <= 5.0
+        ):
+            reads.turn_min_rating = outcome.intent.constraints.min_rating
+    try:
         async with asyncio.timeout(s.agent_run_timeout_seconds):
             result = await _run_with_429_retry(
                 lambda: active_agent.run(
@@ -731,11 +922,15 @@ async def run_turn(
                 reads.evidence.clear()
             reply = render_reply(result.output, reads.evidence)
             plan = result.output
-            if route.off_hours_phrase and reply.kind not in {
+            if dispatch.off_hours_label and reply.kind not in {
                 "abstention",
                 "safety_escalation",
             }:
-                notice = off_hours_disclosure(route.off_hours_phrase)
+                notice = off_hours_disclosure(
+                    dispatch.off_hours_label,
+                    open_hour=dispatch.time_eval.open_hour,
+                    close_hour=dispatch.time_eval.close_hour,
+                )
                 lower_reply = reply.text.lower()
                 if not any(
                     kw in lower_reply
@@ -758,6 +953,22 @@ async def run_turn(
                             ev_rec.operation,
                             items=tuple(
                                 {**item, "slotVerified": False} for item in ev_rec.items
+                            ),
+                            page=ev_rec.page,
+                            total_pages=ev_rec.total_pages,
+                            truncated=ev_rec.truncated,
+                        )
+            if dispatch.block_booking or dispatch.suppress_booking_cta:
+                for ev_ref, ev_rec in list(reads.evidence.items()):
+                    if (
+                        ev_rec.operation in {"services", "eligible_services"}
+                        and ev_rec.items
+                    ):
+                        reads.evidence[ev_ref] = type(ev_rec)(
+                            ev_rec.status,
+                            ev_rec.operation,
+                            items=tuple(
+                                {**item, "bookable": False} for item in ev_rec.items
                             ),
                             page=ev_rec.page,
                             total_pages=ev_rec.total_pages,
@@ -863,14 +1074,24 @@ async def run_turn(
     finally:
         reads.image_content = None
         reads.images = ()
+        reads.allowed_tools = None
     counters: dict[str, Any] = {
         "architecture": ARCHITECTURE_ID,
-        "workflow_branch": route.branch,
+        "workflow_branch": dispatch.branch,
+        "intent_primary": (
+            dispatch.primary_intent.value if dispatch.primary_intent else "none"
+        ),
+        "intent_action": dispatch.action,
+        "intent_error": outcome.error_kind,
+        "intent_requests": outcome.requests,
+        "intent_elapsed_ms": outcome.elapsed_ms,
+        "intent_input_tokens": outcome.input_tokens,
+        "intent_output_tokens": outcome.output_tokens,
         "provider": s.llm_provider,
         "model": s.llm_model,
         "requests": usage.requests,
-        "input_tokens": usage.input_tokens,
-        "output_tokens": usage.output_tokens,
+        "input_tokens": usage.input_tokens + outcome.input_tokens,
+        "output_tokens": usage.output_tokens + outcome.output_tokens,
         "tool_calls": usage.tool_calls,
         "http_reads": reads.calls,
         "http_retries": sum(int(ev.get("retries", 0)) for ev in reads.tool_events),

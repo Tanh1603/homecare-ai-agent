@@ -11,6 +11,7 @@ from secrets import token_urlsafe
 from typing import Any
 
 from homecare_ai.clients.homecare import ConfirmedArea, HomeCareClients
+from homecare_ai.clients.homecare.errors import ReadStatus
 from homecare_ai.tools.evidence import ReadResult
 from homecare_ai.tools.references import ReferenceRegistry
 
@@ -117,21 +118,27 @@ class HomeCareContext:
     actor_phone: str | None = None
     cancel_token: Any | None = field(default=None, repr=False)
     deadline_at: Any | None = field(default=None, repr=False)
+    allowed_tools: frozenset[str] | None = None
 
     def resolve_turn_catalog_filters(
         self,
         max_price_vnd: int | None,
         min_rating: float | None,
     ) -> tuple[int | None, float | None]:
-        """Keep strict budget/rating constraints sticky within a single turn so retries cannot silently drop them."""
+        """Keep strict budget/rating constraints sticky and monotonic within a turn so retries cannot loosen them."""
         if max_price_vnd is not None:
-            self.turn_max_price_vnd = max_price_vnd
+            self.turn_max_price_vnd = (
+                max_price_vnd
+                if self.turn_max_price_vnd is None
+                else min(self.turn_max_price_vnd, max_price_vnd)
+            )
         if min_rating is not None:
-            self.turn_min_rating = min_rating
-        return (
-            max_price_vnd if max_price_vnd is not None else self.turn_max_price_vnd,
-            min_rating if min_rating is not None else self.turn_min_rating,
-        )
+            self.turn_min_rating = (
+                min_rating
+                if self.turn_min_rating is None
+                else max(self.turn_min_rating, min_rating)
+            )
+        return (self.turn_max_price_vnd, self.turn_min_rating)
 
     def register_web_source(
         self,
@@ -213,18 +220,29 @@ class HomeCareContext:
                     "truncated": bounded.truncated,
                 }
             )
-        return json.dumps(
-            {
-                "evidence_ref": evidence_ref,
-                "status": bounded.status.value,
-                "operation": bounded.operation,
-                "items": bounded.items,
-                "page": bounded.page,
-                "total_pages": bounded.total_pages,
-                "truncated": bounded.truncated,
-            },
-            ensure_ascii=False,
-        )
+        payload: dict[str, Any] = {
+            "evidence_ref": evidence_ref,
+            "status": bounded.status.value,
+            "operation": bounded.operation,
+            "items": bounded.items,
+            "page": bounded.page,
+            "total_pages": bounded.total_pages,
+            "truncated": bounded.truncated,
+        }
+        if (
+            bounded.status is ReadStatus.EMPTY
+            and bounded.operation in {"services", "eligible_services", "products"}
+            and (
+                self.turn_max_price_vnd is not None or self.turn_min_rating is not None
+            )
+        ):
+            payload["strict_filter_empty"] = True
+            payload["note"] = (
+                "No catalog items matched the user's strict price/rating filter. "
+                "Do NOT retry catalog tools or loosen the filter; reply immediately explaining "
+                "that no offering matches the requested budget/rating."
+            )
+        return json.dumps(payload, ensure_ascii=False)
 
     def record_delegation(self, step: str, status: str, usable: bool) -> None:
         if len(self.delegations) < 30:

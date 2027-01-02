@@ -123,6 +123,17 @@ async def test_run_turn_passes_all_images_as_binary_content() -> None:
     seen_binary_counts: list[int] = []
 
     def fake_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools and "primary_intent" in (
+            info.output_tools[0].parameters_json_schema.get("properties") or {}
+        ):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={"primary_intent": "diagnosis"},
+                    )
+                ]
+            )
         # Count BinaryContent parts sent to diagnostic specialist
         bin_count = 0
         for msg in messages:
@@ -262,6 +273,17 @@ async def test_in_scope_unexpected_model_behavior_does_not_return_out_of_scope_r
     )
 
     def broken_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools and "primary_intent" in (
+            info.output_tools[0].parameters_json_schema.get("properties") or {}
+        ):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={"primary_intent": "maintenance"},
+                    )
+                ]
+            )
         return ModelResponse(
             parts=[
                 ToolCallPart(
