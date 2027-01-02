@@ -48,6 +48,8 @@ spec:
               value: "true"
             - name: LLM_ALLOW_REMOTE
               value: "true"
+            - name: AI_USER_DAILY_TOKEN_LIMIT
+              value: "1000000"
       containers:
         - name: ai-api
           image: ghcr.io/tanh1603/homecare-ai-agent:REPLACE_IMAGE_TAG
@@ -65,6 +67,8 @@ spec:
               value: "true"
             - name: LLM_ALLOW_REMOTE
               value: "true"
+            - name: AI_USER_DAILY_TOKEN_LIMIT
+              value: "1000000"
           startupProbe:
             httpGet:
               path: /ready
@@ -128,6 +132,8 @@ spec:
               value: "true"
             - name: LLM_ALLOW_REMOTE
               value: "true"
+            - name: AI_USER_DAILY_TOKEN_LIMIT
+              value: "1000000"
           resources:
             requests:
               cpu: 100m
