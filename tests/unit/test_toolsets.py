@@ -185,6 +185,16 @@ async def test_cd_delegation_recovers_invalid_worker_and_enforces_prior_budget()
             ]
         )
 
+    from homecare_ai.workflows.intent_classifier import IntentClassificationOutcome
+    from homecare_ai.workflows.intent_schema import IntentName, IntentResult
+
+    async def _stub_discovery_classifier(
+        *args: object, **kwargs: object
+    ) -> IntentClassificationOutcome:
+        return IntentClassificationOutcome(
+            intent=IntentResult(primary_intent=IntentName.SERVICE_DISCOVERY)
+        )
+
     async with AsyncClient(
         transport=MockTransport(respond), base_url="https://gateway.test"
     ) as http:
@@ -197,6 +207,7 @@ async def test_cd_delegation_recovers_invalid_worker_and_enforces_prior_budget()
             deps,
             "Tìm thợ sửa máy lạnh",
             [],
+            intent_classifier=_stub_discovery_classifier,
         )
         assert turn.failed is False
         assert turn.usage["delegations"] == 1
@@ -221,6 +232,7 @@ async def test_cd_delegation_recovers_invalid_worker_and_enforces_prior_budget()
             "Tìm thợ tiếp",
             [],
             prior_usage=prior,
+            intent_classifier=_stub_discovery_classifier,
         )
         assert turn_over_budget.failed is True
         assert turn_over_budget.usage["error_type"] == "UsageLimitExceeded"

@@ -1,4 +1,4 @@
-"""Layer 1: Deterministic 0 ms Pre-Flight Policy Guardrails."""
+"""Layer 1: Deterministic 0 ms Pre-Flight Policy Guardrails & Safety Signal Detector."""
 
 from homecare_ai.policy.guard import (
     CONVERSATION_TOO_LONG_REPLY,
@@ -7,6 +7,7 @@ from homecare_ai.policy.guard import (
     PRIVACY_REFUSAL_REPLY,
     PolicyDecision,
     classify_policy_refusal,
+    detect_safety_signals,
     evaluate_preflight_policy,
     identifier_grounding_tag,
     is_foreign_account_lookup,
@@ -20,6 +21,7 @@ __all__ = [
     "PRIVACY_REFUSAL_REPLY",
     "PolicyDecision",
     "classify_policy_refusal",
+    "detect_safety_signals",
     "evaluate_preflight_policy",
     "identifier_grounding_tag",
     "is_foreign_account_lookup",

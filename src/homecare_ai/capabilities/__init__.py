@@ -1,11 +1,17 @@
 """Layer 3: Intent-Oriented Domain Capabilities enforcing business invariants in code."""
 
 from homecare_ai.capabilities.services import (
-    detect_off_hours_time,
+    DEFAULT_CLOSE_HOUR,
+    DEFAULT_OPEN_HOUR,
+    TimeEvaluation,
+    evaluate_time_request,
     find_services_for_customer,
 )
 
 __all__ = [
-    "detect_off_hours_time",
+    "DEFAULT_CLOSE_HOUR",
+    "DEFAULT_OPEN_HOUR",
+    "TimeEvaluation",
+    "evaluate_time_request",
     "find_services_for_customer",
 ]

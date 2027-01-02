@@ -703,6 +703,17 @@ def test_diagnostic_agent_receives_image_directly_and_context_clears() -> None:
     seen_specialist_prompts: list[object] = []
 
     def orchestrator_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools and "primary_intent" in (
+            info.output_tools[0].parameters_json_schema.get("properties") or {}
+        ):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={"primary_intent": "diagnosis"},
+                    )
+                ]
+            )
         if info.function_tools and any(
             t.name == "delegate_diagnostic" for t in info.function_tools
         ):

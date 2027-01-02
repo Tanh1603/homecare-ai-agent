@@ -225,6 +225,8 @@ class ToolGateway:
         allow_missing: bool = False,
         count_call: bool = True,
         read_only: bool = True,
+        timeout_seconds: float | None = None,
+        max_retries: int | None = None,
     ) -> GatewayResult[Any]:
         upstream = upstream_for_path(path)
         started = perf_counter()
@@ -252,7 +254,15 @@ class ToolGateway:
 
         # 5. TimeoutAndReadOnlyRetry + 6. ToolAdapter
         retries = 0
-        max_attempts = (self._max_retries + 1) if read_only else 1
+        effective_retries = (
+            self._max_retries if max_retries is None else max(0, max_retries)
+        )
+        max_attempts = (effective_retries + 1) if read_only else 1
+        eff_timeout = (
+            max(0.05, timeout_seconds)
+            if timeout_seconds is not None
+            else self._timeout_seconds
+        )
         response: httpx.Response | None = None
         upstream_failed = False
 
@@ -268,8 +278,8 @@ class ToolGateway:
                 self._calls += 1
             try:
                 response = await asyncio.wait_for(
-                    adapter_call(path, params, self._timeout_seconds),
-                    timeout=self._timeout_seconds,
+                    adapter_call(path, params, eff_timeout),
+                    timeout=eff_timeout,
                 )
             except (asyncio.CancelledError, RunCancelledError):
                 # Cancellation NEVER counts as an upstream circuit breaker failure.

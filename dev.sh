@@ -8,4 +8,4 @@ if [[ ! -f .env ]]; then
   exit 1
 fi
 
-exec uv run --no-sync --no-python-downloads --env-file .env uvicorn homecare_ai.main:app
+exec uv run --no-sync --no-python-downloads --env-file .env uvicorn homecare_ai.main:app --timeout-keep-alive 65

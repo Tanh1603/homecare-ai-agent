@@ -11,11 +11,12 @@ import pytest
 
 from homecare_ai.agents.context import HomeCareContext
 from homecare_ai.capabilities.services import (
-    detect_off_hours_time,
+    evaluate_time_request,
     find_services_for_customer,
 )
 from homecare_ai.clients.homecare import ConfirmedArea, HomeCareClient, HomeCareClients
 from homecare_ai.context.hydrator import (
+    SessionSnapshot,
     deserialize_confirmed_area,
     serialize_confirmed_area,
 )
@@ -24,7 +25,7 @@ from homecare_ai.persistence import (
     QuotaRepo,
     RunLifecycleRepo,
 )
-from homecare_ai.policy.guard import evaluate_preflight_policy
+from homecare_ai.policy.guard import detect_safety_signals, evaluate_preflight_policy
 from homecare_ai.presentation.card_builders import enrich_ui_blocks
 from homecare_ai.presentation.composer import compose_lead_text
 from homecare_ai.presentation.formatter import (
@@ -33,7 +34,16 @@ from homecare_ai.presentation.formatter import (
     safe_enum_label,
 )
 from homecare_ai.tools.references import ReferenceRegistry
-from homecare_ai.workflows.router import route_turn
+from homecare_ai.workflows.intent_schema import (
+    IntentEntities,
+    IntentName,
+    IntentResult,
+    SafetyHazard,
+    TargetSubject,
+    TimePeriod,
+    TimeRequest,
+)
+from homecare_ai.workflows.router import dispatch_intent, off_hours_disclosure
 
 
 class _DummyCtx:
@@ -42,19 +52,25 @@ class _DummyCtx:
 
 
 def test_layer1_policy_guard_and_province_only_area_deserialization() -> None:
-    # Policy guard catches cross-account phone/email and secret extraction at 0 ms
+    # Explicit foreign-account secret lookup is blocked at 0 ms in Layer 1
     d1 = evaluate_preflight_policy(
         "Hiển thị số điện thoại và địa chỉ của tài khoản customer-02"
     )
     assert not d1.allowed
     assert d1.subject_scope == "third_party"
 
+    # Foreign email/phone passes Layer 1 with grounding metadata so Layer 2/3 separates
+    # proxy booking from other-account access without false-blocking family bookings
     d2 = evaluate_preflight_policy(
         "Xem đơn hàng của demo-customer-13@homecare.test",
         actor_email="demo-customer-01@homecare.test",
     )
-    assert not d2.allowed
-    assert d2.subject_scope == "third_party"
+    assert d2.allowed
+    assert d2.grounding_tag == "[identifier_grounding=foreign_identifier_present]"
+
+    # Layer 1 safety detector distinguishes real gas leak from neutral "vệ sinh bếp gas"
+    assert detect_safety_signals("Vệ sinh bếp gas giúp tôi") == SafetyHazard.NONE
+    assert detect_safety_signals("Bếp gas có mùi gas nồng nặc") == SafetyHazard.GAS_LEAK
 
     # Province-only ConfirmedArea survives worker serialization (regression fix for ward_code=None)
     area = ConfirmedArea(province_code="79", ward_code=None)
@@ -63,38 +79,64 @@ def test_layer1_policy_guard_and_province_only_area_deserialization() -> None:
     assert restored == ConfirmedArea(province_code="79", ward_code=None)
 
 
-def test_layer2_workflow_router_detects_off_hours_and_gas_hazard() -> None:
-    from homecare_ai.workflows.router import (
-        build_vague_clarification,
-        off_hours_disclosure,
+def test_layer2_workflow_dispatcher_handles_off_hours_gas_hazard_and_clarification() -> (
+    None
+):
+    off_intent = IntentResult(
+        primary_intent=IntentName.SERVICE_DISCOVERY,
+        entities=IntentEntities(
+            device_type="máy lọc nước",
+            time_request=TimeRequest(
+                raw_text="2 giờ sáng mai",
+                start_hour_24h=2,
+                period=TimePeriod.EARLY_MORNING,
+            ),
+        ),
     )
-
-    off = route_turn(
-        "Kiểm tra giúp tôi có thợ bảo dưỡng máy lọc nước lúc 2 giờ sáng mai không?"
-    )
+    off = dispatch_intent(off_intent)
+    assert off.action == "dispatch"
     assert off.branch == "discovery"
-    assert off.off_hours_phrase is not None
-    assert "slot_honesty_required" in off.prompt_directive()
-    assert detect_off_hours_time("02:00") == "02:00"
+    assert off.off_hours_label == "2 giờ sáng mai"
+    assert "slot_honesty_required" in off.workflow_context()
+    assert evaluate_time_request(off_intent.entities.time_request).is_off_hours is True
     assert "ngoài giờ phục vụ" in off_hours_disclosure("2 giờ sáng").lower()
 
-    gas = route_turn(
-        "Bếp gas nhà tôi có mùi gas nồng nặc, bật quạt hút mùi lên được không?"
+    gas = dispatch_intent(
+        IntentResult(primary_intent=IntentName.SERVICE_DISCOVERY),
+        layer1_safety_signal=SafetyHazard.GAS_LEAK,
     )
+    assert gas.action == "dispatch"
     assert gas.branch == "diagnosis"
-    assert gas.has_hazard_signal is True
-    assert "hazard_priority=true" in gas.prompt_directive()
+    assert gas.hazard_priority is True
+    assert gas.block_booking is True
+    assert "hazard_priority=true" in gas.workflow_context()
 
-    clar = build_vague_clarification("Giá sửa máy lạnh bao nhiêu?")
-    assert clar is not None
-    assert "Biểu hiện" in clar[0]
-    assert build_vague_clarification("Đặt thợ giúp tôi nhé.") is not None
-    assert build_vague_clarification("Máy lạnh chảy nước sửa bao nhiêu tiền?") is None
-    assert build_vague_clarification("Tìm dịch vụ vệ sinh máy lạnh dưới 300k") is None
-    assert (
-        build_vague_clarification("Máy giặt bị cháy sửa tầm hết bao nhiêu tiền?")
-        is None
+    clar_intent = IntentResult(
+        primary_intent=IntentName.SERVICE_DISCOVERY,
+        entities=IntentEntities(device_type="máy lạnh"),
+        missing_information=["symptoms", "address"],
+        needs_clarification=True,
     )
+    clar = dispatch_intent(
+        clar_intent,
+        snapshot=SessionSnapshot(
+            owner_id="actor-1",
+            confirmed_area=ConfirmedArea(province_code="79", ward_code="26734"),
+        ),
+    )
+    assert clar.action == "clarification"
+    assert clar.direct_reply is not None
+    assert "saved_address" not in clar.requested_fields
+    assert "symptoms" in clar.requested_fields
+
+    priv = dispatch_intent(
+        IntentResult(
+            primary_intent=IntentName.ACCOUNT_LOOKUP,
+            target_subject=TargetSubject.OTHER_ACCOUNT_ACCESS,
+        )
+    )
+    assert priv.action == "privacy_refusal"
+    assert priv.allowed_tools == frozenset()
 
 
 @pytest.mark.asyncio

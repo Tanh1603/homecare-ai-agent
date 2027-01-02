@@ -14,4 +14,5 @@ RUN uv sync --locked --no-dev
 
 USER 10001
 EXPOSE 8000
-CMD ["uvicorn", "homecare_ai.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Keep-alive exceeds Gateway pool max-idle-time (15s) so Gateway always closes idle sockets first.
+CMD ["uvicorn", "homecare_ai.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-keep-alive", "65"]

@@ -75,6 +75,35 @@ def _test_settings(tmp_path: Path, **overrides: Any) -> Settings:
     return Settings(**config)
 
 
+def _unavailable_reply_model() -> Any:
+    """FunctionModel supporting Layer 2 IntentResult and Layer 4 unavailable ReplyPlan."""
+    from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    def _fn(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools and "primary_intent" in (
+            info.output_tools[0].parameters_json_schema.get("properties") or {}
+        ):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={"primary_intent": "service_discovery"},
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={"kind": "unavailable"},
+                )
+            ]
+        )
+
+    return FunctionModel(_fn)
+
+
 def _setup_app(tmp_path: Path, *, with_auth: bool = True):
     private_key = ec.generate_private_key(ec.SECP256R1())
     jwk = ECAlgorithm.to_jwk(private_key.public_key(), as_dict=True)
@@ -100,7 +129,7 @@ def _setup_app(tmp_path: Path, *, with_auth: bool = True):
             client=httpx.AsyncClient(transport=httpx.MockTransport(jwks_transport)),
         )
 
-    model = TestModel(call_tools=[], custom_output_args={"kind": "unavailable"})
+    model = _unavailable_reply_model()
     app = create_app(settings, model=model, jwt_verifier=verifier)
     return app, private_key
 
@@ -619,7 +648,7 @@ async def test_cumulative_budget_and_corrupt_condition_and_cd_modes() -> None:
     tight_settings = Settings(**tight_opts)
     service = ConversationService(
         tight_settings,
-        TestModel(call_tools=[], custom_output_args={"kind": "unavailable"}),
+        _unavailable_reply_model(),
         store,
     )
 
@@ -770,7 +799,18 @@ def test_multiturn_selection_reuses_persisted_refs_and_rejects_unknown_ref(
     )
     from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-    def scripted(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+    def scripted(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools and "primary_intent" in (
+            info.output_tools[0].parameters_json_schema.get("properties") or {}
+        ):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={"primary_intent": "account_lookup"},
+                    )
+                ]
+            )
         last_msg = messages[-1]
         for part in last_msg.parts:
             if isinstance(part, ToolReturnPart) and part.tool_name == "get_my_devices":
@@ -983,3 +1023,93 @@ def test_multiturn_selection_reuses_persisted_refs_and_rejects_unknown_ref(
             headers=_gw_headers(token),
         )
         assert reauth.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_delete_busy_conversation_releases_active_quota_and_returns_run_ids(
+    tmp_path: Path,
+) -> None:
+    """Deleting a conversation with a QUEUED/RUNNING turn must settle active_runs back to 0."""
+    from homecare_ai.conversation.repository import (
+        ConversationStore,
+        QuotaReservationRow,
+        UserQuotaRow,
+    )
+    from homecare_ai.database import create_session_factory
+
+    settings = _test_settings(tmp_path)
+    engine, sessions = create_session_factory(settings)
+    Base.metadata.create_all(engine)
+    store = ConversationStore(sessions)
+    owner = "customer-delete-busy"
+    conv = store.create(owner)
+    turn_input = TurnInput(
+        message_id=uuid4(),
+        expected_version=0,
+        message="Kiểm tra máy lạnh giúp tôi",
+    )
+    claim_status, turn_row = store.enqueue_run(
+        owner,
+        UUID(conv.id),
+        turn_input,
+        {},
+        daily_token_limit=300_000,
+        max_concurrent_runs=2,
+    )
+    assert claim_status.value == "CLAIMED"
+    assert turn_row is not None
+
+    with sessions() as db:
+        quota_before = db.get(UserQuotaRow, owner)
+        assert quota_before is not None
+        assert quota_before.active_runs == 1
+        assert quota_before.reserved_tokens > 0
+
+    deleted, active_runs = store.delete_conversation_with_active_runs(
+        owner, UUID(conv.id)
+    )
+    assert deleted is True
+    assert active_runs == [UUID(turn_row.id)]
+
+    with sessions() as db:
+        quota_after = db.get(UserQuotaRow, owner)
+        assert quota_after is not None
+        assert quota_after.active_runs == 0
+        assert quota_after.reserved_tokens == 0
+        assert quota_after.actual_tokens == 0
+        remaining_res = db.query(QuotaReservationRow).all()
+        assert remaining_res == []
+
+    # Deleting a RUNNING turn (started_at != None) MUST charge estimated tokens (no quota bypass)
+    conv_running = store.create(owner)
+    running_input = TurnInput(
+        message_id=uuid4(),
+        expected_version=0,
+        message="Chẩn đoán lỗi máy giặt",
+    )
+    st_r, turn_r = store.enqueue_run(
+        owner,
+        UUID(conv_running.id),
+        running_input,
+        {},
+        daily_token_limit=300_000,
+        max_concurrent_runs=2,
+    )
+    assert st_r.value == "CLAIMED"
+    assert turn_r is not None
+    claimed = store.claim_run(UUID(turn_r.id), worker_id="worker-1", lease_seconds=60)
+    assert claimed is not None
+
+    del_running, active_running = store.delete_conversation_with_active_runs(
+        owner, UUID(conv_running.id)
+    )
+    assert del_running is True
+    assert active_running == [UUID(turn_r.id)]
+
+    with sessions() as db:
+        quota_post_running = db.get(UserQuotaRow, owner)
+        assert quota_post_running is not None
+        assert quota_post_running.active_runs == 0
+        assert quota_post_running.reserved_tokens == 0
+        assert quota_post_running.actual_tokens > 0
+    engine.dispose()

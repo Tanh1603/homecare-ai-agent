@@ -262,8 +262,10 @@ async def search_services(
         min_rating: Optional minimum provider rating average (0.0..5.0, e.g. 4.0).
         page: 1-based page number (default 1).
         size: Page size (1..50, default 20).
-        requested_time: Optional requested time phrase (e.g. ``"02:00"``); always marks
-            ``slotVerified=False`` because Backend does not verify live technician slots.
+        requested_time: Optional requested time phrase (e.g. ``"02:00"`` or ``"9h sáng mai"``);
+            triggers live availability verification via ``GET /services/{serviceId}/availability``
+            for up to top 3 candidate offerings and populates ``slotVerified``, ``operatingBounds``,
+            ``availabilityReason``, and ``suggestedWindows``.
     """
     from homecare_ai.capabilities.services import find_services_for_customer
 
@@ -340,6 +342,11 @@ async def find_eligible_providers(
             total_pages=projected.total_pages,
             truncated=projected.truncated,
         )
+        from homecare_ai.capabilities.services import (
+            enrich_services_with_live_availability,
+        )
+
+        projected = await enrich_services_with_live_availability(ctx, projected)
     return ctx.deps.record(projected)
 
 

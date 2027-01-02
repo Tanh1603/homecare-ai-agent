@@ -9,13 +9,17 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from homecare_ai.conversation.schemas import StudyTelemetryEventInput
 from homecare_ai.persistence.models import (
+    ACTIVE_RUN_STATUSES,
     ConversationRow,
     QuotaReservationRow,
     RunOutboxRow,
     StudyTelemetryRow,
     TurnRow,
 )
-from homecare_ai.persistence.quota_repo import _int_metric
+from homecare_ai.persistence.quota_repo import (
+    _int_metric,
+    _settle_locked_reservation,
+)
 
 
 class ConversationRepo:
@@ -156,23 +160,65 @@ class ConversationRepo:
             session.expunge(row)
             return row
 
-    def delete_conversation(self, owner_id: str, conversation_id: UUID) -> bool:
+    def delete_conversation_with_active_runs(
+        self, owner_id: str, conversation_id: UUID
+    ) -> tuple[bool, list[UUID]]:
+        """Atomically release any reserved active-run quota and delete the conversation.
+
+        Preserves canonical lock order:
+        ai_conversations -> ai_turns -> ai_quota_reservations -> ai_user_quotas.
+        """
+        now = datetime.now(UTC)
         with self._sessions.begin() as session:
-            row = session.scalar(
-                select(ConversationRow.id).where(
-                    ConversationRow.id == str(conversation_id),
-                    ConversationRow.owner_id == owner_id,
-                )
+            is_pg = (
+                session.get_bind() is not None
+                and session.get_bind().dialect.name == "postgresql"
             )
-            if row is None:
-                return False
-            # Delete dependent turns explicitly for SQLite tests without PRAGMA foreign_keys=ON.
-            turn_ids = list(
-                session.scalars(
-                    select(TurnRow.id).where(TurnRow.conversation_id == row)
-                ).all()
+            conv_q = select(ConversationRow).where(
+                ConversationRow.id == str(conversation_id),
+                ConversationRow.owner_id == owner_id,
             )
+            if is_pg:
+                conv_q = conv_q.with_for_update()
+            conv = session.scalar(conv_q)
+            if conv is None:
+                return False, []
+            conv_id = conv.id
+
+            turns_q = select(TurnRow).where(TurnRow.conversation_id == conv_id)
+            if is_pg:
+                turns_q = turns_q.with_for_update()
+            turns = list(session.scalars(turns_q).all())
+            turn_ids = [t.id for t in turns]
+            active_run_ids = [
+                UUID(t.id) for t in turns if t.status in ACTIVE_RUN_STATUSES
+            ]
+
             if turn_ids:
+                turns_by_id = {t.id: t for t in turns}
+                res_q = select(QuotaReservationRow).where(
+                    QuotaReservationRow.run_id.in_(turn_ids),
+                    QuotaReservationRow.status == "RESERVED",
+                )
+                if is_pg:
+                    res_q = res_q.with_for_update()
+                reserved_rows = list(session.scalars(res_q).all())
+                for reservation in reserved_rows:
+                    turn = turns_by_id.get(reservation.run_id)
+                    was_never_started = turn is not None and turn.started_at is None
+                    turn_usage = (
+                        turn.usage
+                        if turn is not None and isinstance(turn.usage, dict)
+                        else {}
+                    )
+                    _settle_locked_reservation(
+                        session,
+                        reservation=reservation,
+                        usage=turn_usage,
+                        usage_status="KNOWN" if was_never_started else "ESTIMATED",
+                        released=was_never_started,
+                        now=now,
+                    )
                 session.execute(
                     delete(QuotaReservationRow).where(
                         QuotaReservationRow.run_id.in_(turn_ids)
@@ -181,14 +227,22 @@ class ConversationRepo:
                 session.execute(
                     delete(RunOutboxRow).where(RunOutboxRow.run_id.in_(turn_ids))
                 )
-                session.execute(delete(TurnRow).where(TurnRow.conversation_id == row))
+                session.execute(
+                    delete(TurnRow).where(TurnRow.conversation_id == conv_id)
+                )
             session.execute(
                 delete(ConversationRow).where(
-                    ConversationRow.id == row,
+                    ConversationRow.id == conv_id,
                     ConversationRow.owner_id == owner_id,
                 )
             )
-            return True
+            return True, active_run_ids
+
+    def delete_conversation(self, owner_id: str, conversation_id: UUID) -> bool:
+        deleted, _ = self.delete_conversation_with_active_runs(
+            owner_id, conversation_id
+        )
+        return deleted
 
     def list_turns(
         self,

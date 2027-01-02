@@ -4,13 +4,16 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+from pydantic import ValidationError
+
 from homecare_ai.clients.homecare.client import (
     GatewayResult,
     HomeCareClient,
     parse_list,
     parse_page,
 )
-from homecare_ai.clients.homecare.schemas import PageData
+from homecare_ai.clients.homecare.errors import ReadStatus
+from homecare_ai.clients.homecare.schemas import PageData, ServiceAvailabilityResponse
 
 
 @dataclass(frozen=True)
@@ -63,3 +66,59 @@ class ProviderClient:
             await self._transport.get("/api/v1/service-categories", count_call=False),
             maximum=200,
         )
+
+    async def get_service_availability(
+        self,
+        service_id: UUID,
+        *,
+        date: str | None = None,
+        starts_at: str | None = None,
+        ends_at: str | None = None,
+        province_code: str | None = None,
+        ward_code: str | None = None,
+        timeout_seconds: float = 2.5,
+    ) -> GatewayResult[ServiceAvailabilityResponse]:
+        params: dict[str, str | int] = {}
+        if date:
+            params["date"] = date
+        if starts_at:
+            params["startsAt"] = starts_at
+        if ends_at:
+            params["endsAt"] = ends_at
+        if province_code:
+            params["provinceCode"] = province_code
+        if ward_code:
+            params["wardCode"] = ward_code
+        raw = await self._transport.get(
+            f"/api/v1/services/{service_id}/availability",
+            params or None,
+            allow_missing=True,
+            timeout_seconds=timeout_seconds,
+            max_retries=0,
+        )
+        if raw.status is not ReadStatus.OK:
+            return GatewayResult(
+                raw.status,
+                trace_id=raw.trace_id,
+                retries=raw.retries,
+                latency_ms=raw.latency_ms,
+                upstream=raw.upstream,
+            )
+        try:
+            parsed = ServiceAvailabilityResponse.model_validate(raw.data)
+            return GatewayResult(
+                ReadStatus.OK,
+                parsed,
+                raw.trace_id,
+                retries=raw.retries,
+                latency_ms=raw.latency_ms,
+                upstream=raw.upstream,
+            )
+        except ValidationError:
+            return GatewayResult(
+                ReadStatus.UNAVAILABLE,
+                trace_id=raw.trace_id,
+                retries=raw.retries,
+                latency_ms=raw.latency_ms,
+                upstream=raw.upstream,
+            )

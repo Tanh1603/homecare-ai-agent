@@ -146,10 +146,20 @@ class ConversationService:
             active_run_id=active_runs.get(row.id),
         )
 
-    async def delete_conversation(self, owner_id: str, conversation_id: UUID) -> bool:
+    async def delete_conversation_with_active_runs(
+        self, owner_id: str, conversation_id: UUID
+    ) -> tuple[bool, list[UUID]]:
         return await asyncio.to_thread(
-            self._store.delete_conversation, owner_id, conversation_id
+            self._store.delete_conversation_with_active_runs,
+            owner_id,
+            conversation_id,
         )
+
+    async def delete_conversation(self, owner_id: str, conversation_id: UUID) -> bool:
+        deleted, _ = await self.delete_conversation_with_active_runs(
+            owner_id, conversation_id
+        )
+        return deleted
 
     async def get_conversation(
         self, owner_id: str, conversation_id: UUID
