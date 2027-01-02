@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo
 from pydantic_ai import RunContext
 
 from homecare_ai.agents.context import HomeCareContext
+from homecare_ai.cancellation import RunCancelledError
 from homecare_ai.clients.homecare.provider import ConfirmedArea
 from homecare_ai.clients.homecare.schemas import ServiceAvailabilityResponse
 from homecare_ai.metrics import METRICS
@@ -67,6 +68,7 @@ _TOMORROW_RE = re.compile(
 _TODAY_RE = re.compile(
     r"(?i)(?<!\w)(?:hôm\s+nay|hom\s+nay|sáng\s+nay|sang\s+nay|chiều\s+nay|chieu\s+nay|tối\s+nay|toi\s+nay)(?!\w)"
 )
+_AM_HINT_RE = re.compile(r"(?i)(?<!\w)(?:sáng|sang|am)(?!\w)")
 _PM_HINT_RE = re.compile(r"(?i)(?<!\w)(?:chiều|chieu|tối|toi|đêm|dem|pm)(?!\w)")
 
 
@@ -105,38 +107,57 @@ def resolve_availability_query(
     start_m = 0
     end_m = 0
 
-    raw_hour_matches: list[tuple[int, int]] = []
+    raw_hour_matches: list[tuple[int, int, int, int]] = []
     if raw:
         for m_hr in _HOUR_MIN_RE.finditer(raw):
             ph = int(m_hr.group(1))
             pm = int(m_hr.group(2)) if m_hr.group(2) else 0
             if 0 <= ph <= 23 and 0 <= pm <= 59:
-                raw_hour_matches.append((ph, pm))
+                raw_hour_matches.append((ph, pm, m_hr.start(), m_hr.end()))
 
-    has_pm_hint = bool(_PM_HINT_RE.search(raw)) if raw else False
+    def _apply_local_meridiem(
+        hour: int, match_idx: int, matches: list[tuple[int, int, int, int]]
+    ) -> int:
+        if not (1 <= hour <= 11):
+            return hour
+        _, _, m_start, m_end = matches[match_idx]
+        prev_end = matches[match_idx - 1][3] if match_idx > 0 else 0
+        next_start = (
+            matches[match_idx + 1][2] if match_idx + 1 < len(matches) else len(raw)
+        )
+        # Prefer hints immediately after this hour (e.g. "10h sáng", "2h chiều"), then before it.
+        after_slice = raw[m_end:next_start]
+        before_slice = raw[prev_end:m_start]
+        if _AM_HINT_RE.search(after_slice):
+            return hour
+        if _PM_HINT_RE.search(after_slice):
+            return hour + 12
+        if _AM_HINT_RE.search(before_slice):
+            return hour
+        if _PM_HINT_RE.search(before_slice):
+            return hour + 12
+        return hour
 
     if start_h is None and raw_hour_matches:
-        parsed_h, parsed_m = raw_hour_matches[0]
-        if has_pm_hint and 1 <= parsed_h <= 11:
-            parsed_h += 12
+        parsed_h, parsed_m, _, _ = raw_hour_matches[0]
+        parsed_h = _apply_local_meridiem(parsed_h, 0, raw_hour_matches)
         start_h = parsed_h
         start_m = parsed_m
         if end_h is None and len(raw_hour_matches) >= 2:
-            eh, em = raw_hour_matches[1]
-            if has_pm_hint and 1 <= eh <= 11:
-                eh += 12
+            eh, em, _, _ = raw_hour_matches[1]
+            eh = _apply_local_meridiem(eh, 1, raw_hour_matches)
             if (eh, em) > (start_h, start_m):
                 end_h = eh
                 end_m = em
     elif start_h is not None and raw_hour_matches:
         matched_start_idx: int | None = None
-        for idx_m, (ph, pm) in enumerate(raw_hour_matches):
+        for idx_m, (ph, pm, _, _) in enumerate(raw_hour_matches):
             if ph == start_h or (1 <= ph <= 11 and ph + 12 == start_h):
                 start_m = pm
                 matched_start_idx = idx_m
                 break
         if end_h is not None:
-            for idx_m, (ph, pm) in enumerate(raw_hour_matches):
+            for idx_m, (ph, pm, _, _) in enumerate(raw_hour_matches):
                 if matched_start_idx is not None and idx_m <= matched_start_idx:
                     continue
                 if ph == end_h or (1 <= ph <= 11 and ph + 12 == end_h):
@@ -296,6 +317,11 @@ async def enrich_services_with_live_availability(
     except TimeoutError:
         raw_results = [TimeoutError("availability batch timed out")] * len(targets)
 
+    # Never swallow run cancellation or deadline errors as upstream availability fallbacks.
+    for res in raw_results:
+        if isinstance(res, (asyncio.CancelledError, RunCancelledError)):
+            raise res
+
     items_mut = [dict(item) for item in result.items]
     checked_indices = {idx for idx, _ in targets}
     for idx, entry in enumerate(items_mut):
@@ -415,14 +441,43 @@ async def enrich_services_with_live_availability(
         METRICS.inc("availability_fallback_count", fallback_count)
 
     prev = ctx.deps.availability_summary or {}
+    merged_any = bool(prev.get("any_available", False)) or any_available
+
+    def _summary_rank(
+        avail_flag: bool,
+        reason_val: str | None,
+        suggestions_val: list[dict[str, str]],
+    ) -> int:
+        if avail_flag:
+            return 4
+        if reason_val and reason_val != "OUT_OF_COVERAGE" and suggestions_val:
+            return 3
+        if reason_val and reason_val != "OUT_OF_COVERAGE":
+            return 2
+        if reason_val:
+            return 1
+        return 0
+
+    prev_reason = prev.get("reason")
+    prev_bounds = prev.get("operating_bounds")
+    prev_suggestions = prev.get("suggested_windows") or []
+    use_new = _summary_rank(
+        any_available, rep_reason, rep_suggestions
+    ) >= _summary_rank(
+        bool(prev.get("any_available", False)), prev_reason, prev_suggestions
+    )
     ctx.deps.availability_summary = {
         "checked_count": int(prev.get("checked_count", 0)) + checked_count,
         "verified_count": int(prev.get("verified_count", 0)) + verified_count,
         "fallback_count": int(prev.get("fallback_count", 0)) + fallback_count,
-        "any_available": bool(prev.get("any_available", False)) or any_available,
-        "reason": rep_reason or prev.get("reason"),
-        "operating_bounds": rep_bounds or prev.get("operating_bounds"),
-        "suggested_windows": rep_suggestions or prev.get("suggested_windows", []),
+        "any_available": merged_any,
+        "reason": rep_reason if use_new else prev_reason,
+        "operating_bounds": (rep_bounds or prev_bounds)
+        if use_new
+        else (prev_bounds or rep_bounds),
+        "suggested_windows": (rep_suggestions or prev_suggestions)
+        if use_new
+        else (prev_suggestions or rep_suggestions),
         "requested_label": query_win.label,
         "date": query_win.date_iso,
     }

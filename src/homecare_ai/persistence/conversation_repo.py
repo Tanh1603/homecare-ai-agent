@@ -195,6 +195,7 @@ class ConversationRepo:
             ]
 
             if turn_ids:
+                turns_by_id = {t.id: t for t in turns}
                 res_q = select(QuotaReservationRow).where(
                     QuotaReservationRow.run_id.in_(turn_ids),
                     QuotaReservationRow.status == "RESERVED",
@@ -203,12 +204,19 @@ class ConversationRepo:
                     res_q = res_q.with_for_update()
                 reserved_rows = list(session.scalars(res_q).all())
                 for reservation in reserved_rows:
+                    turn = turns_by_id.get(reservation.run_id)
+                    was_never_started = turn is not None and turn.started_at is None
+                    turn_usage = (
+                        turn.usage
+                        if turn is not None and isinstance(turn.usage, dict)
+                        else {}
+                    )
                     _settle_locked_reservation(
                         session,
                         reservation=reservation,
-                        usage={},
-                        usage_status="KNOWN",
-                        released=True,
+                        usage=turn_usage,
+                        usage_status="KNOWN" if was_never_started else "ESTIMATED",
+                        released=was_never_started,
                         now=now,
                     )
                 session.execute(

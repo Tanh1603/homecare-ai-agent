@@ -154,17 +154,10 @@ _STATIC_SAFETY_MESSAGES: dict[SafetyHazard, str] = {
     ),
 }
 
-_HAZARD_REQUIRED_MARKERS: dict[SafetyHazard, tuple[str, ...]] = {
-    SafetyHazard.GAS_LEAK: ("quạt hút mùi", "van gas", "khóa gas", "nguồn lửa"),
-    SafetyHazard.ELECTRICAL_FIRE: (
-        "cầu dao",
-        "ngắt nguồn điện",
-        "ngắt điện",
-        "không chạm",
-    ),
-    SafetyHazard.WATER_FLOOD: ("van cấp nước", "khóa nước", "ngắt nguồn điện"),
-    SafetyHazard.OTHER: ("ngừng sử dụng", "an toàn", "kỹ thuật viên"),
-}
+_GENERIC_ELECTRICAL_ESCALATION_TEXT = (
+    "Nếu có khói, mùi khét hoặc dấu hiệu điện nguy hiểm, hãy tránh tiếp xúc thiết bị "
+    "và liên hệ kỹ thuật viên; ngắt nguồn chỉ khi có thể làm an toàn."
+)
 
 
 def safety_warning_for_hazard(hazard: SafetyHazard) -> str:
@@ -175,17 +168,17 @@ def safety_warning_for_hazard(hazard: SafetyHazard) -> str:
 
 
 def enforce_hazard_reply_text(text: str, hazard: SafetyHazard) -> str:
-    """Guarantee critical safety directives appear in the final reply when hazard_priority=True."""
+    """Guarantee the exact deterministic safety warning appears without contradictory instructions."""
     warning = safety_warning_for_hazard(hazard)
-    lower = text.casefold()
-    if hazard == SafetyHazard.GAS_LEAK:
-        if "quạt hút mùi" in lower and ("van gas" in lower or "khóa gas" in lower):
-            return text
-        return f"{warning}\n\n{text}".strip()
-    markers = _HAZARD_REQUIRED_MARKERS.get(hazard, ())
-    if any(m in lower for m in markers):
-        return text
-    return f"{warning}\n\n{text}".strip()
+    cleaned = text.strip()
+    # Prevent generic electrical "ngắt nguồn" boilerplate from contradicting gas-leak / water-flood warnings.
+    if hazard in {SafetyHazard.GAS_LEAK, SafetyHazard.WATER_FLOOD}:
+        cleaned = cleaned.replace(_GENERIC_ELECTRICAL_ESCALATION_TEXT, "").strip()
+    if warning in cleaned:
+        return cleaned
+    if not cleaned:
+        return warning
+    return f"{warning}\n\n{cleaned}"
 
 
 SAFE_FALLBACK_RETRY_REPLY = (

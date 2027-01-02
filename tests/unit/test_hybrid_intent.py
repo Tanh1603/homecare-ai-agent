@@ -39,7 +39,7 @@ from homecare_ai.policy.guard import (
     evaluate_preflight_policy,
 )
 from homecare_ai.tools.evidence import ReadResult
-from homecare_ai.tools.references import ReferenceRegistry
+from homecare_ai.tools.references import ReferenceRegistry, ResourceType
 from homecare_ai.workflows.intent_classifier import (
     IntentClassificationOutcome,
     classify_intent,
@@ -1612,3 +1612,91 @@ async def test_positive_availability_confirmation_prepended_when_llm_omits_it() 
         assert turn.failed is False
         assert "hiện còn kỹ thuật viên phục vụ" in turn.reply.text.lower()
         assert "08:00–18:00" in turn.reply.text
+
+
+def test_enforce_hazard_reply_never_bypassed_by_unsafe_keywords_or_conflicting_electrical_copy() -> (
+    None
+):
+    from homecare_ai.agents.outputs import _SAFETY_ESCALATION_TEXT
+    from homecare_ai.workflows.router import enforce_hazard_reply_text
+
+    # Unsafe LLM text containing "quạt hút mùi" and "van gas" without negation MUST still prepend static warning
+    unsafe_gas = "Bạn có thể bật quạt hút mùi và kiểm tra van gas xem có rò không."
+    enforced_gas = enforce_hazard_reply_text(unsafe_gas, SafetyHazard.GAS_LEAK)
+    assert enforced_gas.startswith(
+        "Cảnh báo an toàn rò rỉ gas: TUYỆT ĐỐI KHÔNG bật quạt hút mùi"
+    )
+
+    # Generic electrical "ngắt nguồn" boilerplate from render_reply MUST be stripped on GAS_LEAK
+    rendered_gas = f"{_SAFETY_ESCALATION_TEXT}\n\nRời khỏi khu vực bếp ngay."
+    cleaned_gas = enforce_hazard_reply_text(rendered_gas, SafetyHazard.GAS_LEAK)
+    assert "ngắt nguồn chỉ khi có thể làm an toàn" not in cleaned_gas
+    assert "TUYỆT ĐỐI KHÔNG bật quạt hút mùi" in cleaned_gas
+
+
+def test_resolve_availability_query_mixed_am_pm_range_preserves_am_start() -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from homecare_ai.capabilities.services import resolve_availability_query
+
+    vn = ZoneInfo("Asia/Ho_Chi_Minh")
+    now = datetime(2027, 1, 2, 9, 0, tzinfo=vn)
+    q = resolve_availability_query(None, "10h sáng đến 2h chiều mai", now=now)
+    assert q is not None
+    assert q.date_iso == "2027-01-03"
+    assert q.starts_at == "2027-01-03T10:00:00+07:00"
+    assert q.ends_at == "2027-01-03T14:00:00+07:00"
+
+
+@pytest.mark.asyncio
+async def test_enrich_availability_propagates_run_cancelled_error() -> None:
+    from homecare_ai.cancellation import CancellationToken, RunCancelledError
+    from homecare_ai.capabilities.services import enrich_services_with_live_availability
+
+    svc_id = uuid4()
+    prov_id = uuid4()
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        raise AssertionError("HTTP must not be called when token is already cancelled")
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(_handler)
+    ) as http:
+        transport = HomeCareClient(http)
+        token = CancellationToken(
+            run_id=uuid4(), worker_id="test-worker", lease_epoch=1
+        )
+        token.trigger("cancelled")
+        transport.bind_execution_context(cancel_token=token)
+        deps = HomeCareContext(
+            clients=HomeCareClients(transport),
+            refs=ReferenceRegistry(actor_id="cust-cancel"),
+            confirmed_area=ConfirmedArea(province_code="79", ward_code="26734"),
+            turn_time_request=TimeRequest(raw_text="9h sáng mai", start_hour_24h=9),
+        )
+        svc_ref = deps.refs.issue(ResourceType.OFFERING, svc_id)
+        prov_ref = deps.refs.issue(ResourceType.PROVIDER, prov_id)
+        base_res = ReadResult(
+            ReadStatus.OK,
+            "eligible_services",
+            items=(
+                {
+                    "ref": svc_ref,
+                    "providerRef": prov_ref,
+                    "name": "Vệ sinh máy lạnh",
+                    "coverageMatched": True,
+                },
+            ),
+        )
+
+        class _FakeCtx:
+            def __init__(self, d: HomeCareContext) -> None:
+                self.deps = d
+
+        with pytest.raises(RunCancelledError):
+            await enrich_services_with_live_availability(
+                _FakeCtx(deps),  # type: ignore[arg-type]
+                base_res,
+                requested_time="9h sáng mai",
+            )

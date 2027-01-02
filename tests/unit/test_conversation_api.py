@@ -1076,6 +1076,40 @@ async def test_delete_busy_conversation_releases_active_quota_and_returns_run_id
         assert quota_after is not None
         assert quota_after.active_runs == 0
         assert quota_after.reserved_tokens == 0
+        assert quota_after.actual_tokens == 0
         remaining_res = db.query(QuotaReservationRow).all()
         assert remaining_res == []
+
+    # Deleting a RUNNING turn (started_at != None) MUST charge estimated tokens (no quota bypass)
+    conv_running = store.create(owner)
+    running_input = TurnInput(
+        message_id=uuid4(),
+        expected_version=0,
+        message="Chẩn đoán lỗi máy giặt",
+    )
+    st_r, turn_r = store.enqueue_run(
+        owner,
+        UUID(conv_running.id),
+        running_input,
+        {},
+        daily_token_limit=300_000,
+        max_concurrent_runs=2,
+    )
+    assert st_r.value == "CLAIMED"
+    assert turn_r is not None
+    claimed = store.claim_run(UUID(turn_r.id), worker_id="worker-1", lease_seconds=60)
+    assert claimed is not None
+
+    del_running, active_running = store.delete_conversation_with_active_runs(
+        owner, UUID(conv_running.id)
+    )
+    assert del_running is True
+    assert active_running == [UUID(turn_r.id)]
+
+    with sessions() as db:
+        quota_post_running = db.get(UserQuotaRow, owner)
+        assert quota_post_running is not None
+        assert quota_post_running.active_runs == 0
+        assert quota_post_running.reserved_tokens == 0
+        assert quota_post_running.actual_tokens > 0
     engine.dispose()

@@ -42,6 +42,7 @@ from homecare_ai.agents.outputs import (
     WorkerResult,
     render_reply,
 )
+from homecare_ai.cancellation import RunCancelledError
 from homecare_ai.config import Settings
 from homecare_ai.context.budget import (
     IMAGE_HISTORY_PLACEHOLDER as _IMAGE_HISTORY_PLACEHOLDER,
@@ -760,6 +761,8 @@ async def run_turn(
                 and dev_res.data is not None
                 and bool(dev_res.data.items)
             )
+        except RunCancelledError:
+            raise
         except Exception:  # noqa: BLE001
             has_saved_devices = None
 
@@ -941,10 +944,7 @@ async def run_turn(
                     presentation_intent=reply.presentation_intent,
                 )
             avail_summary = reads.availability_summary
-            if avail_summary is not None and reply.kind not in {
-                "abstention",
-                "safety_escalation",
-            }:
+            if avail_summary is not None and reply.kind == "answer":
                 if not avail_summary.get("any_available", False):
                     notice = format_availability_disclosure(
                         avail_summary,
@@ -993,10 +993,7 @@ async def run_turn(
                             requested_fields=reply.requested_fields,
                             presentation_intent=reply.presentation_intent,
                         )
-            elif dispatch.off_hours_label and reply.kind not in {
-                "abstention",
-                "safety_escalation",
-            }:
+            elif dispatch.off_hours_label and reply.kind == "answer":
                 notice = off_hours_disclosure(
                     dispatch.off_hours_label,
                     open_hour=dispatch.time_eval.open_hour,
