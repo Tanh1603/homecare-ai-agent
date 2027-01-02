@@ -198,11 +198,21 @@ async def update_conversation(
 
 @router.delete("/conversations/{conversation_id}")
 async def delete_conversation(
-    conversation_id: UUID, actor: ActorDep, service: ServiceDep
+    conversation_id: UUID,
+    request: Request,
+    actor: ActorDep,
+    service: ServiceDep,
 ) -> Response:
-    deleted = await service.delete_conversation(actor.subject, conversation_id)
+    deleted, active_run_ids = await service.delete_conversation_with_active_runs(
+        actor.subject, conversation_id
+    )
     if not deleted:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found")
+    if active_run_ids:
+        run_events = getattr(request.app.state, "run_events", None)
+        redis_client = getattr(run_events, "_redis", None)
+        for run_id in active_run_ids:
+            await publish_cancel_signal(redis_client, run_id)
     return envelope_response(
         status.HTTP_200_OK, "Conversation deleted", {"deleted": True}
     )

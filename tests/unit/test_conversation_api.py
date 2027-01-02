@@ -1023,3 +1023,59 @@ def test_multiturn_selection_reuses_persisted_refs_and_rejects_unknown_ref(
             headers=_gw_headers(token),
         )
         assert reauth.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_delete_busy_conversation_releases_active_quota_and_returns_run_ids(
+    tmp_path: Path,
+) -> None:
+    """Deleting a conversation with a QUEUED/RUNNING turn must settle active_runs back to 0."""
+    from homecare_ai.conversation.repository import (
+        ConversationStore,
+        QuotaReservationRow,
+        UserQuotaRow,
+    )
+    from homecare_ai.database import create_session_factory
+
+    settings = _test_settings(tmp_path)
+    engine, sessions = create_session_factory(settings)
+    Base.metadata.create_all(engine)
+    store = ConversationStore(sessions)
+    owner = "customer-delete-busy"
+    conv = store.create(owner)
+    turn_input = TurnInput(
+        message_id=uuid4(),
+        expected_version=0,
+        message="Kiểm tra máy lạnh giúp tôi",
+    )
+    claim_status, turn_row = store.enqueue_run(
+        owner,
+        UUID(conv.id),
+        turn_input,
+        {},
+        daily_token_limit=300_000,
+        max_concurrent_runs=2,
+    )
+    assert claim_status.value == "CLAIMED"
+    assert turn_row is not None
+
+    with sessions() as db:
+        quota_before = db.get(UserQuotaRow, owner)
+        assert quota_before is not None
+        assert quota_before.active_runs == 1
+        assert quota_before.reserved_tokens > 0
+
+    deleted, active_runs = store.delete_conversation_with_active_runs(
+        owner, UUID(conv.id)
+    )
+    assert deleted is True
+    assert active_runs == [UUID(turn_row.id)]
+
+    with sessions() as db:
+        quota_after = db.get(UserQuotaRow, owner)
+        assert quota_after is not None
+        assert quota_after.active_runs == 0
+        assert quota_after.reserved_tokens == 0
+        remaining_res = db.query(QuotaReservationRow).all()
+        assert remaining_res == []
+    engine.dispose()
