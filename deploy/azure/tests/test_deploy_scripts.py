@@ -304,8 +304,17 @@ def test_bash_scripts_execution() -> None:
         print("PASS: homecare-ai-agent bash functional tests")
 
 
+def test_dockerfile_keep_alive_exceeds_gateway_pool_idle():
+    dockerfile = (AI_AZURE_DIR.parent.parent / "Dockerfile").read_text(encoding="utf-8")
+    m = re.search(r'"--timeout-keep-alive"\s*,\s*"(\d+)"', dockerfile)
+    assert m is not None, "Dockerfile must set Uvicorn --timeout-keep-alive explicitly"
+    assert int(m.group(1)) >= 60, f"Uvicorn keep-alive ({m.group(1)}s) must exceed Gateway idle pool timeout"
+    print("PASS: Dockerfile Uvicorn keep-alive timeout test")
+
+
 if __name__ == "__main__":
     test_remote_exit_parser()
     test_workflow_yaml_and_guards()
+    test_dockerfile_keep_alive_exceeds_gateway_pool_idle()
     test_bash_scripts_execution()
     print("\nALL HOMECARE-AI-AGENT DEPLOY SCRIPT & WORKFLOW TESTS PASSED.")
