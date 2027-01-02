@@ -302,10 +302,12 @@ def test_group4_followup_history_strips_binary_and_skips_redundant_clarification
     assert "rawbytes" not in formatted
     assert "has_image=false" in formatted
 
-    # If SessionSnapshot already has ConfirmedArea and saved devices, do NOT ask again!
+    # If SessionSnapshot already has ConfirmedArea and saved devices satisfy device_id/model,
+    # do NOT ask redundantly; however, generic missing "device" with device_type=None MUST still clarify.
     redundant = IntentResult(
         primary_intent=IntentName.SERVICE_DISCOVERY,
-        missing_information=["address", "device"],
+        entities=IntentEntities(device_type="máy lạnh"),
+        missing_information=["address", "device_id"],
         needs_clarification=True,
     )
     dispatched = dispatch_intent(
@@ -318,6 +320,23 @@ def test_group4_followup_history_strips_binary_and_skips_redundant_clarification
     )
     assert dispatched.action == "dispatch"
     assert dispatched.branch == "discovery"
+
+    ambiguous_device = IntentResult(
+        primary_intent=IntentName.SERVICE_DISCOVERY,
+        missing_information=["address", "device"],
+        needs_clarification=True,
+    )
+    clarified = dispatch_intent(
+        ambiguous_device,
+        snapshot=SessionSnapshot(
+            owner_id="u1",
+            confirmed_area=ConfirmedArea(province_code="79", ward_code="26734"),
+        ),
+        has_saved_devices=True,
+    )
+    assert clarified.action == "clarification"
+    assert "device" in clarified.requested_fields
+    assert "saved_address" not in clarified.requested_fields
 
 
 # Group 5: Separation of urgency vs safety_hazard (and neutral "vệ sinh bếp gas")
@@ -732,20 +751,6 @@ async def test_availability_backend_available_true_sets_slot_verified_true_witho
                     ],
                 },
             )
-        if request.url.path == "/api/v1/service-categories":
-            return httpx.Response(
-                200,
-                json={
-                    "success": True,
-                    "data": [
-                        {
-                            "code": "WATER_PURIFIER_SERVICE",
-                            "name": "Bảo dưỡng máy lọc nước",
-                            "active": True,
-                        }
-                    ],
-                },
-            )
         raise AssertionError(f"Unexpected path: {request.url.path}")
 
     async with httpx.AsyncClient(
@@ -1142,3 +1147,468 @@ async def test_availability_backend_timeout_or_5xx_falls_back_safely_with_slot_v
         service_cards = [b for b in blocks if b.get("type") == "service_card"]
         assert len(service_cards) == 1
         assert service_cards[0]["slot_verified"] is False
+
+
+# Code-Review Regression Tests (PR #21)
+def test_resolve_availability_query_preserves_minutes_unaccented_vn_and_past_guard() -> (
+    None
+):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from homecare_ai.capabilities.services import resolve_availability_query
+
+    vn = ZoneInfo("Asia/Ho_Chi_Minh")
+    now = datetime(2027, 1, 2, 14, 0, tzinfo=vn)
+
+    # Preserves :30 even when Layer 2 populated start_hour_24h=8
+    q_half = resolve_availability_query(
+        TimeRequest(raw_text="8h30 sáng mai", start_hour_24h=8),
+        now=now,
+    )
+    assert q_half is not None
+    assert q_half.date_iso == "2027-01-03"
+    assert q_half.starts_at == "2027-01-03T08:30:00+07:00"
+
+    # Preserves PM 12h->24h minute match ("2h30 chiều mai" with start_hour_24h=14)
+    q_pm = resolve_availability_query(
+        TimeRequest(raw_text="2h30 chiều mai", start_hour_24h=14),
+        now=now,
+    )
+    assert q_pm is not None
+    assert q_pm.starts_at == "2027-01-03T14:30:00+07:00"
+
+    # Unaccented Vietnamese ("8 gio 30 ngay mai" and "3h chieu ngay mot")
+    q_unacc = resolve_availability_query(None, "8 gio 30 ngay mai", now=now)
+    assert q_unacc is not None
+    assert q_unacc.date_iso == "2027-01-03"
+    assert q_unacc.starts_at == "2027-01-03T08:30:00+07:00"
+
+    q_mot = resolve_availability_query(None, "3h30 chieu ngay mot", now=now)
+    assert q_mot is not None
+    assert q_mot.date_iso == "2027-01-04"
+    assert q_mot.starts_at == "2027-01-04T15:30:00+07:00"
+
+    # Substring false positives MUST NOT trigger date parsing ("email", "mot chut", "cai nay")
+    assert (
+        resolve_availability_query(None, "gui email mot chut cai nay", now=now) is None
+    )
+
+    # Explicit past same-day timestamp returns None instead of sending 400 to backend
+    q_past_today = resolve_availability_query(
+        TimeRequest(raw_text="8h sáng hôm nay", start_hour_24h=8),
+        now=now,
+    )
+    assert q_past_today is None
+
+
+@pytest.mark.asyncio
+async def test_specialist_delegation_enforces_layer3_tool_allowlist() -> None:
+    """Discovery workflow delegating to service_lifecycle_agent MUST hide account tools."""
+    specialist_seen_tools: list[str] = []
+    call_idx = 0
+
+    def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_idx
+        call_idx += 1
+        tool_names = [td.name for td in info.function_tools]
+        if call_idx == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "delegate_service_lifecycle",
+                        {"question": "Tìm gói vệ sinh máy lạnh"},
+                        tool_call_id="call-del",
+                    )
+                ]
+            )
+        if call_idx == 2:
+            specialist_seen_tools.extend(tool_names)
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "final_result",
+                        {
+                            "status": "empty",
+                            "summary_vi": "Chưa có dịch vụ phù hợp.",
+                        },
+                        tool_call_id="call-worker-done",
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "final_result",
+                    {
+                        "kind": "answer",
+                        "subject_scope": "public",
+                        "evidence_refs": [],
+                        "customer_note_vi": "Hiện chưa có gói dịch vụ phù hợp.",
+                    },
+                    tool_call_id="call-final",
+                )
+            ]
+        )
+
+    async def _classifier(*_args: Any, **_kwargs: Any) -> IntentClassificationOutcome:
+        return IntentClassificationOutcome(
+            intent=IntentResult(primary_intent=IntentName.SERVICE_DISCOVERY)
+        )
+
+    async def _http(req: httpx.Request) -> httpx.Response:
+        if "service-categories" in str(req.url):
+            return httpx.Response(200, json={"success": True, "data": []})
+        return httpx.Response(200, json={"success": True, "data": {"items": []}})
+
+    async with httpx.AsyncClient(
+        base_url="https://gateway.test", transport=httpx.MockTransport(_http)
+    ) as http:
+        deps = HomeCareContext(
+            HomeCareClients(HomeCareClient(http)),
+            ReferenceRegistry("cust-specialist-allowlist"),
+        )
+        turn = await run_turn(
+            _settings(),
+            FunctionModel(_model),
+            deps,
+            "Tìm dịch vụ vệ sinh máy lạnh",
+            [],
+            intent_classifier=_classifier,
+        )
+        assert turn.failed is False
+        assert "search_services" in specialist_seen_tools
+        assert "list_my_orders" not in specialist_seen_tools
+        assert "list_bookings" not in specialist_seen_tools
+        assert "get_payment_summary" not in specialist_seen_tools
+
+
+@pytest.mark.asyncio
+async def test_hazard_priority_enforces_safety_escalation_even_if_llm_outputs_answer() -> (
+    None
+):
+    def _benign_llm(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "final_result",
+                    {
+                        "kind": "answer",
+                        "subject_scope": "public",
+                        "evidence_refs": [],
+                        "customer_note_vi": "Bạn nên kiểm tra lại bếp gas nhé.",
+                    },
+                    tool_call_id="call-benign",
+                )
+            ]
+        )
+
+    async def _classifier(*_args: Any, **_kwargs: Any) -> IntentClassificationOutcome:
+        return IntentClassificationOutcome(
+            intent=IntentResult(
+                primary_intent=IntentName.DIAGNOSIS,
+                safety_hazard=SafetyHazard.GAS_LEAK,
+                urgency=UrgencyLevel.EMERGENCY,
+            )
+        )
+
+    async def _http(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"success": True, "data": []})
+
+    async with httpx.AsyncClient(
+        base_url="https://gateway.test", transport=httpx.MockTransport(_http)
+    ) as http:
+        deps = HomeCareContext(
+            HomeCareClients(HomeCareClient(http)),
+            ReferenceRegistry("cust-hazard"),
+        )
+        turn = await run_turn(
+            _settings(),
+            FunctionModel(_benign_llm),
+            deps,
+            "Bếp gas nhà tôi có mùi gas nồng nặc",
+            [],
+            intent_classifier=_classifier,
+        )
+        assert turn.failed is False
+        assert turn.reply.kind == "safety_escalation"
+        assert "TUYỆT ĐỐI KHÔNG bật quạt hút mùi" in turn.reply.text
+
+
+@pytest.mark.asyncio
+async def test_date_only_lookahead_next_day_marks_slot_verified_false_and_no_retries_on_503() -> (
+    None
+):
+    """Date-only availability with only next-day lookahead must NOT mark slotVerified=True,
+    and availability 503 must run max_retries=0 (single HTTP attempt)."""
+    svc1 = uuid4()
+    svc2 = uuid4()
+    prov1 = uuid4()
+    avail_calls = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal avail_calls
+        if request.url.path == "/api/v1/services":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "items": [
+                            {
+                                "id": str(svc1),
+                                "providerId": str(prov1),
+                                "providerName": "Đơn vị 1",
+                                "name": "Vệ sinh máy lạnh 1",
+                                "category": "AC_CLEANING_MAINTENANCE",
+                                "priceType": "FIXED",
+                                "basePrice": 200000,
+                                "estimatedDurationMinutes": 60,
+                                "active": True,
+                                "publicationStatus": "PUBLISHED",
+                                "priceVersion": 1,
+                            },
+                            {
+                                "id": str(svc2),
+                                "providerId": str(prov1),
+                                "providerName": "Đơn vị 2",
+                                "name": "Vệ sinh máy lạnh 2",
+                                "category": "AC_CLEANING_MAINTENANCE",
+                                "priceType": "FIXED",
+                                "basePrice": 220000,
+                                "estimatedDurationMinutes": 60,
+                                "active": True,
+                                "publicationStatus": "PUBLISHED",
+                                "priceVersion": 1,
+                            },
+                        ],
+                        "pagination": {
+                            "page": 1,
+                            "size": 20,
+                            "totalItems": 2,
+                            "totalPages": 1,
+                        },
+                    },
+                },
+            )
+        if request.url.path == f"/api/v1/services/{svc1}/availability":
+            avail_calls += 1
+            # Date-only query for 2027-01-03 returns only next-day 2027-01-04 lookahead!
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "serviceId": str(svc1),
+                        "providerId": str(prov1),
+                        "timezone": "Asia/Ho_Chi_Minh",
+                        "date": "2027-01-03",
+                        "coverageMatched": True,
+                        "durationMinutes": 60,
+                        "operatingBounds": {
+                            "earliestStart": "08:00",
+                            "latestEnd": "18:00",
+                        },
+                        "requestedWindow": None,
+                        "suggestedWindows": [
+                            {
+                                "startsAt": "2027-01-04T08:30:00+07:00",
+                                "endsAt": "2027-01-04T11:30:00+07:00",
+                            }
+                        ],
+                    },
+                },
+            )
+        if request.url.path == f"/api/v1/services/{svc2}/availability":
+            avail_calls += 1
+            return httpx.Response(503, json={"success": False})
+        if request.url.path == "/api/v1/service-categories":
+            return httpx.Response(200, json={"success": True, "data": []})
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(_handler)
+    ) as http:
+        deps = HomeCareContext(
+            clients=HomeCareClients(HomeCareClient(http)),
+            refs=ReferenceRegistry(actor_id="cust-lookahead"),
+            confirmed_area=None,
+        )
+
+        async def _intent_fn(*_a: Any, **_kw: Any) -> IntentClassificationOutcome:
+            return IntentClassificationOutcome(
+                intent=IntentResult(
+                    primary_intent=IntentName.SERVICE_DISCOVERY,
+                    entities=IntentEntities(
+                        device_type="máy lạnh",
+                        time_request=TimeRequest(raw_text="ngày mai"),
+                    ),
+                )
+            )
+
+        step = 0
+
+        def _primary(_m: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            "search_services",
+                            {"query": "vệ sinh máy lạnh"},
+                        )
+                    ]
+                )
+            ev_ref = next(iter(deps.evidence.keys()))
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "final_result",
+                        ReplyPlan(
+                            kind="answer",
+                            customer_note_vi="Dưới đây là các gói dịch vụ tìm thấy.",
+                            evidence_refs=[ev_ref],
+                        ).model_dump(mode="json"),
+                    )
+                ]
+            )
+
+        turn = await run_turn(
+            _settings(),
+            FunctionModel(_primary),
+            deps,
+            "Có thợ vệ sinh máy lạnh ngày mai không?",
+            [],
+            intent_classifier=_intent_fn,
+        )
+        assert turn.failed is False
+        # svc1 (200) + svc2 (503 with max_retries=0) == exactly 2 availability HTTP calls!
+        assert avail_calls == 2
+        ev_items = [item for rec in deps.evidence.values() for item in rec.items]
+        assert ev_items[0]["slotVerified"] is False
+        assert ev_items[0]["availabilityReason"] == "NO_AVAILABLE_TECHNICIAN"
+        assert ev_items[1]["slotVerified"] is False
+        assert "hết kỹ thuật viên" in turn.reply.text.lower()
+
+
+@pytest.mark.asyncio
+async def test_positive_availability_confirmation_prepended_when_llm_omits_it() -> None:
+    svc_id = uuid4()
+    prov_id = uuid4()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/services/eligible":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": [
+                        {
+                            "id": str(svc_id),
+                            "providerId": str(prov_id),
+                            "providerName": "Điện Lạnh Gia Đình",
+                            "name": "Vệ sinh máy lạnh",
+                            "category": "AC_CLEANING_MAINTENANCE",
+                            "priceType": "FIXED",
+                            "basePrice": 200000,
+                            "estimatedDurationMinutes": 60,
+                            "active": True,
+                            "publicationStatus": "PUBLISHED",
+                            "priceVersion": 1,
+                        }
+                    ],
+                },
+            )
+        if request.url.path == f"/api/v1/services/{svc_id}/availability":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "serviceId": str(svc_id),
+                        "providerId": str(prov_id),
+                        "timezone": "Asia/Ho_Chi_Minh",
+                        "date": "2027-01-03",
+                        "coverageMatched": True,
+                        "durationMinutes": 60,
+                        "operatingBounds": {
+                            "earliestStart": "08:00",
+                            "latestEnd": "18:00",
+                        },
+                        "requestedWindow": {
+                            "startsAt": "2027-01-03T09:00:00+07:00",
+                            "endsAt": "2027-01-03T10:00:00+07:00",
+                            "available": True,
+                            "reason": "AVAILABLE",
+                        },
+                        "suggestedWindows": [],
+                    },
+                },
+            )
+        if request.url.path == "/api/v1/service-categories":
+            return httpx.Response(200, json={"success": True, "data": []})
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(_handler)
+    ) as http:
+        deps = HomeCareContext(
+            clients=HomeCareClients(HomeCareClient(http)),
+            refs=ReferenceRegistry(actor_id="cust-pos-confirm"),
+            confirmed_area=ConfirmedArea(province_code="79", ward_code="26734"),
+            active_category_codes=frozenset({"AC_CLEANING_MAINTENANCE"}),
+        )
+
+        async def _intent_fn(*_a: Any, **_kw: Any) -> IntentClassificationOutcome:
+            return IntentClassificationOutcome(
+                intent=IntentResult(
+                    primary_intent=IntentName.SERVICE_DISCOVERY,
+                    entities=IntentEntities(
+                        device_type="máy lạnh",
+                        time_request=TimeRequest(
+                            raw_text="9h sáng mai", start_hour_24h=9
+                        ),
+                    ),
+                )
+            )
+
+        step = 0
+
+        def _primary(_m: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            "find_eligible_providers",
+                            {"category": "AC_CLEANING_MAINTENANCE"},
+                        )
+                    ]
+                )
+            ev_ref = next(iter(deps.evidence.keys()))
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "final_result",
+                        ReplyPlan(
+                            kind="answer",
+                            customer_note_vi="Dưới đây là gói vệ sinh máy lạnh phù hợp.",
+                            evidence_refs=[ev_ref],
+                        ).model_dump(mode="json"),
+                    )
+                ]
+            )
+
+        turn = await run_turn(
+            _settings(),
+            FunctionModel(_primary),
+            deps,
+            "Có thợ vệ sinh máy lạnh lúc 9h sáng mai không?",
+            [],
+            intent_classifier=_intent_fn,
+        )
+        assert turn.failed is False
+        assert "hiện còn kỹ thuật viên phục vụ" in turn.reply.text.lower()
+        assert "08:00–18:00" in turn.reply.text

@@ -85,12 +85,15 @@ from homecare_ai.workflows.intent_classifier import (
     IntentClassificationOutcome,
     classify_intent,
 )
+from homecare_ai.workflows.intent_schema import SafetyHazard
 from homecare_ai.workflows.maintenance import (
     MAINTENANCE_PROMPT as MAINTENANCE_PLANNING_SPECIALIST,
 )
 from homecare_ai.workflows.router import (
     DispatchDecision,
     dispatch_intent,
+    enforce_hazard_reply_text,
+    format_availability_confirmation,
     format_availability_disclosure,
     off_hours_disclosure,
 )
@@ -336,6 +339,17 @@ def normalize_reply_plan(output: ReplyPlan, evidence: Mapping[str, Any]) -> Repl
     return output.model_copy(update=updates) if updates else output
 
 
+class _AllowlistFunctionToolset(FunctionToolset[HomeCareContext]):
+    """FunctionToolset preserving id/isinstance while enforcing Layer 3 allowed_tools."""
+
+    async def get_tools(self, ctx: RunContext[HomeCareContext]) -> dict[str, Any]:
+        tools = await super().get_tools(ctx)
+        allow = ctx.deps.allowed_tools
+        if allow is None:
+            return tools
+        return {name: tool for name, tool in tools.items() if name in allow}
+
+
 def build_specialist(
     s: Settings,
     model: Model,
@@ -347,7 +361,17 @@ def build_specialist(
         raise ValueError(f"Unsupported specialist role: {role}")
     name, toolset_key, instructions = _SPECIALIST_SPECS[role]
     registrations = toolsets or build_toolsets()
-    worker_tools = [registrations[toolset_key]] if toolset_key is not None else []
+    if toolset_key is not None:
+        raw_ts = registrations[toolset_key]
+        worker_tools: list[FunctionToolset[HomeCareContext]] = [
+            _AllowlistFunctionToolset(
+                list(raw_ts.tools.values()),
+                id=raw_ts.id,
+                sequential=True,
+            )
+        ]
+    else:
+        worker_tools = []
     specialist = Agent(
         model,
         name=name,
@@ -383,17 +407,6 @@ def build_specialist(
         return output
 
     return specialist
-
-
-class _AllowlistFunctionToolset(FunctionToolset[HomeCareContext]):
-    """FunctionToolset preserving id/isinstance while enforcing Layer 3 allowed_tools."""
-
-    async def get_tools(self, ctx: RunContext[HomeCareContext]) -> dict[str, Any]:
-        tools = await super().get_tools(ctx)
-        allow = ctx.deps.allowed_tools
-        if allow is None:
-            return tools
-        return {name: tool for name, tool in tools.items() if name in allow}
 
 
 def _tool_is_allowed(
@@ -736,15 +749,7 @@ async def run_turn(
         and outcome.intent.needs_clarification
         and not resolved_images
         and any(
-            k
-            in {
-                "device",
-                "device_id",
-                "appliance",
-                "device_type",
-                "device_model",
-                "model",
-            }
+            k in {"device_id", "device_model", "model"}
             for k in outcome.intent.missing_information
         )
     ):
@@ -927,6 +932,14 @@ async def run_turn(
                 reads.evidence.clear()
             reply = render_reply(result.output, reads.evidence)
             plan = result.output
+            if dispatch.hazard_priority and dispatch.safety_hazard != SafetyHazard.NONE:
+                reply = Reply(
+                    kind="safety_escalation",
+                    text=enforce_hazard_reply_text(reply.text, dispatch.safety_hazard),
+                    evidence_refs=reply.evidence_refs,
+                    requested_fields=[],
+                    presentation_intent=reply.presentation_intent,
+                )
             avail_summary = reads.availability_summary
             if avail_summary is not None and reply.kind not in {
                 "abstention",
@@ -948,11 +961,34 @@ async def run_turn(
                             "ngoài giờ",
                             "hết kỹ thuật viên",
                             "khung giờ còn trống gần nhất",
+                            "chưa phục vụ tại khu vực",
                         )
                     ):
                         reply = Reply(
                             kind=reply.kind,
                             text=f"{notice}\n\n{reply.text}",
+                            evidence_refs=reply.evidence_refs,
+                            requested_fields=reply.requested_fields,
+                            presentation_intent=reply.presentation_intent,
+                        )
+                else:
+                    confirm = format_availability_confirmation(
+                        avail_summary,
+                        requested_label=avail_summary.get("requested_label"),
+                    )
+                    lower_reply = reply.text.lower()
+                    if confirm and not any(
+                        kw in lower_reply
+                        for kw in (
+                            "còn kỹ thuật viên",
+                            "còn trống",
+                            "khả dụng",
+                            "có lịch trống",
+                        )
+                    ):
+                        reply = Reply(
+                            kind=reply.kind,
+                            text=f"{confirm}\n\n{reply.text}",
                             evidence_refs=reply.evidence_refs,
                             requested_fields=reply.requested_fields,
                             presentation_intent=reply.presentation_intent,

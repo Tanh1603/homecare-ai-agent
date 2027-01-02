@@ -94,6 +94,7 @@ class ProviderClient:
             params or None,
             allow_missing=True,
             timeout_seconds=timeout_seconds,
+            max_retries=0,
         )
         if raw.status is not ReadStatus.OK:
             return GatewayResult(

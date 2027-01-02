@@ -154,6 +154,40 @@ _STATIC_SAFETY_MESSAGES: dict[SafetyHazard, str] = {
     ),
 }
 
+_HAZARD_REQUIRED_MARKERS: dict[SafetyHazard, tuple[str, ...]] = {
+    SafetyHazard.GAS_LEAK: ("quạt hút mùi", "van gas", "khóa gas", "nguồn lửa"),
+    SafetyHazard.ELECTRICAL_FIRE: (
+        "cầu dao",
+        "ngắt nguồn điện",
+        "ngắt điện",
+        "không chạm",
+    ),
+    SafetyHazard.WATER_FLOOD: ("van cấp nước", "khóa nước", "ngắt nguồn điện"),
+    SafetyHazard.OTHER: ("ngừng sử dụng", "an toàn", "kỹ thuật viên"),
+}
+
+
+def safety_warning_for_hazard(hazard: SafetyHazard) -> str:
+    """Return the authoritative deterministic Vietnamese safety warning for a hazard."""
+    return _STATIC_SAFETY_MESSAGES.get(
+        hazard, _STATIC_SAFETY_MESSAGES[SafetyHazard.OTHER]
+    )
+
+
+def enforce_hazard_reply_text(text: str, hazard: SafetyHazard) -> str:
+    """Guarantee critical safety directives appear in the final reply when hazard_priority=True."""
+    warning = safety_warning_for_hazard(hazard)
+    lower = text.casefold()
+    if hazard == SafetyHazard.GAS_LEAK:
+        if "quạt hút mùi" in lower and ("van gas" in lower or "khóa gas" in lower):
+            return text
+        return f"{warning}\n\n{text}".strip()
+    markers = _HAZARD_REQUIRED_MARKERS.get(hazard, ())
+    if any(m in lower for m in markers):
+        return text
+    return f"{warning}\n\n{text}".strip()
+
+
 SAFE_FALLBACK_RETRY_REPLY = (
     "Mình chưa thể phân tích trọn vẹn yêu cầu của bạn lúc này do kết nối xử lý tạm gián đoạn. "
     "Bạn vui lòng thử gửi lại sau giây lát (chưa có thao tác đặt lịch hay thay đổi nào được thực hiện)."
@@ -253,12 +287,39 @@ def format_availability_disclosure(
             f"Khung giờ {label} hiện đã hết kỹ thuật viên trống lịch{bounds_str}."
             f"{suggestion_tail}"
         )
+    if reason == "OUT_OF_COVERAGE":
+        return "Đơn vị hiện chưa phục vụ tại khu vực/địa chỉ bạn chọn."
     if reason == "PROVIDER_INELIGIBLE":
         return "Đơn vị hiện tạm chưa đủ điều kiện tiếp nhận danh mục này."
     return (
         f"Hệ thống chưa ghi nhận khung giờ trống cho {label}{bounds_str}."
         f"{suggestion_tail}"
     )
+
+
+def format_availability_confirmation(
+    summary: dict[str, Any],
+    *,
+    requested_label: str | None = None,
+) -> str | None:
+    """Build a concise Vietnamese confirmation when backend verifies an available slot."""
+    if (
+        not summary.get("any_available")
+        or int(summary.get("verified_count", 0) or 0) <= 0
+    ):
+        return None
+    label = requested_label or str(
+        summary.get("requested_label") or "khung giờ bạn chọn"
+    )
+    bounds = summary.get("operating_bounds")
+    bounds_str = ""
+    if (
+        isinstance(bounds, dict)
+        and bounds.get("earliestStart")
+        and bounds.get("latestEnd")
+    ):
+        bounds_str = f" (khung hoạt động thực tế {bounds['earliestStart']}–{bounds['latestEnd']})"
+    return f"Khung giờ {label} hiện còn kỹ thuật viên phục vụ{bounds_str}."
 
 
 def _format_targeted_clarification(
@@ -508,11 +569,12 @@ def dispatch_intent(
         for field in intent.missing_information:
             if field in _ADDRESS_MISSING_KEYS and has_confirmed_area:
                 continue
-            if field in _DEVICE_MISSING_KEYS and (
-                has_saved_devices is True or bool(intent.entities.device_type)
-            ):
+            if field in _DEVICE_MISSING_KEYS and bool(intent.entities.device_type):
                 continue
-            if field in {"device_model", "model"} and has_saved_devices is True:
+            if (
+                field in {"device_id", "device_model", "model"}
+                and has_saved_devices is True
+            ):
                 continue
             remaining_missing.append(field)
 
